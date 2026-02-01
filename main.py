@@ -1,18 +1,33 @@
 from gui import BitaxeAutotuningApp
-from headless import app
+from headless import app as web_app
 import sys
+import threading
+
+WEB_HOST = "0.0.0.0"
+WEB_PORT = 5000
+
+
+def run_web_server():
+    """Run the Flask Web UI (safe to run in a background thread)."""
+    try:
+        web_app.run(host=WEB_HOST, port=WEB_PORT, debug=False, use_reloader=False)
+    except OSError as e:
+        # Common on Windows if the port is already in use.
+        print(f"Web UI could not start on {WEB_HOST}:{WEB_PORT} -> {e}")
 
 
 if __name__ == "__main__":
-    # Check if the first argument is "headless" to launch the server
-    if len(sys.argv) > 1 and sys.argv[1].lower() == 'headless':
-        # Run the Flask web server when specified
-        print("Starting Flask web server in headless mode...")
-        app.run(host='0.0.0.0', port=5000)
+    # If the first argument is "headless", launch only the web UI
+    if len(sys.argv) > 1 and sys.argv[1].lower() == "headless":
+        print(f"Starting Web UI in headless mode on http://{WEB_HOST}:{WEB_PORT} ...")
+        run_web_server()
     else:
-        # Run the desktop autotuning app by default
+        # Default: run the desktop GUI AND start the Web UI in the background
+        threading.Thread(target=run_web_server, daemon=True).start()
+        print(f"Web UI running at http://localhost:{WEB_PORT} (and http://<this-pc-ip>:{WEB_PORT})")
+
         try:
-            app = BitaxeAutotuningApp()
-            app.run()
+            gui_app = BitaxeAutotuningApp()
+            gui_app.run()
         except KeyboardInterrupt:
             print("\nProgram interrupted and exiting cleanly...")

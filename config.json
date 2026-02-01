@@ -1,12 +1,39 @@
 {
-    "voltage_step": 10,
-    "frequency_step": 5,
-    "monitor_interval": 5,
-    "default_target_temp": 50,
+    "voltage_step": 1,
+    "frequency_step": 1,
+    "monitor_interval": 20,
+    "default_target_temp": 70,
     "temp_tolerance": 2,
-    "refresh_interval": 5,
-    "enforce_safe_pairing": true,
+    "refresh_interval": 180,
+    "enforce_safe_pairing": false,
     "daily_reset_enabled": false,
     "daily_reset_time": "03:00",
-    "miners": []
+    "miners": [
+        {
+            "nickname": "bitaxe 1",
+            "type": "bitaxe-BM1370-601",
+            "ip": "192.168.1.105",
+            "mac": "1C:DB:D4:55:A8:DC",
+            "min_freq": 1000,
+            "max_freq": 1200,
+            "start_freq": 1070,
+            "min_volt": 1175,
+            "max_volt": 1300,
+            "start_volt": 1263,
+            "max_temp": 65,
+            "max_watts": 44,
+            "max_vr_temp": 89,
+            "target_hashrate": 2400.0,
+            "enabled": true
+        }
+    ],
+    "flatline_detection_enabled": true,
+    "flatline_hashrate_repeat_count": 5,
+    "autotune_settle_time": 30,
+    "undervoltage_drop_threshold_pct": 1.0,
+    "undervoltage_freq_increase_window_count": 5,
+    "autotune_metrics_csv": "logs/autotune_metrics-{name}.csv",
+    "hashrate_drop_threshold_pct": 1.0,
+    "hashrate_drop_consecutive_sample_sets": 3,
+    "autotune_goal": "best_hashrate"
 }

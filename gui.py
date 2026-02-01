@@ -3,12 +3,13 @@ from tkinter import scrolledtext, ttk, messagebox
 import threading
 from datetime import datetime
 from config import get_miner_defaults, add_miner, remove_miner, get_miners, update_miner, load_config, save_config, detect_miners
-from autotune import monitor_and_adjust, stop_autotuning, get_system_info, restart_bitaxe
+from autotune import monitor_and_adjust, stop_autotuning, get_system_info, restart_bitaxe, apply_best_settings_for_all
 import os
 import sys
 import time
 import webbrowser
 import platform
+import re
 
 
 def resource_path(relative_path):
@@ -18,6 +19,16 @@ def resource_path(relative_path):
     except Exception:
         base_path = os.path.abspath(".")
     return os.path.join(base_path, relative_path)
+
+
+def _normalize_mac(mac: str) -> str:
+    if not mac:
+        return ""
+    mac = str(mac).strip()
+    hex_only = re.sub(r"[^0-9A-Fa-f]", "", mac)
+    if len(hex_only) == 12:
+        mac = ":".join(hex_only[i:i+2] for i in range(0, 12, 2))
+    return mac.upper()
 
 class BitaxeAutotuningApp:
     def __init__(self):
@@ -55,9 +66,10 @@ class BitaxeAutotuningApp:
         style.map("Treeview", background=[("selected", "gold")])
 
         # Miner Configuration Table
+        # Note: miners are uniquely tracked by MAC address (stable) rather than IP (which may change).
         self.tree = ttk.Treeview(self.root, columns=(
-            "Nickname", "Type", "IP", "Applied Freq", "Current Voltage mVA", "Current Temp",
-            "VR Temp", "Current Hash Rate", "Current Watts"
+            "Nickname", "Type", "IP", "MAC", "Applied Freq", "Current Voltage mVA", "Current Temp",
+            "VR Temp", "Current Hash Rate", "Current Watts", "Target Hash Rate"
         ), show="headings", height=5, style="Treeview")
 
         # Add Column Headings
@@ -100,6 +112,8 @@ class BitaxeAutotuningApp:
         self.save_settings_button = tk.Button(control_inner_frame, text="Save Settings", command=self.save_settings,
                                               **button_style)
 
+        self.apply_best_button = tk.Button(control_inner_frame, text="Apply Best Settings", command=self.apply_best_settings, **button_style)
+
         # Use grid layout to center buttons
         self.scan_button.grid(row=0, column=0, padx=5, pady=5)
         self.add_button.grid(row=0, column=1, padx=5, pady=5)
@@ -107,6 +121,7 @@ class BitaxeAutotuningApp:
         self.global_settings_button.grid(row=0, column=3, padx=5, pady=5)
         self.autotuner_settings_button.grid(row=0, column=4, padx=5, pady=5)
         self.save_settings_button.grid(row=0, column=5, padx=5, pady=5)
+        self.apply_best_button.grid(row=0, column=6, padx=5, pady=5)
 
         # Center the button container inside control_frame
         control_inner_frame.pack(anchor="center")
@@ -146,7 +161,8 @@ class BitaxeAutotuningApp:
         self.log_output = scrolledtext.ScrolledText(self.root, width=100, height=15, bg="white")
         self.log_output.pack(pady=5, fill=tk.BOTH, expand=True)
 
-        self.tree_items_by_ip = {}  # map IP to Treeview row ID
+        # Map miner identifier (MAC preferred, IP fallback) to Treeview row ID
+        self.tree_items_by_id = {}
 
         # Load miners from config.json on startup
         self.load_miners_from_config()
@@ -218,11 +234,25 @@ class BitaxeAutotuningApp:
         self.tree.delete(*self.tree.get_children())  # Clear existing entries
         miners = get_miners()
 
+        self.tree_items_by_id.clear()
+
         for miner in miners:
+            target = miner.get("target_hashrate", "")
+            target_disp = f"{target} GH/s" if target not in (None, "", "-") else "-"
+
+            ip = miner.get("ip", "")
+            mac = _normalize_mac(miner.get("mac", ""))
+            miner_id = mac or ip
+
             values = (
-            miner.get("nickname", f"Miner-{miner['ip']}"), miner["type"], miner["ip"], "-", "-", "-", "-", "-", "-")
+                miner.get("nickname", f"Miner-{ip}"),
+                miner.get("type", "Unknown"),
+                ip,
+                mac or "-",
+                "-", "-", "-", "-", "-", "-", target_disp
+            )
             item_id = self.tree.insert("", "end", values=values)
-            self.tree_items_by_ip[miner["ip"]] = item_id
+            self.tree_items_by_id[miner_id] = item_id
 
         self.log_message(f"Loaded {len(miners)} miners.", "success")
 
@@ -256,9 +286,9 @@ class BitaxeAutotuningApp:
                 messagebox.showerror("Error", "IP Address is required.")
                 return
 
-            item_id = self.tree.insert("", "end", values=(nickname, "Unknown", ip, "-", "-", "-", "-", "-", "-"))
-            self.tree_items_by_ip[ip] = item_id  # ✅ Track the new item
             add_miner("Unknown", ip, nickname)
+            # Reload miners so MAC/type can be filled from the device
+            self.load_miners_from_config()
             messagebox.showinfo("Success", f"Miner {nickname} added successfully.")
             add_window.destroy()
 
@@ -277,25 +307,16 @@ class BitaxeAutotuningApp:
         if not confirmation:
             return
 
-        config = load_config()
-        miners = config.get("miners", [])
-
         for item in selected_items:
             values = self.tree.item(item, "values")
             ip = values[2]
+            mac = _normalize_mac(values[3]) if len(values) > 3 else ""
+            miner_id = mac or ip
 
-            # Remove from treeview
-            self.tree.delete(item)
+            # Remove from config by ID (MAC preferred)
+            remove_miner(miner_id)
 
-            # ✅ Remove from IP-to-row map
-            if ip in self.tree_items_by_ip:
-                del self.tree_items_by_ip[ip]
-
-            # Remove from config
-            miners = [m for m in miners if m["ip"] != ip]
-
-        config["miners"] = miners
-        save_config(config)
+        self.load_miners_from_config()
         self.log_message("Miner(s) removed successfully.", "success")
 
     def refresh_selected_miner(self):
@@ -308,6 +329,8 @@ class BitaxeAutotuningApp:
 
         values = self.tree.item(selected_item, "values")
         ip = values[2]  # Extract miner's IP address
+        mac = _normalize_mac(values[3]) if len(values) > 3 else ""
+        miner_id = mac or ip
 
         self.log_message(f"Refreshing data for miner at {ip}...", "info")
 
@@ -325,14 +348,21 @@ class BitaxeAutotuningApp:
         new_hashrate = f"{float(miner_data.get('hashRate', 0)):.2f} GH/s"
         new_power = f"{float(miner_data.get('power', 0)):.2f} W"
 
-        # Update all 9 values in-place
+        # Update displayed values in-place
         updated_values = list(values)
-        updated_values[3] = new_frequency  # Applied Freq
-        updated_values[4] = new_voltage  # Voltage
-        updated_values[5] = new_temp  # Temp
-        updated_values[6] = new_vr_temp  # VR Temp
-        updated_values[7] = new_hashrate  # Hash Rate
-        updated_values[8] = new_power  # Power
+        updated_values[4] = new_frequency  # Applied Freq
+        updated_values[5] = new_voltage  # Voltage
+        updated_values[6] = new_temp  # Temp
+        updated_values[7] = new_vr_temp  # VR Temp
+        updated_values[8] = new_hashrate  # Hash Rate
+        updated_values[9] = new_power  # Power
+
+        # Update target hashrate display (from config)
+        cfg = get_miner_defaults(miner_id)
+        target = cfg.get("target_hashrate", "")
+        target_disp = f"{target} GH/s" if target not in (None, "", "-") else "-"
+        if len(updated_values) > 10:
+            updated_values[10] = target_disp
 
         self.tree.item(selected_item, values=updated_values)
 
@@ -349,6 +379,7 @@ class BitaxeAutotuningApp:
         miner_nickname = values[0]  # Nickname
         miner_type = values[1]  # Type
         miner_ip = values[2]  # IP Address
+        miner_mac = _normalize_mac(values[3]) if len(values) > 3 else ""
 
         edit_window = tk.Toplevel(self.root)
         edit_window.title("Edit Miner Settings")
@@ -383,13 +414,22 @@ class BitaxeAutotuningApp:
                 messagebox.showerror("Error", "IP Address is required.")
                 return
 
-            # Update the miner in config.json
+            # Update the miner in config.json (identified by MAC when possible)
             config = load_config()
-            for miner in config["miners"]:
-                if miner["ip"] == miner_ip:  # Find the correct miner by IP
+            miner_id = miner_mac or miner_ip
+            updated = False
+            for miner in config.get("miners", []):
+                if miner_mac and _normalize_mac(miner.get("mac")) == miner_mac:
                     miner["nickname"] = new_nickname
                     miner["type"] = new_type
                     miner["ip"] = new_ip
+                    updated = True
+                    break
+                if (not miner_mac) and miner.get("ip") == miner_ip:
+                    miner["nickname"] = new_nickname
+                    miner["type"] = new_type
+                    miner["ip"] = new_ip
+                    updated = True
                     break
 
             save_config(config)
@@ -409,7 +449,7 @@ class BitaxeAutotuningApp:
 
         self.global_settings_window = tk.Toplevel(self.root)
         self.global_settings_window.title("Global Settings")
-        self.global_settings_window.geometry("650x500")
+        # Geometry is finalized dynamically after widgets are added.
 
         # Platform-safe icon handling
         if platform.system() == "Windows":
@@ -428,7 +468,16 @@ class BitaxeAutotuningApp:
         def save_global_settings():
             """Saves global settings to config.json."""
             try:
-                new_settings = {key: int(entry.get()) for key, entry in settings_entries.items()}
+                new_settings = {}
+                for key, entry in settings_entries.items():
+                    raw = entry.get().strip()
+                    if raw == "":
+                        continue
+                    # hashrate drop threshold is a percentage (float), others are ints
+                    if key == "hashrate_drop_threshold_pct":
+                        new_settings[key] = float(raw)
+                    else:
+                        new_settings[key] = int(float(raw))
                 new_settings["enforce_safe_pairing"] = enforce_var.get()
                 new_settings["daily_reset_enabled"] = reset_var.get()
                 new_settings["daily_reset_time"] = time_entry.get().strip()
@@ -461,7 +510,10 @@ class BitaxeAutotuningApp:
             "monitor_interval": "Monitor Interval (sec):",
             "default_target_temp": "Default Target Temp (°C):",
             "temp_tolerance": "Temp Tolerance (°C):",
-            "refresh_interval": "Autotuner Update Interval (sec):"
+            "refresh_interval": "Autotuner Update Interval (sec):",
+            "autotune_settle_time": "Autotuner Settle Time (sec):",
+            "hashrate_drop_threshold_pct": "Hash rate Drop Threshold (%):",
+            "hashrate_drop_consecutive_sample_sets": "Hash rate Drop consecutive sample sets:"
         }
 
         input_frame = tk.Frame(self.global_settings_window, bg="white")
@@ -553,6 +605,16 @@ class BitaxeAutotuningApp:
             command=save_global_settings
         ).pack(pady=10)
 
+        # Dynamically size window so all options are visible with minimal unused space
+        self.global_settings_window.update_idletasks()
+        req_w = self.global_settings_window.winfo_reqwidth() + 30
+        req_h = int((self.global_settings_window.winfo_reqheight() + 30) * 1.2)  # ~20% longer
+        scr_w = int(self.global_settings_window.winfo_screenwidth() * 0.9)
+        scr_h = int(self.global_settings_window.winfo_screenheight() * 0.9)
+        w = min(req_w, scr_w)
+        h = min(req_h, scr_h)
+        self.global_settings_window.geometry(f"{w}x{h}")
+
     import platform  # Ensure this is at the top of your file
 
     def open_autotuner_settings(self):
@@ -589,6 +651,16 @@ class BitaxeAutotuningApp:
         tk.Label(self.autotuner_window, text="Modify AutoTuner Settings", font=("Arial", 12, "bold"), bg="white",
                  fg="black").pack(pady=10)
 
+        # Optimization goal dropdown (future-proofing)
+        goal_frame = tk.Frame(self.autotuner_window, bg="white")
+        goal_frame.pack(fill=tk.X, padx=10, pady=(0, 10))
+        tk.Label(goal_frame, text="AutoTuner Goal:", font=("Arial", 10, "bold"), bg="white", fg="black").pack(side=tk.LEFT)
+        goal_display_by_value = {"best_hashrate": "best hashrate", "sound": "sound", "efficiency": "efficiency"}
+        goal_value_by_display = {v: k for k, v in goal_display_by_value.items()}
+        goal_var = tk.StringVar(value=goal_display_by_value.get(config.get("autotune_goal", "best_hashrate"), "best hashrate"))
+        goal_combo = ttk.Combobox(goal_frame, textvariable=goal_var, values=list(goal_value_by_display.keys()), state="readonly", width=18)
+        goal_combo.pack(side=tk.LEFT, padx=8)
+
         container = tk.Frame(self.autotuner_window, bg="white")
         container.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
 
@@ -607,7 +679,7 @@ class BitaxeAutotuningApp:
         scrollbar.pack(side="right", fill="y")
 
         headers = ["Enable", "Miner", "Min Freq", "Max Freq", "Start Freq", "Min Volt", "Max Volt", "Start Volt",
-                   "Max Temp", "Max Watts", "Max VR Temp", "Actions"]
+                   "Max Temp", "Max Watts", "Max VR Temp", "Target GH/s", "Actions"]
 
         for col_idx, header in enumerate(headers):
             tk.Label(scrollable_frame, text=header, font=("Arial", 10, "bold"), bg="white", fg="black").grid(
@@ -636,7 +708,7 @@ class BitaxeAutotuningApp:
             validate_miner_settings(row_idx)
 
         def validate_miner_settings(row_idx):
-            has_empty_values = any(entry.get() == "" for entry in settings_entries[row_idx].values())
+            has_empty_values = any(entry.get() == "" for field, entry in settings_entries[row_idx].items() if field != "target_hashrate")
             if has_empty_values:
                 selected_miners[row_idx].set(False)
                 enable_checkboxes[row_idx].config(state=tk.DISABLED)
@@ -651,11 +723,13 @@ class BitaxeAutotuningApp:
             selected_miners[row_idx] = var
             enable_checkboxes[row_idx] = chk
 
-            tk.Label(scrollable_frame, text=f"{miner['nickname']} ({miner['ip']})", bg="white", fg="black",
+            mac_disp = _normalize_mac(miner.get("mac", ""))
+            label_text = f"{miner.get('nickname')} ({miner.get('ip')})" + (f" [{mac_disp}]" if mac_disp else "")
+            tk.Label(scrollable_frame, text=label_text, bg="white", fg="black",
                      font=("Arial", 10)).grid(row=row_idx, column=1, padx=5, pady=5, sticky="w")
 
             fields = ["min_freq", "max_freq", "start_freq", "min_volt", "max_volt",
-                      "start_volt", "max_temp", "max_watts", "max_vr_temp"]
+                      "start_volt", "max_temp", "max_watts", "max_vr_temp", "target_hashrate"]
 
             miner_settings = {}
 
@@ -679,10 +753,25 @@ class BitaxeAutotuningApp:
             validate_miner_settings(row_idx)
 
         def save_autotuner_settings():
+            # Save global AutoTuner goal selection
+            config["autotune_goal"] = goal_value_by_display.get(goal_var.get(), "best_hashrate")
+
             for idx, miner in enumerate(config["miners"], start=1):
                 if idx in settings_entries:
                     for field, entry in settings_entries[idx].items():
-                        miner[field] = int(entry.get()) if entry.get().isdigit() else ""
+                        raw_val = entry.get().strip() if entry.get() is not None else ""
+                        if raw_val == "":
+                            miner[field] = ""
+                        elif field == "target_hashrate":
+                            try:
+                                miner[field] = float(raw_val)
+                            except ValueError:
+                                miner[field] = ""
+                        else:
+                            try:
+                                miner[field] = int(raw_val)
+                            except ValueError:
+                                miner[field] = ""
                 miner["enabled"] = selected_miners[idx].get()
 
             save_config(config)
@@ -706,18 +795,21 @@ class BitaxeAutotuningApp:
             nickname = values[0]
             miner_type = values[1]
             ip = values[2]
+            mac = _normalize_mac(values[3]) if len(values) > 3 else ""
+            miner_id = mac or ip
 
             # Retrieve tuning settings from stored config
-            miner_defaults = get_miner_defaults(ip)
+            miner_defaults = get_miner_defaults(miner_id)
 
             # Preserve 'enabled' flag from existing config
-            matching_existing = next((m for m in existing_miners if m["ip"] == ip), {})
+            matching_existing = next((m for m in existing_miners if (_normalize_mac(m.get("mac")) == mac and mac) or (not mac and m.get("ip") == ip)), {})
             enabled = matching_existing.get("enabled", False)
 
             updated_miner = {
                 "nickname": nickname,
                 "type": miner_type,
                 "ip": ip,
+                "mac": mac,
                 "min_freq": miner_defaults.get("min_freq", ""),
                 "max_freq": miner_defaults.get("max_freq", ""),
                 "start_freq": miner_defaults.get("start_freq", ""),
@@ -727,6 +819,7 @@ class BitaxeAutotuningApp:
                 "max_temp": miner_defaults.get("max_temp", ""),
                 "max_watts": miner_defaults.get("max_watts", ""),
                 "max_vr_temp": miner_defaults.get("max_vr_temp", ""),
+                "target_hashrate": miner_defaults.get("target_hashrate", ""),
                 "enabled": enabled
             }
 
@@ -738,6 +831,32 @@ class BitaxeAutotuningApp:
 
         self.log_message("Tuning & miner settings have been saved to config.json.", "success")
         messagebox.showinfo("Settings Saved", "All miner settings have been successfully saved!")
+
+    def apply_best_settings(self):
+        """Apply best settings from each miner's log file based on the current autotune goal.
+
+        Notes:
+          - Uses per-miner MAC-keyed CSV logs
+          - Filters out telemetry outliers
+          - Applies settings via the miner API
+          - Updates start_freq/start_volt in config.json
+
+        If autotuning is running, it may override these settings unless stopped.
+        """
+        if self.running:
+            self.log_message('Autotuner is currently running. Applied best settings may be overridden unless you stop autotuning.', 'warning')
+
+        # Run in background so UI stays responsive
+        def _task():
+            try:
+                result = apply_best_settings_for_all(self.log_message)
+                applied = result.get('applied', [])
+                skipped = result.get('skipped', [])
+                self.log_message(f'Apply-best complete: applied to {len(applied)} miner(s), skipped {len(skipped)}.', 'success')
+            except Exception as e:
+                self.log_message(f'Apply-best failed: {e}', 'error')
+
+        threading.Thread(target=_task, daemon=True).start()
 
     def toggle_fullscreen(self, event=None):
         """Toggle full-screen mode."""
@@ -813,7 +932,8 @@ class BitaxeAutotuningApp:
                 target=monitor_and_adjust,
                 args=(ip, bitaxe_type, interval, self.log_message,
                       min_freq, max_freq, min_volt, max_volt,
-                      max_temp, max_watts, start_freq, start_volt, max_vr_temp)
+                      max_temp, max_watts, start_freq, start_volt, max_vr_temp,
+                      miner.get("mac"), miner.get("nickname"))
             )
 
             thread.start()
@@ -846,7 +966,15 @@ class BitaxeAutotuningApp:
         if not self.running:
             return
 
-        for ip, item in self.tree_items_by_ip.items():
+        config = load_config()
+        miners = config.get("miners", [])
+        miner_by_id = {(_normalize_mac(m.get("mac")) or m.get("ip")): m for m in miners}
+
+        for miner_id, item in self.tree_items_by_id.items():
+            miner = miner_by_id.get(miner_id)
+            if not miner:
+                continue
+            ip = miner.get("ip")
 
             miner_data = get_system_info(ip)
             if isinstance(miner_data, str):
@@ -864,12 +992,18 @@ class BitaxeAutotuningApp:
             # Update UI
             values = self.tree.item(item, "values")
             updated_values = list(values)
-            updated_values[3] = new_frequency  # Applied Frequency
-            updated_values[4] = new_voltage  # Current Voltage
-            updated_values[5] = new_temp  # Current Temp
-            updated_values[6] = new_vr_temp
-            updated_values[7] = new_hashrate  # Current Hashrate
-            updated_values[8] = new_power  # Current Power Usage
+            updated_values[4] = new_frequency  # Applied Frequency
+            updated_values[5] = new_voltage  # Current Voltage
+            updated_values[6] = new_temp  # Current Temp
+            updated_values[7] = new_vr_temp
+            updated_values[8] = new_hashrate  # Current Hashrate
+            updated_values[9] = new_power  # Current Power Usage
+
+            # Target hashrate column from config (GH/s)
+            target = miner.get("target_hashrate", "")
+            target_disp = f"{target} GH/s" if target not in (None, "", "-") else "-"
+            if len(updated_values) > 10:
+                updated_values[10] = target_disp
 
             self.tree.item(item, values=updated_values)
 

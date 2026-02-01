@@ -8,7 +8,7 @@
     <style>
         body { font-family: 'Inter', sans-serif; background-color: #111827; color: #f3f4f6; }
         .modal { display: none; position: fixed; z-index: 100; left: 0; top: 0; width: 100%; height: 100%; overflow: auto; background-color: rgba(0,0,0,0.6); }
-        .modal-content { background-color: #1f2937; margin: 10% auto; padding: 20px; border: 1px solid #4b5563; width: 80%; max-width: 1100px; border-radius: 8px; color: #d1d5db; }
+        .modal-content { background-color: #1f2937; margin: 10% auto; padding: 20px; border: 1px solid #4b5563; width: 90%; max-width: 1200px; border-radius: 8px; color: #d1d5db; }
         .close { color: #aaa; float: right; font-size: 28px; font-weight: bold; cursor: pointer; }
         #context-menu { display: none; position: absolute; background-color: #374151; border: 1px solid #4b5563; border-radius: 5px; z-index: 1000; box-shadow: 0 2px 10px rgba(0,0,0,0.5); }
         #context-menu div { padding: 8px 12px; cursor: pointer; }
@@ -18,7 +18,7 @@
         .btn-small { padding: 4px 8px; font-size: 0.8rem; }
         input, select { background-color: #374151; border: 1px solid #4b5563; border-radius: 4px; padding: 6px; color: #f3f4f6; }
         table { width: 100%; border-collapse: collapse; }
-        th, td { padding: 8px; text-align: left; border-bottom: 1px solid #374151; }
+        th, td { padding: 8px; text-align: left; border-bottom: 1px solid #374151; vertical-align: top; }
         th { background-color: #1f2937; }
         #log-output { background-color: #000; color: #0f0; font-family: monospace; white-space: pre-wrap; word-wrap: break-word; }
         .editing {
@@ -26,6 +26,7 @@
             outline: 2px solid #f59e0b !important;
             border-radius: 4px;
         }
+        .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
     </style>
 </head>
 <body class="p-4">
@@ -38,6 +39,7 @@
                 <tr>
                     <th scope="col" class="px-6 py-3">Nickname</th>
                     <th scope="col" class="px-6 py-3">Type</th>
+                    <th scope="col" class="px-6 py-3">MAC</th>
                     <th scope="col" class="px-6 py-3">IP</th>
                     <th scope="col" class="px-6 py-3">Freq</th>
                     <th scope="col" class="px-6 py-3">Voltage</th>
@@ -45,10 +47,11 @@
                     <th scope="col" class="px-6 py-3">VR Temp</th>
                     <th scope="col" class="px-6 py-3">Hash Rate</th>
                     <th scope="col" class="px-6 py-3">Watts</th>
+                    <th scope="col" class="px-6 py-3">Target</th>
                 </tr>
             </thead>
             <tbody>
-                <!-- Miner rows will be inserted here -->
+                <!-- Miner rows inserted here -->
             </tbody>
         </table>
     </div>
@@ -60,6 +63,7 @@
         <button onclick="openGlobalSettings()" class="btn">Global Settings</button>
         <button onclick="openAutotunerSettings()" class="btn">AutoTuner Settings</button>
         <button onclick="saveSettings()" class="btn">Save Settings</button>
+        <button onclick="applyBestSettings()" class="btn">Apply Best Settings</button>
     </div>
 
     <!-- Start/Stop Buttons -->
@@ -79,21 +83,56 @@
         <div onclick="openMinerWebUI()">Open Miner Web UI</div>
         <div class="border-t border-gray-500 mt-1 pt-1" onclick="deleteMiner()">Delete Miner</div>
     </div>
-    
+
     <!-- Modals -->
-    <div id="scan-modal" class="modal"><div class="modal-content"><span class="close" onclick="closeModal('scan-modal')">&times;</span><h2>Scan Network</h2><p>Start IP: <input id="start-ip" value="192.168.1.1"></p><p>End IP: <input id="end-ip" value="192.168.1.255"></p><button onclick="scanNetwork()" class="btn mt-4">Start Scan</button></div></div>
-    <div id="add-miner-modal" class="modal"><div class="modal-content"><span class="close" onclick="closeModal('add-miner-modal')">&times;</span><h2>Add Miner</h2><p>Nickname: <input id="add-nickname"></p><p>IP: <input id="add-ip"></p><button onclick="addMiner()" class="btn mt-4">Add</button></div></div>
-    <div id="global-settings-modal" class="modal"><div class="modal-content"><span class="close" onclick="closeModal('global-settings-modal')">&times;</span><h2>Global Settings</h2><div id="global-settings-form"></div><button onclick="saveGlobalSettings()" class="btn mt-4">Save Global</button></div></div>
-    <div id="autotuner-settings-modal" class="modal"><div class="modal-content"><span class="close" onclick="closeModal('autotuner-settings-modal')">&times;</span><h2>Modify AutoTuner Settings</h2><div id="autotuner-settings-form" class="overflow-x-auto max-h-96"></div><div class="flex justify-center mt-4"><button onclick="saveAutotunerSettings()" class="btn">Save</button></div></div></div>
+    <div id="scan-modal" class="modal">
+        <div class="modal-content">
+            <span class="close" onclick="closeModal('scan-modal')">&times;</span>
+            <h2 class="text-xl font-semibold mb-2">Scan Network</h2>
+            <p class="mb-2">Start IP: <input id="start-ip" value="192.168.1.1"></p>
+            <p class="mb-2">End IP: <input id="end-ip" value="192.168.1.255"></p>
+            <button onclick="scanNetwork()" class="btn mt-4">Start Scan</button>
+        </div>
+    </div>
+
+    <div id="add-miner-modal" class="modal">
+        <div class="modal-content">
+            <span class="close" onclick="closeModal('add-miner-modal')">&times;</span>
+            <h2 class="text-xl font-semibold mb-2">Add Miner</h2>
+            <p class="mb-2">Nickname: <input id="add-nickname"></p>
+            <p class="mb-2">IP/Hostname: <input id="add-ip"></p>
+            <p class="text-xs text-gray-400">Miners are tracked by MAC address once discovered, so IP changes won't break identification.</p>
+            <button onclick="addMiner()" class="btn mt-4">Add</button>
+        </div>
+    </div>
+
+    <div id="global-settings-modal" class="modal">
+        <div class="modal-content">
+            <span class="close" onclick="closeModal('global-settings-modal')">&times;</span>
+            <h2 class="text-xl font-semibold mb-2">Global Settings</h2>
+            <div id="global-settings-form"></div>
+            <button onclick="saveGlobalSettings()" class="btn mt-4">Save Global</button>
+        </div>
+    </div>
+
+    <div id="autotuner-settings-modal" class="modal">
+        <div class="modal-content">
+            <span class="close" onclick="closeModal('autotuner-settings-modal')">&times;</span>
+            <h2 class="text-xl font-semibold mb-2">Modify AutoTuner Settings</h2>
+            <div id="autotuner-settings-form" class="overflow-x-auto max-h-[70vh]"></div>
+            <div class="flex justify-center mt-4">
+                <button onclick="saveAutotunerSettings()" class="btn">Save</button>
+            </div>
+        </div>
+    </div>
 
 <script>
-    let contextMenuIp = null;
+    let contextMenuId = null; // MAC (preferred) or legacy IP
     let configData = {};
     let autotunerClipboard = null;
     let editingMiners = new Set();
 
-
-    // --- Core Functions ---
+    // --- Helpers ---
     async function apiCall(url, options = {}) {
         try {
             const response = await fetch(url, options);
@@ -117,36 +156,59 @@
         logOutput.innerHTML += `<div class="${colorClass}">[${now}] ${message}</div>`;
         logOutput.scrollTop = logOutput.scrollHeight;
     }
-    
+
+    function getMinerId(miner) {
+        return (miner.mac && miner.mac.trim()) ? miner.mac.trim() : (miner.ip || '').trim();
+    }
+
+    function displayVoltage(liveData) {
+        if (!liveData) return '-';
+        if (liveData.coreVoltageActual !== undefined && liveData.coreVoltageActual !== null) return liveData.coreVoltageActual;
+        if (liveData.coreVoltage !== undefined && liveData.coreVoltage !== null) return liveData.coreVoltage;
+        return '-';
+    }
+
+    function deriveTypeFromLive(liveData) {
+        if (!liveData) return null;
+        const h = liveData.hostname;
+        const a = liveData.ASICModel;
+        const b = liveData.boardVersion;
+        if (h && a && b) return `${h}-${a}-${b}`;
+        return null;
+    }
+
     // --- Miner Table & Data ---
     async function unifiedRefresh() {
         try {
-            // 1. Get the authoritative list of miners from the config
             const miners = await apiCall('/api/miners');
             const tableBody = document.getElementById('miners-table').getElementsByTagName('tbody')[0];
-            const existingRows = new Map([...tableBody.querySelectorAll('tr')].map(tr => [tr.dataset.ip, tr]));
+            const existingRows = new Map([...tableBody.querySelectorAll('tr')].map(tr => [tr.dataset.id, tr]));
 
-            // 2. Use a Promise.all to fetch live data concurrently
-            const liveDataPromises = miners.map(miner => apiCall(`/api/miner-info/${miner.ip}`).catch(e => null));
+            const liveDataPromises = miners.map(miner => {
+                const id = getMinerId(miner);
+                return apiCall(`/api/miner-info/${encodeURIComponent(id)}`).catch(() => null);
+            });
             const liveDataResults = await Promise.all(liveDataPromises);
 
-            // 3. Loop through the authoritative list and update/add rows
             miners.forEach((miner, index) => {
                 const liveData = liveDataResults[index];
-                let row = existingRows.get(miner.ip);
+                const id = getMinerId(miner);
 
-                if (editingMiners.has(miner.ip)) {
-                    existingRows.delete(miner.ip); // Account for the row so it's not deleted
-                    return; // Skip updates for rows currently being edited
+                let row = existingRows.get(id);
+
+                if (editingMiners.has(id)) {
+                    existingRows.delete(id);
+                    return;
                 }
 
                 if (!row) {
-                    // Miner is new, create a full row.
                     row = tableBody.insertRow();
-                    row.setAttribute('data-ip', miner.ip);
+                    row.setAttribute('data-id', id);
                     row.innerHTML = `
                         <td class="px-6 py-4" contenteditable="false"></td>
                         <td class="px-6 py-4" contenteditable="false"></td>
+                        <td class="px-6 py-4 mono"></td>
+                        <td class="px-6 py-4 mono"></td>
                         <td class="px-6 py-4"></td>
                         <td class="px-6 py-4"></td>
                         <td class="px-6 py-4"></td>
@@ -156,64 +218,73 @@
                         <td class="px-6 py-4"></td>
                     `;
                     row.addEventListener('contextmenu', showContextMenu);
+                } else {
+                    // keep data-id stable; update if we gained a MAC
+                    row.setAttribute('data-id', id);
                 }
 
-                // Update cell content regardless of whether it's new or existing
                 const cells = row.cells;
                 cells[0].textContent = miner.nickname || '';
-                cells[2].textContent = miner.ip;
+
+                const mac = (miner.mac && miner.mac.trim()) ? miner.mac.trim() : '-';
+                const ip = miner.ip || '-';
+                cells[2].textContent = mac;
+                cells[3].textContent = ip;
+
+                const targetDisplay = (miner.target_hashrate !== undefined && miner.target_hashrate !== null && miner.target_hashrate !== '')
+                    ? `${miner.target_hashrate} GH/s` : '-';
+                cells[10].textContent = targetDisplay;
 
                 if (liveData) {
-                    // Prioritize the type from config, but allow live data to fill it in if it's generic.
                     let displayType = miner.type || 'Unknown';
-                    const lowerCaseType = displayType.toLowerCase();
-                    if ((lowerCaseType === 'unknown' || lowerCaseType === 'offline') && liveData.type) {
-                        displayType = liveData.type;
+                    const lower = String(displayType).toLowerCase();
+                    if (lower === 'unknown' || lower === 'offline') {
+                        const derived = deriveTypeFromLive(liveData);
+                        if (derived) displayType = derived;
                     }
                     cells[1].textContent = displayType;
-
-                    cells[3].textContent = liveData.frequency || '-';
-                    cells[4].textContent = liveData.coreVoltage || '-';
-                    cells[5].textContent = liveData.temp ? `${liveData.temp.toFixed(1)}°C` : '-';
-                    cells[6].textContent = liveData.vrTemp ? `${liveData.vrTemp.toFixed(1)}°C` : '-';
-                    cells[7].textContent = liveData.hashRate ? `${liveData.hashRate.toFixed(2)} GH/s` : '-';
-                    cells[8].textContent = liveData.power ? `${liveData.power.toFixed(2)} W` : '-';
+                    cells[4].textContent = liveData.frequency ?? '-';
+                    cells[5].textContent = displayVoltage(liveData);
+                    cells[6].textContent = (liveData.temp !== undefined && liveData.temp !== null) ? `${Number(liveData.temp).toFixed(1)}°C` : '-';
+                    cells[7].textContent = (liveData.vrTemp !== undefined && liveData.vrTemp !== null) ? `${Number(liveData.vrTemp).toFixed(1)}°C` : '-';
+                    cells[8].textContent = (liveData.hashRate !== undefined && liveData.hashRate !== null) ? `${Number(liveData.hashRate).toFixed(2)} GH/s` : '-';
+                    cells[9].textContent = (liveData.power !== undefined && liveData.power !== null) ? `${Number(liveData.power).toFixed(2)} W` : '-';
                 } else {
-                    // Miner is offline or API failed
                     cells[1].textContent = miner.type || 'Offline';
-                     for (let i = 3; i <= 8; i++) cells[i].textContent = '-';
+                    for (let i = 4; i <= 9; i++) cells[i].textContent = '-';
                 }
-                
-                existingRows.delete(miner.ip);
+
+                existingRows.delete(id);
             });
 
-            // 4. Remove any rows that are left in the map
-            for (const [ip, row] of existingRows) {
+            for (const [, row] of existingRows) {
                 row.remove();
             }
 
         } catch (error) {
-            console.error("Unified refresh failed:", error);
-            logMessage("Failed to refresh miner data.", "error");
+            console.error('Unified refresh failed:', error);
+            logMessage('Failed to refresh miner data.', 'error');
         }
     }
-    
+
     async function fetchLogs() {
         try {
             const logs = await apiCall('/api/logs');
             const logOutput = document.getElementById('log-output');
             logOutput.innerHTML = logs.map(l => {
-                 const levelMatch = l.match(/\[(.*?)\]/g);
-                 if (levelMatch && levelMatch[1]) {
+                const levelMatch = l.match(/\[(.*?)\]/g);
+                if (levelMatch && levelMatch[1]) {
                     const level = levelMatch[1].replace(/[\[\]]/g, '').toLowerCase();
                     const levelColors = { info: 'text-gray-300', success: 'text-green-400', warning: 'text-yellow-400', error: 'text-red-400' };
                     const colorClass = levelColors[level] || 'text-gray-300';
                     return `<div class="${colorClass}">${l}</div>`;
-                 }
-                 return `<div>${l}</div>`; // Fallback for logs without level
+                }
+                return `<div>${l}</div>`;
             }).join('');
             logOutput.scrollTop = logOutput.scrollHeight;
-        } catch (error) { /* Already logged in apiCall */ }
+        } catch (error) {
+            /* already logged */
+        }
     }
 
     // --- Main Buttons ---
@@ -227,7 +298,8 @@
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ start_ip, end_ip })
             });
-            logMessage('Scan initiated. New miners will appear in the list upon discovery.', 'success');
+            logMessage('Scan initiated. New miners will appear as they are discovered.', 'success');
+            unifiedRefresh();
         } finally {
             closeModal('scan-modal');
         }
@@ -236,7 +308,7 @@
     async function addMiner() {
         const nickname = document.getElementById('add-nickname').value;
         const ip = document.getElementById('add-ip').value;
-        if (!ip) { alert('IP address is required.'); return; }
+        if (!ip) { alert('IP/Hostname is required.'); return; }
         try {
             await apiCall('/api/miners', {
                 method: 'POST',
@@ -256,13 +328,15 @@
         const miners = [];
         for (const row of rows) {
             const cells = row.getElementsByTagName('td');
+            const macText = (cells[2].textContent || '').trim();
             miners.push({
-                nickname: cells[0].textContent,
-                type: cells[1].textContent,
-                ip: cells[2].textContent
+                nickname: (cells[0].textContent || '').trim(),
+                type: (cells[1].textContent || '').trim(),
+                mac: (macText && macText !== '-') ? macText : '',
+                ip: (cells[3].textContent || '').trim(),
             });
         }
-        
+
         try {
             await apiCall('/api/miners/save', {
                 method: 'POST',
@@ -271,12 +345,15 @@
             });
             logMessage('Successfully saved miner configuration.', 'success');
             rows.forEach(row => {
-               if (!editingMiners.has(row.dataset.ip)) {
+                const id = row.dataset.id;
+                if (!editingMiners.has(id)) {
                     row.cells[0].contentEditable = 'false';
                     row.cells[1].contentEditable = 'false';
-               }
+                }
             });
-        } catch (error) { /* Already logged in apiCall */ }
+        } catch (error) {
+            /* already logged */
+        }
     }
 
     async function startAutotuning() {
@@ -284,7 +361,9 @@
             await apiCall('/api/autotune/start', { method: 'POST' });
             logMessage('Autotuning started for enabled miners.', 'success');
             document.getElementById('start-autotuner-btn').classList.add('opacity-50', 'cursor-not-allowed');
-        } catch (error) { /* Already logged in apiCall */ }
+        } catch (error) {
+            /* already logged */
+        }
     }
 
     async function stopAutotuning() {
@@ -292,80 +371,88 @@
             await apiCall('/api/autotune/stop', { method: 'POST' });
             logMessage('Stopping all autotuning processes...', 'warning');
             document.getElementById('start-autotuner-btn').classList.remove('opacity-50', 'cursor-not-allowed');
-        } catch (error) { /* Already logged in apiCall */ }
+        } catch (error) {
+            /* already logged */
+        }
+    }
+
+    async function applyBestSettings() {
+        try {
+            await apiCall('/api/autotune/apply-best', { method: 'POST' });
+            logMessage('Applying best settings from logs...', 'info');
+        } catch (error) {
+            /* already logged */
+        }
     }
 
     // --- Context Menu & Editing ---
     function showContextMenu(e) {
         e.preventDefault();
         const menu = document.getElementById('context-menu');
-        contextMenuIp = e.currentTarget.getAttribute('data-ip');
+        contextMenuId = e.currentTarget.getAttribute('data-id');
         menu.style.top = `${e.pageY}px`;
         menu.style.left = `${e.pageX}px`;
         menu.style.display = 'block';
     }
 
-    async function saveEditedMiner(ip) {
-        if (!editingMiners.has(ip)) return;
-
-        const row = document.querySelector(`tr[data-ip="${ip}"]`);
+    async function saveEditedMiner(id) {
+        if (!editingMiners.has(id)) return;
+        const row = document.querySelector(`tr[data-id="${id}"]`);
         if (!row) return;
 
-        editingMiners.delete(ip);
-
+        editingMiners.delete(id);
         const nicknameCell = row.cells[0];
         const typeCell = row.cells[1];
         nicknameCell.classList.remove('editing');
         typeCell.classList.remove('editing');
         nicknameCell.contentEditable = 'false';
         typeCell.contentEditable = 'false';
-        
-        logMessage(`Saving changes for ${ip}...`, 'info');
+
+        logMessage(`Saving changes for ${id}...`, 'info');
         try {
             await saveSettings();
         } catch (error) {
-            logMessage(`Failed to save changes for ${ip}. Reverting.`, 'error');
+            logMessage(`Failed to save changes for ${id}. Reverting.`, 'error');
+            unifiedRefresh();
         }
     }
 
     function editMinerSettings() {
-        if (!contextMenuIp) return;
-        const row = document.querySelector(`tr[data-ip="${contextMenuIp}"]`);
-        
-        if (row && !editingMiners.has(contextMenuIp)) {
-            editingMiners.add(contextMenuIp);
+        if (!contextMenuId) return;
+        const row = document.querySelector(`tr[data-id="${contextMenuId}"]`);
+
+        if (row && !editingMiners.has(contextMenuId)) {
+            editingMiners.add(contextMenuId);
 
             const nicknameCell = row.cells[0];
             const typeCell = row.cells[1];
-
             nicknameCell.classList.add('editing');
             typeCell.classList.add('editing');
-
             nicknameCell.contentEditable = 'true';
             typeCell.contentEditable = 'true';
 
             const handleBlur = () => {
                 setTimeout(() => {
-                    const activeElement = document.activeElement;
-                    if (activeElement !== nicknameCell && activeElement !== typeCell) {
-                       saveEditedMiner(contextMenuIp);
+                    const active = document.activeElement;
+                    if (active !== nicknameCell && active !== typeCell) {
+                        saveEditedMiner(contextMenuId);
                     }
-                }, 100); 
+                }, 100);
             };
-            
+
             const handleKeydown = (event) => {
-                 if (event.key === 'Enter') {
+                if (event.key === 'Enter') {
                     event.preventDefault();
                     event.target.blur();
-                 } else if (event.key === 'Escape') {
-                    editingMiners.delete(contextMenuIp);
+                } else if (event.key === 'Escape') {
+                    editingMiners.delete(contextMenuId);
                     nicknameCell.classList.remove('editing');
                     typeCell.classList.remove('editing');
                     nicknameCell.contentEditable = 'false';
                     typeCell.contentEditable = 'false';
-                    logMessage(`Canceled editing for ${contextMenuIp}.`, 'info');
-                    unifiedRefresh(); // Force a refresh to restore original values
-                 }
+                    logMessage(`Canceled editing for ${contextMenuId}.`, 'info');
+                    unifiedRefresh();
+                }
             };
 
             nicknameCell.addEventListener('blur', handleBlur, { once: true });
@@ -374,54 +461,57 @@
             typeCell.addEventListener('keydown', handleKeydown);
 
             nicknameCell.focus();
-            logMessage(`Editing mode for ${contextMenuIp}. Press Enter or click away to save. Press Esc to cancel.`, 'info');
+            logMessage(`Editing mode for ${contextMenuId}. Press Enter or click away to save. Press Esc to cancel.`, 'info');
         }
         document.getElementById('context-menu').style.display = 'none';
     }
 
     async function refreshMiner() {
-        if (!contextMenuIp) return;
-        logMessage(`Refreshing data for ${contextMenuIp}...`, 'info');
-        const row = document.querySelector(`tr[data-ip="${contextMenuIp}"]`);
+        if (!contextMenuId) return;
+        logMessage(`Refreshing data for ${contextMenuId}...`, 'info');
+        const row = document.querySelector(`tr[data-id="${contextMenuId}"]`);
         if (!row) return;
 
         try {
-            const data = await apiCall(`/api/miner-info/${contextMenuIp}`);
+            const data = await apiCall(`/api/miner-info/${encodeURIComponent(contextMenuId)}`);
             const cells = row.cells;
-            cells[1].textContent = data.type || 'Unknown';
-            cells[3].textContent = data.frequency || '-';
-            cells[4].textContent = data.coreVoltage || '-';
-            cells[5].textContent = data.temp ? `${data.temp.toFixed(1)}°C` : '-';
-            cells[6].textContent = data.vrTemp ? `${data.vrTemp.toFixed(1)}°C` : '-';
-            cells[7].textContent = data.hashRate ? `${data.hashRate.toFixed(2)} GH/s` : '-';
-            cells[8].textContent = data.power ? `${data.power.toFixed(2)} W` : '-';
+            const derived = deriveTypeFromLive(data);
+            cells[1].textContent = derived || cells[1].textContent || 'Unknown';
+            cells[4].textContent = data.frequency ?? '-';
+            cells[5].textContent = displayVoltage(data);
+            cells[6].textContent = (data.temp !== undefined && data.temp !== null) ? `${Number(data.temp).toFixed(1)}°C` : '-';
+            cells[7].textContent = (data.vrTemp !== undefined && data.vrTemp !== null) ? `${Number(data.vrTemp).toFixed(1)}°C` : '-';
+            cells[8].textContent = (data.hashRate !== undefined && data.hashRate !== null) ? `${Number(data.hashRate).toFixed(2)} GH/s` : '-';
+            cells[9].textContent = (data.power !== undefined && data.power !== null) ? `${Number(data.power).toFixed(2)} W` : '-';
         } catch (error) {
-            logMessage(`Failed to refresh miner ${contextMenuIp}. It may be offline.`, 'warning');
+            logMessage(`Failed to refresh miner ${contextMenuId}. It may be offline.`, 'warning');
         }
         document.getElementById('context-menu').style.display = 'none';
     }
 
     async function restartMiner() {
-        if (contextMenuIp) {
-            await apiCall(`/api/restart-miner/${contextMenuIp}`, { method: 'POST' });
+        if (contextMenuId) {
+            await apiCall(`/api/restart-miner/${encodeURIComponent(contextMenuId)}`, { method: 'POST' });
         }
         document.getElementById('context-menu').style.display = 'none';
     }
+
     async function openMinerWebUI() {
-        if (contextMenuIp) {
-            await apiCall(`/api/open-web-ui/${contextMenuIp}`);
+        if (contextMenuId) {
+            await apiCall(`/api/open-web-ui/${encodeURIComponent(contextMenuId)}`);
         }
         document.getElementById('context-menu').style.display = 'none';
     }
+
     async function deleteMiner() {
-        if (contextMenuIp && confirm(`Are you sure you want to delete miner ${contextMenuIp}?`)) {
-            await apiCall(`/api/miners/${contextMenuIp}`, { method: 'DELETE' });
+        if (contextMenuId && confirm(`Are you sure you want to delete miner ${contextMenuId}?`)) {
+            await apiCall(`/api/miners/${encodeURIComponent(contextMenuId)}`, { method: 'DELETE' });
             unifiedRefresh();
         }
         document.getElementById('context-menu').style.display = 'none';
     }
 
-    // --- Modals Logic ---
+    // --- Modals ---
     function openModal(id) { document.getElementById(id).style.display = 'block'; }
     function closeModal(id) { document.getElementById(id).style.display = 'none'; }
     function openScanModal() { openModal('scan-modal'); }
@@ -431,22 +521,35 @@
         try {
             configData = await apiCall('/api/settings');
             const form = document.getElementById('global-settings-form');
+
+            const dropThreshold = (configData.hashrate_drop_threshold_pct !== undefined && configData.hashrate_drop_threshold_pct !== null)
+                ? configData.hashrate_drop_threshold_pct : 1.0;
+            const dropSets = (configData.hashrate_drop_consecutive_sample_sets !== undefined && configData.hashrate_drop_consecutive_sample_sets !== null)
+                ? configData.hashrate_drop_consecutive_sample_sets : 5;
+
             form.innerHTML = `
                 <div class="grid grid-cols-2 gap-4">
-                <p>Voltage Step (mV): <input type="number" id="gs-voltage_step" value="${configData.voltage_step || 10}"></p>
-                <p>Frequency Step (MHz): <input type="number" id="gs-frequency_step" value="${configData.frequency_step || 5}"></p>
-                <p>Monitor Interval (sec): <input type="number" id="gs-monitor_interval" value="${configData.monitor_interval || 10}"></p>
-                <p>Default Target Temp (°C): <input type="number" id="gs-default_target_temp" value="${configData.default_target_temp || 85}"></p>
-                <p>Temp Tolerance (°C): <input type="number" id="gs-temp_tolerance" value="${configData.temp_tolerance || 2}"></p>
-                <p>Autotuner UI Refresh (sec): <input type="number" id="gs-refresh_interval" value="${configData.refresh_interval || 5}"></p>
-                <p>Daily Reset Time (HH:MM): <input type="text" id="gs-daily_reset_time" value="${configData.daily_reset_time || '03:00'}"></p>
-                <p>Flatline Repeat Count: <input type="number" id="gs-flatline_hashrate_repeat_count" value="${configData.flatline_hashrate_repeat_count || 5}"></p>
-                <label class="flex items-center"><input type="checkbox" id="gs-enforce_safe_pairing" ${configData.enforce_safe_pairing ? 'checked' : ''}> Enforce Safe Tiers</label>
-                <label class="flex items-center"><input type="checkbox" id="gs-daily_reset_enabled" ${configData.daily_reset_enabled ? 'checked' : ''}> Enable Daily Reset</label>
-                <label class="flex items-center"><input type="checkbox" id="gs-flatline_detection_enabled" ${configData.flatline_detection_enabled ? 'checked' : ''}> Enable Flatline Detection</label>
-                </div>`;
+                    <p>Voltage Step (mV): <input type="number" id="gs-voltage_step" value="${configData.voltage_step || 10}"></p>
+                    <p>Frequency Step (MHz): <input type="number" id="gs-frequency_step" value="${configData.frequency_step || 5}"></p>
+                    <p>Monitor Interval (sec): <input type="number" id="gs-monitor_interval" value="${configData.monitor_interval || 5}"></p>
+                    <p>Default Target Temp (°C): <input type="number" id="gs-default_target_temp" value="${configData.default_target_temp || 50}"></p>
+                    <p>Temp Tolerance (°C): <input type="number" id="gs-temp_tolerance" value="${configData.temp_tolerance || 2}"></p>
+                    <p>Auto Update Interval (sec): <input type="number" id="gs-refresh_interval" value="${configData.refresh_interval || 60}"></p>
+                    <p>Autotuner Settle Time (sec): <input type="number" id="gs-autotune_settle_time" value="${configData.autotune_settle_time || 30}"></p>
+                    <p>Hash rate Drop Threshold (%): <input type="number" step="0.1" id="gs-hashrate_drop_threshold_pct" value="${dropThreshold}"></p>
+                    <p>Hash rate Drop consecutive sample sets: <input type="number" id="gs-hashrate_drop_consecutive_sample_sets" value="${dropSets}"></p>
+                    <p>Daily Reset Time (HH:MM): <input type="text" id="gs-daily_reset_time" value="${configData.daily_reset_time || '03:00'}"></p>
+                    <p>Flatline Repeat Count: <input type="number" id="gs-flatline_hashrate_repeat_count" value="${configData.flatline_hashrate_repeat_count || 5}"></p>
+                    <label class="flex items-center"><input type="checkbox" id="gs-enforce_safe_pairing" ${configData.enforce_safe_pairing ? 'checked' : ''}> Enforce Safe Tiers</label>
+                    <label class="flex items-center"><input type="checkbox" id="gs-daily_reset_enabled" ${configData.daily_reset_enabled ? 'checked' : ''}> Enable Daily Reset</label>
+                    <label class="flex items-center"><input type="checkbox" id="gs-flatline_detection_enabled" ${configData.flatline_detection_enabled ? 'checked' : ''}> Enable Flatline Detection</label>
+                </div>
+            `;
+
             openModal('global-settings-modal');
-        } catch (error) { /* Already logged */ }
+        } catch (error) {
+            /* already logged */
+        }
     }
 
     async function saveGlobalSettings() {
@@ -456,12 +559,19 @@
         configData.default_target_temp = parseInt(document.getElementById('gs-default_target_temp').value);
         configData.temp_tolerance = parseInt(document.getElementById('gs-temp_tolerance').value);
         configData.refresh_interval = parseInt(document.getElementById('gs-refresh_interval').value);
+        configData.autotune_settle_time = parseInt(document.getElementById('gs-autotune_settle_time').value);
+
+        const dt = parseFloat(document.getElementById('gs-hashrate_drop_threshold_pct').value);
+        const ds = parseInt(document.getElementById('gs-hashrate_drop_consecutive_sample_sets').value);
+        configData.hashrate_drop_threshold_pct = isNaN(dt) ? 1.0 : dt;
+        configData.hashrate_drop_consecutive_sample_sets = isNaN(ds) ? 5 : ds;
+
         configData.daily_reset_time = document.getElementById('gs-daily_reset_time').value;
         configData.flatline_hashrate_repeat_count = parseInt(document.getElementById('gs-flatline_hashrate_repeat_count').value);
         configData.enforce_safe_pairing = document.getElementById('gs-enforce_safe_pairing').checked;
         configData.daily_reset_enabled = document.getElementById('gs-daily_reset_enabled').checked;
         configData.flatline_detection_enabled = document.getElementById('gs-flatline_detection_enabled').checked;
-        
+
         try {
             await apiCall('/api/settings', {
                 method: 'POST',
@@ -479,7 +589,30 @@
             configData = await apiCall('/api/settings');
             const miners = configData.miners || [];
             const form = document.getElementById('autotuner-settings-form');
-            let tableHTML = `<table class="w-full text-sm text-left text-gray-400">
+
+            const goal = configData.autotune_goal || 'best_hashrate';
+            const goalLabel = {
+                'best_hashrate': 'Best Hashrate',
+                'sound': 'Sound (future)',
+                'efficiency': 'Efficiency (future)'
+            };
+
+            let headerHTML = `
+                <div class="flex flex-wrap items-center gap-3 mb-3">
+                    <div class="text-xs text-gray-400">Target Hashrate is in GH/s. Leave blank to use the tier target (if enabled) or computed expected hashrate.</div>
+                    <div class="ml-auto flex items-center gap-2">
+                        <span class="text-sm">Tuning goal:</span>
+                        <select id="at-autotune_goal">
+                            <option value="best_hashrate" ${goal === 'best_hashrate' ? 'selected' : ''}>Best Hashrate</option>
+                            <option value="sound" ${goal === 'sound' ? 'selected' : ''}>Sound</option>
+                            <option value="efficiency" ${goal === 'efficiency' ? 'selected' : ''}>Efficiency</option>
+                        </select>
+                    </div>
+                </div>
+            `;
+
+            let tableHTML = `${headerHTML}
+                <table class="w-full text-sm text-left text-gray-400">
                 <thead class="text-xs uppercase bg-gray-700 text-gray-300">
                     <tr>
                         <th class="p-2">Enable</th>
@@ -493,22 +626,33 @@
                         <th class="p-2">Max Temp</th>
                         <th class="p-2">Max Watts</th>
                         <th class="p-2">Max VR Temp</th>
+                        <th class="p-2">Target GH/s</th>
                         <th class="p-2">Actions</th>
                     </tr>
                 </thead><tbody>`;
+
             miners.forEach((miner, i) => {
+                const id = getMinerId(miner);
+                const mac = (miner.mac && miner.mac.trim()) ? miner.mac.trim() : '-';
+                const ip = miner.ip || '-';
+                const minerLabel = `
+                    <div>${miner.nickname || ''}</div>
+                    <div class="text-xs text-gray-500">MAC: <span class="mono">${mac}</span><br>IP: <span class="mono">${ip}</span></div>
+                `;
+
                 tableHTML += `<tr class="border-b border-gray-700">
                     <td class="p-2"><input type="checkbox" id="at-enabled-${i}" ${miner.enabled ? 'checked' : ''}></td>
-                    <td class="p-2">${miner.nickname}(${miner.ip})</td>
-                    <td class="p-2"><input type="number" id="at-min_freq-${i}" value="${miner.min_freq || ''}" class="w-20"></td>
-                    <td class="p-2"><input type="number" id="at-max_freq-${i}" value="${miner.max_freq || ''}" class="w-20"></td>
-                    <td class="p-2"><input type="number" id="at-start_freq-${i}" value="${miner.start_freq || ''}" class="w-20"></td>
-                    <td class="p-2"><input type="number" id="at-min_volt-${i}" value="${miner.min_volt || ''}" class="w-20"></td>
-                    <td class="p-2"><input type="number" id="at-max_volt-${i}" value="${miner.max_volt || ''}" class="w-20"></td>
-                    <td class="p-2"><input type="number" id="at-start_volt-${i}" value="${miner.start_volt || ''}" class="w-20"></td>
-                    <td class="p-2"><input type="number" id="at-max_temp-${i}" value="${miner.max_temp || ''}" class="w-20"></td>
-                    <td class="p-2"><input type="number" id="at-max_watts-${i}" value="${miner.max_watts || ''}" class="w-20"></td>
-                    <td class="p-2"><input type="number" id="at-max_vr_temp-${i}" value="${miner.max_vr_temp || ''}" class="w-20"></td>
+                    <td class="p-2">${minerLabel}</td>
+                    <td class="p-2"><input type="number" id="at-min_freq-${i}" value="${miner.min_freq ?? ''}" class="w-20"></td>
+                    <td class="p-2"><input type="number" id="at-max_freq-${i}" value="${miner.max_freq ?? ''}" class="w-20"></td>
+                    <td class="p-2"><input type="number" id="at-start_freq-${i}" value="${miner.start_freq ?? ''}" class="w-20"></td>
+                    <td class="p-2"><input type="number" id="at-min_volt-${i}" value="${miner.min_volt ?? ''}" class="w-20"></td>
+                    <td class="p-2"><input type="number" id="at-max_volt-${i}" value="${miner.max_volt ?? ''}" class="w-20"></td>
+                    <td class="p-2"><input type="number" id="at-start_volt-${i}" value="${miner.start_volt ?? ''}" class="w-20"></td>
+                    <td class="p-2"><input type="number" id="at-max_temp-${i}" value="${miner.max_temp ?? ''}" class="w-20"></td>
+                    <td class="p-2"><input type="number" id="at-max_watts-${i}" value="${miner.max_watts ?? ''}" class="w-20"></td>
+                    <td class="p-2"><input type="number" id="at-max_vr_temp-${i}" value="${miner.max_vr_temp ?? ''}" class="w-20"></td>
+                    <td class="p-2"><input type="number" step="0.01" id="at-target_hashrate-${i}" value="${miner.target_hashrate ?? ''}" class="w-28" placeholder="e.g. 1200"></td>
                     <td class="p-2">
                         <div class="flex gap-1">
                             <button onclick="copyAutotunerRow(${i})" class="btn btn-small">Copy</button>
@@ -517,9 +661,12 @@
                     </td>
                 </tr>`;
             });
+
             form.innerHTML = tableHTML + '</tbody></table>';
             openModal('autotuner-settings-modal');
-        } catch (error) { /* Already logged */ }
+        } catch (error) {
+            /* already logged */
+        }
     }
 
     function copyAutotunerRow(index) {
@@ -533,6 +680,7 @@
             max_temp: document.getElementById(`at-max_temp-${index}`).value,
             max_watts: document.getElementById(`at-max_watts-${index}`).value,
             max_vr_temp: document.getElementById(`at-max_vr_temp-${index}`).value,
+            target_hashrate: document.getElementById(`at-target_hashrate-${index}`).value,
         };
         logMessage(`Copied settings from row ${index + 1}.`, 'info');
     }
@@ -551,11 +699,15 @@
         document.getElementById(`at-max_temp-${index}`).value = autotunerClipboard.max_temp;
         document.getElementById(`at-max_watts-${index}`).value = autotunerClipboard.max_watts;
         document.getElementById(`at-max_vr_temp-${index}`).value = autotunerClipboard.max_vr_temp;
+        document.getElementById(`at-target_hashrate-${index}`).value = autotunerClipboard.target_hashrate;
         logMessage(`Pasted settings to row ${index + 1}.`, 'info');
     }
-    
+
     async function saveAutotunerSettings() {
         const miners = configData.miners || [];
+
+        configData.autotune_goal = document.getElementById('at-autotune_goal').value;
+
         miners.forEach((miner, i) => {
             miner.enabled = document.getElementById(`at-enabled-${i}`).checked;
             miner.min_freq = parseInt(document.getElementById(`at-min_freq-${i}`).value) || null;
@@ -567,8 +719,11 @@
             miner.max_temp = parseInt(document.getElementById(`at-max_temp-${i}`).value) || null;
             miner.max_watts = parseInt(document.getElementById(`at-max_watts-${i}`).value) || null;
             miner.max_vr_temp = parseInt(document.getElementById(`at-max_vr_temp-${i}`).value) || null;
+
+            const th = document.getElementById(`at-target_hashrate-${i}`).value;
+            miner.target_hashrate = (th === '' || th === null || th === undefined) ? null : (parseFloat(th) || null);
         });
-        
+
         try {
             await apiCall('/api/settings', {
                 method: 'POST',
@@ -586,19 +741,16 @@
         unifiedRefresh();
         fetchLogs();
 
-        // Hide context menu on click outside
         document.addEventListener('click', (e) => {
             if (!document.getElementById('context-menu').contains(e.target)) {
                 document.getElementById('context-menu').style.display = 'none';
             }
         });
 
-        // Set up periodic refresh
-        setInterval(fetchLogs, 5000); 
-        setInterval(unifiedRefresh, 15000); 
+        setInterval(fetchLogs, 5000);
+        setInterval(unifiedRefresh, 15000);
     };
 </script>
 
 </body>
 </html>
-
