@@ -37,6 +37,8 @@ CSV_FIELDS = [
     "joules_per_th",
     "fan_speed_pct",
     "vr_temp_c",
+    "asic_temp_c",
+    "board_temp_c",
 ]
 # ---- Outlier filtering for metrics CSV selection ----
 # These protect against bad telemetry rows (e.g., impossible PH/s readings).
@@ -342,6 +344,253 @@ def _select_best_settings_from_metrics_csv(
         return None
 
 
+
+def _select_settings_near_target_hashrate_from_metrics_csv(
+    csv_path: str,
+    target_hashrate_ghs: float,
+    tolerance_pct: float = 3.0,
+    min_freq=None,
+    max_freq=None,
+    min_volt=None,
+    max_volt=None,
+):
+    """Select settings near a target hashrate from a miner's metrics CSV.
+
+    Intended for flatline recovery: choose a profile that's *roughly* at the requested
+    target hashrate, prioritizing best efficiency (lowest J/TH).
+
+    Selection:
+      - Filter rows to those within a tolerance band around target hashrate
+        (tolerance band widens if no rows match).
+      - Choose lowest *rounded* efficiency (J/TH, 2 decimals), then closest to target,
+        then lowest error rate, then highest rounded hashrate.
+
+    Applies the same outlier filtering and rounding rules as _select_best_settings_from_metrics_csv.
+    """
+
+    def _to_float(x):
+        try:
+            if x is None or x == "":
+                return None
+            return float(x)
+        except Exception:
+            return None
+
+    def _mad(values):
+        if not values:
+            return 0.0
+        med = statistics.median(values)
+        devs = [abs(v - med) for v in values]
+        return float(statistics.median(devs))
+
+    try:
+        if not csv_path or not os.path.exists(csv_path):
+            return None
+        try:
+            target_hashrate_ghs = float(target_hashrate_ghs)
+        except Exception:
+            return None
+        if target_hashrate_ghs <= 0:
+            return None
+
+        raw = []
+        with open(csv_path, "r", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                freq = _to_float(row.get("frequency_mhz"))
+                volt = _to_float(row.get("voltage_mv"))
+                h = _to_float(row.get("hashrate_ghs"))
+                if not freq or not volt or not h:
+                    continue
+
+                # Basic sanity
+                if h <= 0 or freq <= 0 or volt <= 0:
+                    continue
+
+                # Hard outlier caps (protect against telemetry glitches)
+                if h > MAX_REASONABLE_HASHRATE_GHS:
+                    continue
+
+                # Optional bounds
+                if min_freq is not None and freq < float(min_freq):
+                    continue
+                if max_freq is not None and freq > float(max_freq):
+                    continue
+                if min_volt is not None and volt < float(min_volt):
+                    continue
+                if max_volt is not None and volt > float(max_volt):
+                    continue
+
+                j = _to_float(row.get("joules_per_th"))
+                err = _to_float(row.get("error_pct"))
+                fan = _to_float(row.get("fan_speed_pct"))
+
+                # Efficiency sanity (ignore obviously broken values)
+                if j is not None:
+                    if j < MIN_REASONABLE_J_PER_TH or j > MAX_REASONABLE_J_PER_TH:
+                        continue
+
+                raw.append({
+                    "freq": freq,
+                    "volt": volt,
+                    "hash": h,
+                    "joules": j if j is not None else float("inf"),
+                    "error": err if err is not None else float("inf"),
+                    "fan": fan if fan is not None else float("inf"),
+                })
+
+        if not raw:
+            return None
+
+        # Robust outlier filtering (MAD-based) when we have enough points
+        filtered = raw
+        if len(raw) >= 8:
+            hashes = [r["hash"] for r in raw if r["hash"] != float("inf")]
+            effs = [r["joules"] for r in raw if r["joules"] not in (None, float("inf"))]
+
+            h_med = statistics.median(hashes) if hashes else None
+            h_mad = _mad(hashes) if hashes else 0.0
+
+            e_med = statistics.median(effs) if effs else None
+            e_mad = _mad(effs) if effs else 0.0
+
+            h_hi = (h_med + 10 * h_mad) if (h_med is not None and h_mad > 0) else None
+            e_lo = (e_med - 10 * e_mad) if (e_med is not None and e_mad > 0) else None
+            e_hi = (e_med + 10 * e_mad) if (e_med is not None and e_mad > 0) else None
+
+            tmp = []
+            for r in raw:
+                if h_hi is not None and r["hash"] > h_hi:
+                    continue
+                if r["joules"] != float("inf"):
+                    if e_lo is not None and r["joules"] < e_lo:
+                        continue
+                    if e_hi is not None and r["joules"] > e_hi:
+                        continue
+                tmp.append(r)
+            if tmp:
+                filtered = tmp
+
+        # Build candidates with rounded metrics and diff-to-target
+        candidates_all = []
+        for r in filtered:
+            h = r["hash"]
+            j = r["joules"]
+            err = r["error"]
+            # Rounded metrics for selection
+            rounded_hash = int(_round_half_up(h / 10.0, 0) * 10)
+            rounded_eff = _round_half_up(j, 2) if j != float("inf") else float("inf")
+            candidates_all.append({
+                **r,
+                "rounded_hash": rounded_hash,
+                "rounded_eff": rounded_eff,
+                "abs_diff": abs(h - target_hashrate_ghs),
+            })
+
+        if not candidates_all:
+            return None
+
+        # Widen tolerance if we have no hits.
+        tol_schedule = [float(tolerance_pct), 5.0, 8.0]
+        chosen_candidates = None
+        for tol in tol_schedule:
+            tol_abs = target_hashrate_ghs * (tol / 100.0)
+            hits = [c for c in candidates_all if c["abs_diff"] <= tol_abs]
+            if hits:
+                chosen_candidates = hits
+                break
+
+        # If still nothing, pick the closest point overall (but still prioritize efficiency)
+        if not chosen_candidates:
+            chosen_candidates = candidates_all
+
+        # Sort: best efficiency, then closest to target, then lowest error, then highest rounded hash
+        chosen_candidates.sort(key=lambda c: (c["rounded_eff"], c["abs_diff"], c["error"], -c["rounded_hash"]))
+        best = chosen_candidates[0]
+
+        return {
+            "frequency_mhz": int(round(best["freq"])),
+            "voltage_mv": int(round(best["volt"])),
+            "hashrate_ghs": float(best["hash"]),
+            "joules_per_th": float(best["joules"]) if best["joules"] != float("inf") else float("nan"),
+            "error_pct": float(best["error"]) if best["error"] != float("inf") else float("nan"),
+            "fan_speed_pct": float(best["fan"]) if best["fan"] != float("inf") else float("nan"),
+            "rounded_hash": int(best["rounded_hash"]),
+            "rounded_eff": float(best["rounded_eff"]) if best["rounded_eff"] != float("inf") else float("nan"),
+            "abs_diff": float(best["abs_diff"]),
+        }
+    except Exception:
+        return None
+
+
+def _wait_for_hashrate_recovery(
+    bitaxe_ip: str,
+    wait_seconds: float = 60.0,
+    min_hashrate_ghs: float = 1000.0,
+    poll_interval: float = 5.0,
+) -> bool:
+    """Wait up to wait_seconds for the miner to recover after a reboot.
+
+    Recovery criteria (per your spec):
+      - hashrate >= min_hashrate_ghs (default 1000 GH/s)
+        OR
+      - shares are increasing (accepted + rejected increases across polls)
+
+    This is used during flatline recovery after a reboot.
+    """
+    try:
+        end = time.time() + float(wait_seconds)
+    except Exception:
+        end = time.time() + 60.0
+
+    prev_total_shares = None
+
+    while running and time.time() < end:
+        info = get_system_info(bitaxe_ip)
+        if isinstance(info, dict):
+            # 1) Hashrate threshold
+            try:
+                h = info.get("hashRate")
+                if h is None:
+                    h = info.get("hashRate_1m")
+                h = float(h or 0.0)
+                if h >= float(min_hashrate_ghs):
+                    return True
+            except Exception:
+                pass
+
+            # 2) Shares increasing (accepted+rejected)
+            try:
+                acc = None
+                rej = None
+                try:
+                    # Prefer the shared key lists used elsewhere in the script when available.
+                    acc = _get_first_int(info, _ACCEPTED_KEYS)
+                    rej = _get_first_int(info, _REJECTED_KEYS)
+                except Exception:
+                    acc = info.get("sharesAccepted")
+                    rej = info.get("sharesRejected")
+
+                acc_i = int(acc) if acc not in (None, "") else None
+                rej_i = int(rej) if rej not in (None, "") else None
+                if acc_i is not None or rej_i is not None:
+                    total = (acc_i or 0) + (rej_i or 0)
+                    if prev_total_shares is None:
+                        prev_total_shares = total
+                    else:
+                        # Counters can reset on reboot; treat a drop as "new baseline"
+                        if total < prev_total_shares:
+                            prev_total_shares = total
+                        elif total > prev_total_shares:
+                            return True
+                        else:
+                            prev_total_shares = total
+            except Exception:
+                pass
+
+        time.sleep(poll_interval)
+    return False
+
 def load_scaling_table():
     try:
         df = pd.read_csv("cpu_voltage_scaling_safeguards.csv")
@@ -466,6 +715,7 @@ def _summarize_observation(samples):
     Summarize an observation window of samples.
     Returns dict with averages and derived metrics:
       - avg_temp, avg_vr_temp, avg_hash_rate, avg_power
+      - avg_asic_temp, avg_board_temp
       - avg_j_per_th (J/TH)  [power in W, hashrate in GH/s]
       - err_rate (0..1) if available
     """
@@ -481,10 +731,17 @@ def _summarize_observation(samples):
 
     fan_vals = [s.get("fan_speed") for s in samples if s.get("fan_speed") is not None]
 
+    # Optional board / ASIC temps
+    asic_vals = [s.get("asic_temp") for s in samples if s.get("asic_temp") is not None]
+    board_vals = [s.get("board_temp") for s in samples if s.get("board_temp") is not None]
+
     avg_temp = sum_temp / n
     avg_vr_temp = sum_vr_temp / n
     avg_hash_rate = sum_hash / n
     avg_power = sum_power / n
+
+    avg_asic_temp = (sum(asic_vals) / len(asic_vals)) if asic_vals else avg_temp
+    avg_board_temp = (sum(board_vals) / len(board_vals)) if board_vals else None
 
     avg_fan_speed = (sum(fan_vals) / len(fan_vals)) if fan_vals else None
 
@@ -572,6 +829,8 @@ def _summarize_observation(samples):
     return {
         "avg_temp": avg_temp,
         "avg_vr_temp": avg_vr_temp,
+        "avg_asic_temp": avg_asic_temp,
+        "avg_board_temp": avg_board_temp,
         "avg_hash_rate": avg_hash_rate,
         "avg_power": avg_power,
         "avg_fan_speed": avg_fan_speed,
@@ -870,6 +1129,17 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             # Instantaneous readings
             temp = _coerce_float(info.get("temp", 0)) or 0.0
             vr_temp = _coerce_float(info.get("vrTemp", 0)) or 0.0
+            # Optional second temperature sensor (often board temp). Some firmware reports -1 when unavailable.
+            temp2 = _coerce_float(info.get("temp2", None))
+            if temp2 is None:
+                temp2 = _coerce_float(info.get("boardTemp", None))
+            if temp2 is not None:
+                try:
+                    if float(temp2) < -20.0:
+                        temp2 = None
+                except Exception:
+                    temp2 = None
+
             hash_rate = _coerce_float(info.get("hashRate", 0)) or 0.0
             power_consumption = _coerce_float(info.get("power", 0)) or 0.0
 
@@ -956,6 +1226,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 "ts": now,
                 "temp": float(temp),
                 "vr_temp": float(vr_temp),
+                "asic_temp": float(temp),
+                "board_temp": float(temp2) if temp2 is not None else None,
                 "hash_rate": float(hash_rate),
                 "power": float(power_consumption),
                 "fan_speed": float(fan_speed) if fan_speed is not None else None,
@@ -980,6 +1252,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             stats = _summarize_observation(samples_list)
             avg_temp = stats.get("avg_temp", temp)
             avg_vr_temp = stats.get("avg_vr_temp", vr_temp)
+            avg_asic_temp = stats.get("avg_asic_temp", avg_temp)
+            avg_board_temp = stats.get("avg_board_temp", None)
             avg_hash_rate = stats.get("avg_hash_rate", hash_rate)
             avg_power = stats.get("avg_power", power_consumption)
             avg_fan_speed = stats.get("avg_fan_speed", None)
@@ -1013,6 +1287,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     "joules_per_th": round(float(avg_j_per_th), 6) if avg_j_per_th is not None else "",
                     "fan_speed_pct": round(float(avg_fan_speed), 3) if avg_fan_speed is not None else "",
                     "vr_temp_c": round(float(avg_vr_temp), 3) if avg_vr_temp is not None else "",
+                    "asic_temp_c": round(float(avg_asic_temp), 3) if avg_asic_temp is not None else "",
+                    "board_temp_c": round(float(avg_board_temp), 3) if avg_board_temp is not None else "",
                 },
             )
 
@@ -1030,6 +1306,13 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             )
 
             # ---- Flatline recovery (only when at max freq OR max volt) ----
+            # Staged recovery (autotuning continues; no automatic stop):
+            #   1) Pick best-known settings from log (highest hashrate, then best efficiency),
+            #      reduce frequency by 25 MHz, reboot, and wait up to 60 seconds for hashing to resume.
+            #   2) If still not recovered: reduce frequency by another 25 MHz AND reduce voltage by 10 mV,
+            #      reboot, and wait up to 60 seconds.
+            #   3) If still flatlined: pick a profile roughly 10% below the best hashrate with best efficiency,
+            #      apply + reboot, and continue autotuning.
             if flatline_enabled and flatline_repeat_count >= 2:
                 window_hashrate_history.append(float(avg_hash_rate))
                 if len(window_hashrate_history) > flatline_repeat_count:
@@ -1042,38 +1325,115 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         if at_max:
                             logs_dir = config.get("logs_dir", DEFAULT_LOGS_DIR) or DEFAULT_LOGS_DIR
                             existing_csv = _find_metrics_csv_for_mac(runtime_mac, logs_dir=logs_dir)
-                            if existing_csv and os.path.exists(existing_csv):
-                                goal = config.get("autotune_goal", "best_hashrate")
-                                best = _select_best_settings_from_metrics_csv(
+
+                            def _apply_and_reboot(freq_mhz: int, volt_mv: int, label: str):
+                                nonlocal current_frequency, current_voltage, last_setting_change_time
+                                log_callback(
+                                    f"{bitaxe_ip} -> {label}: applying {freq_mhz} MHz / {volt_mv} mV and rebooting.",
+                                    "error",
+                                )
+                                log_callback(set_system_settings(bitaxe_ip, int(volt_mv), int(freq_mhz)), "info")
+                                current_voltage, current_frequency = int(volt_mv), int(freq_mhz)
+                                last_setting_change_time = time.time()
+                                _reset_observation()
+                                window_hashrate_history.clear()
+                                log_callback(restart_bitaxe(bitaxe_ip), "warning")
+
+                            # If we don't have a logfile, fall back to original start settings (but keep autotuning on)
+                            if not existing_csv or not os.path.exists(existing_csv):
+                                _apply_and_reboot(
+                                    int(original_start_frequency),
+                                    int(original_start_voltage),
+                                    f"Flatline detected at max settings but no logfile found. Using default start settings {original_start_frequency}MHz / {original_start_voltage}mV",
+                                )
+                                _wait_for_hashrate_recovery(bitaxe_ip, wait_seconds=60, min_hashrate_ghs=1000.0)
+                                time.sleep(SAMPLE_INTERVAL)
+                                continue
+
+                            # Best-known profile (highest hashrate, then best efficiency)
+                            best = _select_best_settings_from_metrics_csv(
+                                existing_csv,
+                                goal="best_hashrate",
+                                min_freq=min_freq,
+                                max_freq=max_freq,
+                                min_volt=min_volt,
+                                max_volt=max_volt,
+                            )
+                            if not best:
+                                _apply_and_reboot(
+                                    int(original_start_frequency),
+                                    int(original_start_voltage),
+                                    f"Flatline detected at max settings but logfile had no usable rows. Using default start settings {original_start_frequency}MHz / {original_start_voltage}mV",
+                                )
+                                _wait_for_hashrate_recovery(bitaxe_ip, wait_seconds=60, min_hashrate_ghs=1000.0)
+                                time.sleep(SAMPLE_INTERVAL)
+                                continue
+
+                            base_freq = int(best["frequency_mhz"])
+                            base_volt = int(best["voltage_mv"])
+                            base_hash = float(best.get("hashrate_ghs", 0.0) or 0.0)
+
+                            # Attempt 1: best -25 MHz, same voltage
+                            freq1 = max(int(min_freq), base_freq - 25)
+                            volt1 = base_volt
+                            _apply_and_reboot(
+                                freq1,
+                                volt1,
+                                f"Flatline recovery attempt 1 (best {base_freq}MHz/{base_volt}mV -> {freq1}MHz/{volt1}mV)",
+                            )
+
+                            if _wait_for_hashrate_recovery(bitaxe_ip, wait_seconds=60, min_hashrate_ghs=1000.0):
+                                log_callback(f"{bitaxe_ip} -> Flatline recovery attempt 1 succeeded. Continuing autotuning.", "warning")
+                                time.sleep(SAMPLE_INTERVAL)
+                                continue
+
+                            # Attempt 2: -25 MHz again and -10 mV
+                            freq2 = max(int(min_freq), freq1 - 25)
+                            volt2 = max(int(min_volt), volt1 - 10)
+                            _apply_and_reboot(
+                                freq2,
+                                volt2,
+                                f"Flatline recovery attempt 2 ({freq2}MHz/{volt2}mV)",
+                            )
+
+                            if _wait_for_hashrate_recovery(bitaxe_ip, wait_seconds=60, min_hashrate_ghs=1000.0):
+                                log_callback(f"{bitaxe_ip} -> Flatline recovery attempt 2 succeeded. Continuing autotuning.", "warning")
+                                time.sleep(SAMPLE_INTERVAL)
+                                continue
+
+                            # Attempt 3: choose ~10% below best hashrate with best efficiency
+                            safer = None
+                            target_hash = None
+                            if base_hash > 0:
+                                target_hash = base_hash * 0.90
+                                safer = _select_settings_near_target_hashrate_from_metrics_csv(
                                     existing_csv,
-                                    goal=goal,
+                                    target_hashrate_ghs=target_hash,
+                                    tolerance_pct=3.0,
                                     min_freq=min_freq,
                                     max_freq=max_freq,
                                     min_volt=min_volt,
                                     max_volt=max_volt,
                                 )
-                                if best:
-                                    log_callback(
-                                        f"{bitaxe_ip} -> Flatline detected at max settings. Applying best-known settings from log: "
-                                        f"{best['frequency_mhz']}MHz / {best['voltage_mv']}mV "
-                                        f"(rounded hash {best['rounded_hash']} GH/s, rounded eff {best['rounded_eff']:.2f} J/TH) and rebooting. Autotuner will stop.",
-                                        "error",
-                                    )
-                                    log_callback(set_system_settings(bitaxe_ip, best["voltage_mv"], best["frequency_mhz"]), "info")
-                                    log_callback(restart_bitaxe(bitaxe_ip), "warning")
-                                    stop_autotuning()
-                                    break
 
-                            # No logfile -> apply defaults (starting settings) and reboot
-                            log_callback(
-                                f"{bitaxe_ip} -> Flatline detected at max settings but no logfile found. Applying default start settings "
-                                f"{original_start_frequency}MHz / {original_start_voltage}mV and rebooting.",
-                                "error",
-                            )
-                            log_callback(set_system_settings(bitaxe_ip, int(original_start_voltage), int(original_start_frequency)), "info")
-                            log_callback(restart_bitaxe(bitaxe_ip), "warning")
-                            stop_autotuning()
-                            break
+                            if safer:
+                                sf = int(safer["frequency_mhz"])
+                                sv = int(safer["voltage_mv"])
+                                _apply_and_reboot(
+                                    sf,
+                                    sv,
+                                    f"Flatline persists after attempt 2. Applying safer profile (~10% below best, target ~{target_hash:.0f} GH/s) {sf}MHz/{sv}mV",
+                                )
+                                _wait_for_hashrate_recovery(bitaxe_ip, wait_seconds=60, min_hashrate_ghs=1000.0)
+                            else:
+                                log_callback(
+                                    f"{bitaxe_ip} -> Flatline persists after attempt 2, but no suitable ~10% lower profile found in logfile. "
+                                    f"Continuing autotuning at {current_frequency}MHz / {current_voltage}mV.",
+                                    "error",
+                                )
+
+                            time.sleep(SAMPLE_INTERVAL)
+                            continue
 
             # ---- Hashrate drop / domain imbalance detection ("undervoltage" symptoms) ----
             # 1) After N consecutive sample sets where we increased frequency, if average hashrate drops by
