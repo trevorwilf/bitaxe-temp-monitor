@@ -1,6 +1,6 @@
 {
-    "voltage_step": 1,
-    "frequency_step": 1,
+    "voltage_step": 5,
+    "frequency_step": 5,
     "monitor_interval": 20,
     "default_target_temp": 70,
     "temp_tolerance": 2,

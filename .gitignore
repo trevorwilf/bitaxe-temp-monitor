@@ -4,7 +4,14 @@ __pycache__/
 # Virtual Environment
 venv/
 .venv/
+env/
+.env/
 
 # IDE specific folders
 .vscode/
 .idea/
+
+# ephemeral files
+*.log
+*.tmp
+logs/

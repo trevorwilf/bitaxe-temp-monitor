@@ -36,6 +36,7 @@ CSV_FIELDS = [
     "error_pct",
     "joules_per_th",
     "fan_speed_pct",
+    "vr_temp_c",
 ]
 # ---- Outlier filtering for metrics CSV selection ----
 # These protect against bad telemetry rows (e.g., impossible PH/s readings).
@@ -52,15 +53,55 @@ def _ensure_parent_dir(path: str) -> None:
     if parent and not os.path.exists(parent):
         os.makedirs(parent, exist_ok=True)
 
+
+def _csv_header_matches(csv_path: str) -> bool:
+    """Return True if the existing CSV header matches the current field list."""
+    try:
+        with open(csv_path, "r", encoding="utf-8", newline="") as f:
+            reader = csv.reader(f)
+            header = next(reader, None)
+            if not header:
+                return False
+            return list(header) == list(CSV_FIELDS)
+    except Exception:
+        return False
+
+
+def _migrate_metrics_csv(csv_path: str) -> None:
+    """Rewrite an older metrics CSV to the current CSV_FIELDS header.
+
+    This keeps existing data and fills new columns with blanks, ensuring consistent
+    headers for later review and parsing.
+    """
+    tmp_path = f"{csv_path}.tmp"
+    with open(csv_path, "r", encoding="utf-8", newline="") as fin:
+        reader = csv.DictReader(fin)
+        with open(tmp_path, "w", encoding="utf-8", newline="") as fout:
+            writer = csv.DictWriter(fout, fieldnames=CSV_FIELDS)
+            writer.writeheader()
+            for row in reader:
+                out = {k: row.get(k, "") for k in CSV_FIELDS}
+                writer.writerow(out)
+    os.replace(tmp_path, csv_path)
+
 def _append_metrics_to_csv(csv_path: str, row: dict) -> None:
     """Append a single metrics row to CSV (thread-safe)."""
     if not csv_path:
         return
 
     _ensure_parent_dir(csv_path)
-    file_exists = os.path.exists(csv_path)
-
     with _csv_lock:
+        file_exists = os.path.exists(csv_path)
+
+        # If we're appending to an older log, migrate it once so the header matches
+        # the current schema (keeps prior rows, adds new columns as blank).
+        if file_exists and not _csv_header_matches(csv_path):
+            try:
+                _migrate_metrics_csv(csv_path)
+            except Exception:
+                # If migration fails, continue appending; the file will still be readable.
+                pass
+
         with open(csv_path, "a", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
             if not file_exists:
@@ -971,6 +1012,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     "error_pct": round(float(err_pct_win), 6) if err_pct_win is not None else "",
                     "joules_per_th": round(float(avg_j_per_th), 6) if avg_j_per_th is not None else "",
                     "fan_speed_pct": round(float(avg_fan_speed), 3) if avg_fan_speed is not None else "",
+                    "vr_temp_c": round(float(avg_vr_temp), 3) if avg_vr_temp is not None else "",
                 },
             )
 
