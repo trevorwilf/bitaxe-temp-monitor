@@ -45,7 +45,7 @@ Now you can run the main script with the `headless` argument to start the local 
 
     ```
     Starting Flask web server in headless mode...
-     * Running on http://127.0.0.1:5000
+     * Running on http://127.0.0.1:5050
     ```
 
 The server is now running. **Keep this terminal window open.**
@@ -61,10 +61,10 @@ With the server running, you can access the interface in your browser.
 2.  **Navigate to the following address** in the address bar:
 
     ```
-    http://localhost:5000
+    http://localhost:5050
     ```
 
-    Alternatively, you can use `http://127.0.0.1:5000`.
+    Alternatively, you can use `http://127.0.0.1:5050`.
 
 The Bitaxe web interface should now load in your browser tab.
 

@@ -3,8 +3,17 @@ import os
 import requests
 import ipaddress
 import re
+import threading
 
 CONFIG_FILE = "config.json"
+
+# Default per-miner max average error percentage before error-recovery kicks in.
+DEFAULT_MAX_ERROR_PCT = 1.25
+
+# Serializes all reads/writes of config.json across threads (autotune loops,
+# Flask request handlers, and the GUI all touch the same file).
+_config_lock = threading.RLock()
+_last_good_config = None
 
 
 def _derive_type_from_info(miner_info: dict) -> str:
@@ -121,6 +130,7 @@ def detect_miners(start_ip, end_ip):
                         "max_temp": "",
                         "max_watts": "",
                         "max_vr_temp": "",
+                        "max_error_pct": DEFAULT_MAX_ERROR_PCT,
                         "target_hashrate": "",
                         "enabled": False,
                     })
@@ -137,36 +147,54 @@ def detect_miners(start_ip, end_ip):
 
 def load_config():
     """Load configuration settings from config.json."""
-    if not os.path.exists(CONFIG_FILE):
-        save_config(get_default_config())
+    global _last_good_config
+    with _config_lock:
+        if not os.path.exists(CONFIG_FILE):
+            save_config(get_default_config())
 
-    try:
-        with open(CONFIG_FILE, "r") as file:
-            cfg = json.load(file)
+        try:
+            with open(CONFIG_FILE, "r") as file:
+                cfg = json.load(file)
 
-        # Ensure new keys exist (non-destructive defaults)
-        defaults = get_default_config()
-        changed = False
-        for k, v in defaults.items():
-            if k not in cfg:
-                cfg[k] = v
-                changed = True
+            # Ensure new keys exist (non-destructive defaults)
+            defaults = get_default_config()
+            changed = False
+            for k, v in defaults.items():
+                if k not in cfg:
+                    cfg[k] = v
+                    changed = True
 
-        # Normalize miner MACs if present
-        for m in cfg.get("miners", []):
-            if "mac" in m and m.get("mac"):
-                m["mac"] = _normalize_mac(m.get("mac"))
-        if changed:
-            save_config(cfg)
-        return cfg
-    except (json.JSONDecodeError, FileNotFoundError):
-        save_config(get_default_config())
-        return get_default_config()
+            # Normalize miner MACs if present
+            for m in cfg.get("miners", []):
+                if "mac" in m and m.get("mac"):
+                    m["mac"] = _normalize_mac(m.get("mac"))
+                # Per-miner defaults (non-destructive)
+                if m.get("max_error_pct") in (None, ""):
+                    m["max_error_pct"] = DEFAULT_MAX_ERROR_PCT
+                    changed = True
+            if changed:
+                save_config(cfg)
+            _last_good_config = json.loads(json.dumps(cfg))
+            return cfg
+        except (json.JSONDecodeError, FileNotFoundError):
+            # Never overwrite the config file here: a torn/concurrent read would
+            # otherwise wipe every configured miner. Fall back to the last good
+            # copy from this process, or defaults, without writing to disk.
+            if _last_good_config is not None:
+                print("Warning: config.json unreadable; using last known good config.")
+                return json.loads(json.dumps(_last_good_config))
+            print("Warning: config.json unreadable; using defaults (not persisted).")
+            return get_default_config()
 
 def save_config(config):
-    """Save configuration settings to config.json."""
-    with open(CONFIG_FILE, "w") as file:
-        json.dump(config, file, indent=4)
+    """Save configuration settings to config.json (atomic write)."""
+    global _last_good_config
+    with _config_lock:
+        tmp_path = f"{CONFIG_FILE}.tmp"
+        with open(tmp_path, "w") as file:
+            json.dump(config, file, indent=4)
+        os.replace(tmp_path, CONFIG_FILE)
+        _last_good_config = json.loads(json.dumps(config))
 
 def get_default_config():
     return {
@@ -246,6 +274,7 @@ def add_miner(miner_type, ip, nickname=""):
         "max_temp": "",
         "max_watts": "",
         "max_vr_temp": "",
+        "max_error_pct": DEFAULT_MAX_ERROR_PCT,
         "target_hashrate": "",
         "enabled": False,
     }

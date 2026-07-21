@@ -1,10 +1,10 @@
 from gui import BitaxeAutotuningApp
-from headless import app as web_app
+from headless import app as web_app, start_daily_reset_watcher
 import sys
 import threading
 
 WEB_HOST = "0.0.0.0"
-WEB_PORT = 5000
+WEB_PORT = 5050
 
 
 def run_web_server():
@@ -20,6 +20,8 @@ if __name__ == "__main__":
     # If the first argument is "headless", launch only the web UI
     if len(sys.argv) > 1 and sys.argv[1].lower() == "headless":
         print(f"Starting Web UI in headless mode on http://{WEB_HOST}:{WEB_PORT} ...")
+        # No GUI in this mode, so the web process owns the daily-reset watcher.
+        start_daily_reset_watcher()
         run_web_server()
     else:
         # Default: run the desktop GUI AND start the Web UI in the background

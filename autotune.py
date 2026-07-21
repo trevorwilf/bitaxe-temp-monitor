@@ -10,7 +10,16 @@ import statistics
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime
 from collections import deque
-from config import load_config, save_config, get_miners, get_miner_defaults, detect_miners
+from config import (
+    load_config,
+    save_config,
+    get_miners,
+    get_miner_defaults,
+    detect_miners,
+    _normalize_mac,
+    _derive_type_from_info,
+    DEFAULT_MAX_ERROR_PCT,
+)
 import pandas as pd
 
 # Load global configuration
@@ -49,6 +58,9 @@ MAX_REASONABLE_J_PER_TH = 500.0      # absurdly inefficient rows are ignored
 
 DEFAULT_LOGS_DIR = "logs"
 _csv_lock = threading.Lock()
+# Paths whose header has already been verified/migrated this process (avoids
+# re-reading the header from disk on every append).
+_verified_csv_paths = set()
 
 def _ensure_parent_dir(path: str) -> None:
     parent = os.path.dirname(path)
@@ -97,7 +109,7 @@ def _append_metrics_to_csv(csv_path: str, row: dict) -> None:
 
         # If we're appending to an older log, migrate it once so the header matches
         # the current schema (keeps prior rows, adds new columns as blank).
-        if file_exists and not _csv_header_matches(csv_path):
+        if file_exists and csv_path not in _verified_csv_paths and not _csv_header_matches(csv_path):
             try:
                 _migrate_metrics_csv(csv_path)
             except Exception:
@@ -109,17 +121,7 @@ def _append_metrics_to_csv(csv_path: str, row: dict) -> None:
             if not file_exists:
                 writer.writeheader()
             writer.writerow(row)
-
-
-def _normalize_mac(mac: str) -> str:
-    """Normalize MAC for matching (uppercase, colon-delimited)."""
-    if not mac:
-        return ""
-    mac = str(mac).strip()
-    hex_only = re.sub(r"[^0-9A-Fa-f]", "", mac)
-    if len(hex_only) == 12:
-        mac = ":".join(hex_only[i:i+2] for i in range(0, 12, 2))
-    return mac.upper()
+        _verified_csv_paths.add(csv_path)
 
 
 def _sanitize_name_for_filename(name: str) -> str:
@@ -152,26 +154,147 @@ def _metrics_csv_path(miner_name: str, miner_mac: str, logs_dir: str = DEFAULT_L
 
 
 def _find_metrics_csv_for_mac(miner_mac: str, logs_dir: str = DEFAULT_LOGS_DIR):
-    """Find an existing metrics CSV for a miner by MAC (handles nickname changes)."""
+    """Find the current metrics CSV for a miner by MAC (handles nickname changes).
+
+    Prefers the most recently written file so a nickname rename doesn't leave
+    recovery reading a stale, alphabetically-first log.
+    """
     norm_mac = _sanitize_mac_for_filename(miner_mac)
     if not norm_mac:
         return None
     pattern = os.path.join(logs_dir, f"autotune_metrics-*-{norm_mac}.csv")
-    matches = sorted(glob.glob(pattern))
-    return matches[0] if matches else None
+    matches = glob.glob(pattern)
+    if not matches:
+        return None
+    try:
+        return max(matches, key=os.path.getmtime)
+    except OSError:
+        return sorted(matches)[0]
 
 
-def _derive_type_from_info(miner_info: dict) -> str:
-    """Match the same "Unknown" upgrade logic used in config.py."""
-    if not isinstance(miner_info, dict):
-        return "Unknown"
-    model = miner_info.get("model") or miner_info.get("Model")
-    if model and str(model).strip() and str(model).strip().lower() != "unknown":
-        return str(model).strip()
-    hostname = (miner_info.get("hostname") or miner_info.get("host") or "bitaxe")
-    asic_model = (miner_info.get("ASICModel") or miner_info.get("asicModel") or "UnknownASIC")
-    board_version = (miner_info.get("boardVersion") or miner_info.get("board") or "UnknownBoard")
-    return f"{hostname}-{asic_model}-{board_version}"
+def _mad(values):
+    """Median absolute deviation."""
+    if not values:
+        return 0.0
+    med = statistics.median(values)
+    return float(statistics.median([abs(v - med) for v in values]))
+
+
+def _load_metrics_candidates(csv_path, min_freq=None, max_freq=None, min_volt=None, max_volt=None):
+    """Read a metrics CSV and return filtered candidate rows with rounded metrics.
+
+    Shared by the selector functions below: applies basic sanity checks, hard
+    outlier caps, optional freq/volt bounds, and MAD-based outlier filtering,
+    then attaches rounded metrics to each row.
+
+    Rounding rules (per spec):
+      - Hashrate rounded to nearest 10 GH/s
+      - Efficiency (J/TH) rounded to 2 decimals
+    """
+    if not csv_path or not os.path.exists(csv_path):
+        return []
+
+    raw = []
+    with open(csv_path, "r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            freq = _coerce_float(row.get("frequency_mhz"))
+            volt = _coerce_float(row.get("voltage_mv"))
+            h = _coerce_float(row.get("hashrate_ghs"))
+            if not freq or not volt or not h:
+                continue
+
+            # Basic sanity
+            if h <= 0 or freq <= 0 or volt <= 0:
+                continue
+
+            # Hard outlier caps (protect against telemetry glitches)
+            if h > MAX_REASONABLE_HASHRATE_GHS:
+                continue
+
+            # Optional bounds
+            if min_freq is not None and freq < float(min_freq):
+                continue
+            if max_freq is not None and freq > float(max_freq):
+                continue
+            if min_volt is not None and volt < float(min_volt):
+                continue
+            if max_volt is not None and volt > float(max_volt):
+                continue
+
+            j = _coerce_float(row.get("joules_per_th"))
+            err = _coerce_float(row.get("error_pct"))
+            fan = _coerce_float(row.get("fan_speed_pct"))
+
+            # Efficiency sanity (ignore obviously broken values)
+            if j is not None and (j < MIN_REASONABLE_J_PER_TH or j > MAX_REASONABLE_J_PER_TH):
+                continue
+
+            raw.append({
+                "freq": freq,
+                "volt": volt,
+                "hash": h,
+                "joules": j if j is not None else float("inf"),
+                "error": err if err is not None else float("inf"),
+                "fan": fan if fan is not None else float("inf"),
+            })
+
+    if not raw:
+        return []
+
+    # Robust outlier filtering (MAD-based) when we have enough points
+    filtered = raw
+    if len(raw) >= 8:
+        hashes = [r["hash"] for r in raw if r["hash"] != float("inf")]
+        effs = [r["joules"] for r in raw if r["joules"] not in (None, float("inf"))]
+
+        h_med = statistics.median(hashes) if hashes else None
+        h_mad = _mad(hashes) if hashes else 0.0
+
+        e_med = statistics.median(effs) if effs else None
+        e_mad = _mad(effs) if effs else 0.0
+
+        # Allow generous range; we mainly want to catch absurd spikes.
+        h_hi = (h_med + 10 * h_mad) if (h_med is not None and h_mad > 0) else None
+        e_lo = (e_med - 10 * e_mad) if (e_med is not None and e_mad > 0) else None
+        e_hi = (e_med + 10 * e_mad) if (e_med is not None and e_mad > 0) else None
+
+        tmp = []
+        for r in raw:
+            if h_hi is not None and r["hash"] > h_hi:
+                continue
+            if r["joules"] != float("inf"):
+                if e_lo is not None and r["joules"] < e_lo:
+                    continue
+                if e_hi is not None and r["joules"] > e_hi:
+                    continue
+            tmp.append(r)
+        if tmp:
+            filtered = tmp
+
+    candidates = []
+    for r in filtered:
+        j = r["joules"]
+        candidates.append({
+            **r,
+            "rounded_hash": int(_round_half_up(r["hash"] / 10.0, 0) * 10),
+            "rounded_eff": _round_half_up(j, 2) if j != float("inf") else float("inf"),
+        })
+    return candidates
+
+
+def _metrics_result(best):
+    """Build the selector result dict from a candidate row."""
+    return {
+        "frequency_mhz": int(round(best["freq"])),
+        "voltage_mv": int(round(best["volt"])),
+        "hashrate_ghs": float(best["hash"]),
+        "joules_per_th": float(best["joules"]) if best["joules"] != float("inf") else float("nan"),
+        "error_pct": float(best["error"]) if best["error"] != float("inf") else float("nan"),
+        "fan_speed_pct": float(best["fan"]) if best["fan"] != float("inf") else float("nan"),
+        "rounded_hash": int(best["rounded_hash"]),
+        "rounded_eff": float(best["rounded_eff"]) if best["rounded_eff"] != float("inf") else float("nan"),
+    }
 
 
 def _select_best_settings_from_metrics_csv(
@@ -184,137 +307,13 @@ def _select_best_settings_from_metrics_csv(
 ):
     """Select best historical settings from a miner's metrics CSV.
 
-    Selection uses *rounded* hashrate and efficiency, per your spec:
-      - Hashrate rounded to nearest 10 GH/s
-      - Efficiency (J/TH) rounded to 2 decimals
-      - Tie breaker: lowest error rate
-
     Goal options:
       - best_hashrate (default): max rounded hashrate, then min rounded J/TH, then min error
       - efficiency: min rounded J/TH, then max rounded hashrate, then min error
       - sound: min average fan speed, then max rounded hashrate, then min rounded J/TH, then min error
-
-    Outlier filtering:
-      - Excludes rows with impossible hashrates / efficiencies (bad telemetry)
-      - Also applies robust MAD-based filtering when enough samples exist
     """
-
-    def _to_float(x):
-        try:
-            if x is None or x == "":
-                return None
-            return float(x)
-        except Exception:
-            return None
-
-    def _mad(values):
-        if not values:
-            return 0.0
-        med = statistics.median(values)
-        devs = [abs(v - med) for v in values]
-        return float(statistics.median(devs))
-
     try:
-        if not csv_path or not os.path.exists(csv_path):
-            return None
-
-        raw = []
-        with open(csv_path, "r", encoding="utf-8", newline="") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                freq = _to_float(row.get("frequency_mhz"))
-                volt = _to_float(row.get("voltage_mv"))
-                h = _to_float(row.get("hashrate_ghs"))
-                if not freq or not volt or not h:
-                    continue
-
-                # Basic sanity
-                if h <= 0 or freq <= 0 or volt <= 0:
-                    continue
-
-                # Hard outlier caps (protect against telemetry glitches)
-                if h > MAX_REASONABLE_HASHRATE_GHS:
-                    continue
-
-                # Optional bounds
-                if min_freq is not None and freq < float(min_freq):
-                    continue
-                if max_freq is not None and freq > float(max_freq):
-                    continue
-                if min_volt is not None and volt < float(min_volt):
-                    continue
-                if max_volt is not None and volt > float(max_volt):
-                    continue
-
-                j = _to_float(row.get("joules_per_th"))
-                err = _to_float(row.get("error_pct"))
-                fan = _to_float(row.get("fan_speed_pct"))
-
-                # Efficiency sanity (ignore obviously broken values)
-                if j is not None:
-                    if j < MIN_REASONABLE_J_PER_TH or j > MAX_REASONABLE_J_PER_TH:
-                        continue
-
-                raw.append({
-                    "freq": freq,
-                    "volt": volt,
-                    "hash": h,
-                    "joules": j if j is not None else float("inf"),
-                    "error": err if err is not None else float("inf"),
-                    "fan": fan if fan is not None else float("inf"),
-                })
-
-        if not raw:
-            return None
-
-        # Robust outlier filtering (MAD-based) when we have enough points
-        # This avoids picking a single bad row that slipped past hard caps.
-        filtered = raw
-        if len(raw) >= 8:
-            hashes = [r["hash"] for r in raw if r["hash"] != float("inf")]
-            effs = [r["joules"] for r in raw if r["joules"] not in (None, float("inf"))]
-
-            h_med = statistics.median(hashes) if hashes else None
-            h_mad = _mad(hashes) if hashes else 0.0
-
-            e_med = statistics.median(effs) if effs else None
-            e_mad = _mad(effs) if effs else 0.0
-
-            # Allow generous range; we mainly want to catch absurd spikes.
-            h_hi = (h_med + 10 * h_mad) if (h_med is not None and h_mad > 0) else None
-            e_lo = (e_med - 10 * e_mad) if (e_med is not None and e_mad > 0) else None
-            e_hi = (e_med + 10 * e_mad) if (e_med is not None and e_mad > 0) else None
-
-            tmp = []
-            for r in raw:
-                if h_hi is not None and r["hash"] > h_hi:
-                    continue
-                if r["joules"] != float("inf"):
-                    if e_lo is not None and r["joules"] < e_lo:
-                        continue
-                    if e_hi is not None and r["joules"] > e_hi:
-                        continue
-                tmp.append(r)
-            if tmp:
-                filtered = tmp
-
-        candidates = []
-        for r in filtered:
-            h = r["hash"]
-            j = r["joules"]
-            err = r["error"]
-            fan = r["fan"]
-
-            # Rounded metrics for selection
-            rounded_hash = int(_round_half_up(h / 10.0, 0) * 10)
-            rounded_eff = _round_half_up(j, 2) if j != float("inf") else float("inf")
-
-            candidates.append({
-                **r,
-                "rounded_hash": rounded_hash,
-                "rounded_eff": rounded_eff,
-            })
-
+        candidates = _load_metrics_candidates(csv_path, min_freq, max_freq, min_volt, max_volt)
         if not candidates:
             return None
 
@@ -329,20 +328,9 @@ def _select_best_settings_from_metrics_csv(
         else:
             candidates.sort(key=lambda r: (-r["rounded_hash"], r["rounded_eff"], r["error"]))
 
-        best = candidates[0]
-        return {
-            "frequency_mhz": int(round(best["freq"])),
-            "voltage_mv": int(round(best["volt"])),
-            "hashrate_ghs": float(best["hash"]),
-            "joules_per_th": float(best["joules"]) if best["joules"] != float("inf") else float("nan"),
-            "error_pct": float(best["error"]) if best["error"] != float("inf") else float("nan"),
-            "fan_speed_pct": float(best["fan"]) if best["fan"] != float("inf") else float("nan"),
-            "rounded_hash": int(best["rounded_hash"]),
-            "rounded_eff": float(best["rounded_eff"]) if best["rounded_eff"] != float("inf") else float("nan"),
-        }
+        return _metrics_result(candidates[0])
     except Exception:
         return None
-
 
 
 def _select_settings_near_target_hashrate_from_metrics_csv(
@@ -354,38 +342,12 @@ def _select_settings_near_target_hashrate_from_metrics_csv(
     min_volt=None,
     max_volt=None,
 ):
-    """Select settings near a target hashrate from a miner's metrics CSV.
+    """Select settings near a target hashrate, prioritizing best efficiency (lowest J/TH).
 
-    Intended for flatline recovery: choose a profile that's *roughly* at the requested
-    target hashrate, prioritizing best efficiency (lowest J/TH).
-
-    Selection:
-      - Filter rows to those within a tolerance band around target hashrate
-        (tolerance band widens if no rows match).
-      - Choose lowest *rounded* efficiency (J/TH, 2 decimals), then closest to target,
-        then lowest error rate, then highest rounded hashrate.
-
-    Applies the same outlier filtering and rounding rules as _select_best_settings_from_metrics_csv.
+    Intended for flatline recovery: filters rows to a tolerance band around the
+    target (widening if nothing matches), then falls back to the closest points.
     """
-
-    def _to_float(x):
-        try:
-            if x is None or x == "":
-                return None
-            return float(x)
-        except Exception:
-            return None
-
-    def _mad(values):
-        if not values:
-            return 0.0
-        med = statistics.median(values)
-        devs = [abs(v - med) for v in values]
-        return float(statistics.median(devs))
-
     try:
-        if not csv_path or not os.path.exists(csv_path):
-            return None
         try:
             target_hashrate_ghs = float(target_hashrate_ghs)
         except Exception:
@@ -393,132 +355,33 @@ def _select_settings_near_target_hashrate_from_metrics_csv(
         if target_hashrate_ghs <= 0:
             return None
 
-        raw = []
-        with open(csv_path, "r", encoding="utf-8", newline="") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                freq = _to_float(row.get("frequency_mhz"))
-                volt = _to_float(row.get("voltage_mv"))
-                h = _to_float(row.get("hashrate_ghs"))
-                if not freq or not volt or not h:
-                    continue
-
-                # Basic sanity
-                if h <= 0 or freq <= 0 or volt <= 0:
-                    continue
-
-                # Hard outlier caps (protect against telemetry glitches)
-                if h > MAX_REASONABLE_HASHRATE_GHS:
-                    continue
-
-                # Optional bounds
-                if min_freq is not None and freq < float(min_freq):
-                    continue
-                if max_freq is not None and freq > float(max_freq):
-                    continue
-                if min_volt is not None and volt < float(min_volt):
-                    continue
-                if max_volt is not None and volt > float(max_volt):
-                    continue
-
-                j = _to_float(row.get("joules_per_th"))
-                err = _to_float(row.get("error_pct"))
-                fan = _to_float(row.get("fan_speed_pct"))
-
-                # Efficiency sanity (ignore obviously broken values)
-                if j is not None:
-                    if j < MIN_REASONABLE_J_PER_TH or j > MAX_REASONABLE_J_PER_TH:
-                        continue
-
-                raw.append({
-                    "freq": freq,
-                    "volt": volt,
-                    "hash": h,
-                    "joules": j if j is not None else float("inf"),
-                    "error": err if err is not None else float("inf"),
-                    "fan": fan if fan is not None else float("inf"),
-                })
-
-        if not raw:
-            return None
-
-        # Robust outlier filtering (MAD-based) when we have enough points
-        filtered = raw
-        if len(raw) >= 8:
-            hashes = [r["hash"] for r in raw if r["hash"] != float("inf")]
-            effs = [r["joules"] for r in raw if r["joules"] not in (None, float("inf"))]
-
-            h_med = statistics.median(hashes) if hashes else None
-            h_mad = _mad(hashes) if hashes else 0.0
-
-            e_med = statistics.median(effs) if effs else None
-            e_mad = _mad(effs) if effs else 0.0
-
-            h_hi = (h_med + 10 * h_mad) if (h_med is not None and h_mad > 0) else None
-            e_lo = (e_med - 10 * e_mad) if (e_med is not None and e_mad > 0) else None
-            e_hi = (e_med + 10 * e_mad) if (e_med is not None and e_mad > 0) else None
-
-            tmp = []
-            for r in raw:
-                if h_hi is not None and r["hash"] > h_hi:
-                    continue
-                if r["joules"] != float("inf"):
-                    if e_lo is not None and r["joules"] < e_lo:
-                        continue
-                    if e_hi is not None and r["joules"] > e_hi:
-                        continue
-                tmp.append(r)
-            if tmp:
-                filtered = tmp
-
-        # Build candidates with rounded metrics and diff-to-target
-        candidates_all = []
-        for r in filtered:
-            h = r["hash"]
-            j = r["joules"]
-            err = r["error"]
-            # Rounded metrics for selection
-            rounded_hash = int(_round_half_up(h / 10.0, 0) * 10)
-            rounded_eff = _round_half_up(j, 2) if j != float("inf") else float("inf")
-            candidates_all.append({
-                **r,
-                "rounded_hash": rounded_hash,
-                "rounded_eff": rounded_eff,
-                "abs_diff": abs(h - target_hashrate_ghs),
-            })
-
+        candidates_all = [
+            {**c, "abs_diff": abs(c["hash"] - target_hashrate_ghs)}
+            for c in _load_metrics_candidates(csv_path, min_freq, max_freq, min_volt, max_volt)
+        ]
         if not candidates_all:
             return None
 
         # Widen tolerance if we have no hits.
-        tol_schedule = [float(tolerance_pct), 5.0, 8.0]
-        chosen_candidates = None
-        for tol in tol_schedule:
+        chosen = None
+        for tol in [float(tolerance_pct), 5.0, 8.0]:
             tol_abs = target_hashrate_ghs * (tol / 100.0)
             hits = [c for c in candidates_all if c["abs_diff"] <= tol_abs]
             if hits:
-                chosen_candidates = hits
+                chosen = hits
                 break
 
         # If still nothing, pick the closest point overall (but still prioritize efficiency)
-        if not chosen_candidates:
-            chosen_candidates = candidates_all
+        if not chosen:
+            chosen = candidates_all
 
         # Sort: best efficiency, then closest to target, then lowest error, then highest rounded hash
-        chosen_candidates.sort(key=lambda c: (c["rounded_eff"], c["abs_diff"], c["error"], -c["rounded_hash"]))
-        best = chosen_candidates[0]
+        chosen.sort(key=lambda c: (c["rounded_eff"], c["abs_diff"], c["error"], -c["rounded_hash"]))
+        best = chosen[0]
 
-        return {
-            "frequency_mhz": int(round(best["freq"])),
-            "voltage_mv": int(round(best["volt"])),
-            "hashrate_ghs": float(best["hash"]),
-            "joules_per_th": float(best["joules"]) if best["joules"] != float("inf") else float("nan"),
-            "error_pct": float(best["error"]) if best["error"] != float("inf") else float("nan"),
-            "fan_speed_pct": float(best["fan"]) if best["fan"] != float("inf") else float("nan"),
-            "rounded_hash": int(best["rounded_hash"]),
-            "rounded_eff": float(best["rounded_eff"]) if best["rounded_eff"] != float("inf") else float("nan"),
-            "abs_diff": float(best["abs_diff"]),
-        }
+        result = _metrics_result(best)
+        result["abs_diff"] = float(best["abs_diff"])
+        return result
     except Exception:
         return None
 
@@ -539,13 +402,13 @@ def _wait_for_hashrate_recovery(
     This is used during flatline recovery after a reboot.
     """
     try:
-        end = time.time() + float(wait_seconds)
+        end = time.monotonic() + float(wait_seconds)
     except Exception:
-        end = time.time() + 60.0
+        end = time.monotonic() + 60.0
 
     prev_total_shares = None
 
-    while running and time.time() < end:
+    while running and time.monotonic() < end:
         info = get_system_info(bitaxe_ip)
         if isinstance(info, dict):
             # 1) Hashrate threshold
@@ -624,15 +487,19 @@ def get_system_info(bitaxe_ip):
     except requests.exceptions.RequestException as e:
         return f"Error fetching system info from {bitaxe_ip}: {e}"
 
-def set_system_settings(bitaxe_ip, core_voltage, frequency):
-    """Set system parameters via Bitaxe API dynamically."""
+def apply_system_settings(bitaxe_ip, core_voltage, frequency):
+    """Set system parameters via Bitaxe API. Returns (success, message)."""
     settings = {"coreVoltage": core_voltage, "frequency": frequency}
     try:
         response = requests.patch(f"http://{bitaxe_ip}/api/system", json=settings, timeout=10)
         response.raise_for_status()
-        return f"{bitaxe_ip} -> Applied settings: Voltage = {core_voltage}mV, Frequency = {frequency}MHz"
+        return True, f"{bitaxe_ip} -> Applied settings: Voltage = {core_voltage}mV, Frequency = {frequency}MHz"
     except requests.exceptions.RequestException as e:
-        return f"{bitaxe_ip} -> Error setting system settings: {e}"
+        return False, f"{bitaxe_ip} -> Error setting system settings: {e}"
+
+def set_system_settings(bitaxe_ip, core_voltage, frequency):
+    """Set system parameters via Bitaxe API dynamically (message-only wrapper)."""
+    return apply_system_settings(bitaxe_ip, core_voltage, frequency)[1]
 
 def restart_bitaxe(bitaxe_ip):
     """Restart the Bitaxe using the API."""
@@ -948,7 +815,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
           * If we reach start frequency and still can't recover, choose the best historical settings
             from the metrics CSV (highest hashrate, then best efficiency) and stop autotuning.
     """
-    global running, tier_list
+    global running
 
     running = True
 
@@ -961,8 +828,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     # Flatline detection (window-average based)
     # We only execute the "search log, apply best, reboot, stop" procedure when
     # flatline is detected while at max frequency OR max voltage.
+    # A window of at least 2 is required for the spread check to be meaningful.
     window_hashrate_history = []
-    flatline_repeat_count = int(config.get("flatline_hashrate_repeat_count", 5) or 5)
+    flatline_repeat_count = max(2, int(config.get("flatline_hashrate_repeat_count", 5) or 5))
     flatline_enabled = bool(config.get("flatline_detection_enabled", True))
 
     required_fields = [min_freq, max_freq, min_volt, max_volt, max_temp, max_watts]
@@ -988,8 +856,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     frequency_range = max_freq - min_freq
     voltage_range = max_volt - min_volt
 
-    applied_settings = set_system_settings(bitaxe_ip, current_voltage, current_frequency)
-    log_callback(applied_settings, "info")
+    applied_ok, applied_settings = apply_system_settings(bitaxe_ip, current_voltage, current_frequency)
+    log_callback(applied_settings, "info" if applied_ok else "error")
 
     # ---- Settling + observation window ----
     last_setting_change_time = time.time()
@@ -997,9 +865,6 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
 
     # ---- Undervoltage tracking / recovery state ----
     peak_hash_rate = 0.0
-    peak_eff_j_per_th = None
-    peak_frequency = current_frequency
-    peak_voltage = current_voltage
 
     # Count consecutive observation windows where we applied a frequency increase
     # (used for hashrate-drop based undervoltage detection)
@@ -1007,6 +872,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
 
     undervolt_mode = False
     undervolt_target_hash = None  # last peak hashrate we are trying to recover to
+
+    # ---- Error-rate recovery state ----
+    error_recovery_mode = False
+    error_recovery_target = None  # once triggered, aim for avg error <= max_error_pct/2
 
     last_config_refresh = 0
     config = load_config()
@@ -1073,6 +942,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             small_core_count = info.get("smallCoreCount", 0)
             asic_count = info.get("asicCount", 0)
             expected_hashrate = int(current_frequency * ((small_core_count * asic_count) / 1000)) if (small_core_count and asic_count) else 0
+            if not expected_hashrate:
+                # Some firmware (e.g. v2.12.x) omits asicCount; fall back to the
+                # device-reported expected hashrate so the tuner still has a target.
+                expected_hashrate = int(_coerce_float(info.get("expectedHashrate", 0)) or 0)
 
             # ---- Identify miner by MAC (preferred) ----
             runtime_mac = _normalize_mac(bitaxe_mac or info.get("macAddr") or info.get("mac") or "")
@@ -1126,8 +999,12 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             if target_hashrate is None or target_hashrate == 0:
                 target_hashrate = expected_hashrate
 
-            # Instantaneous readings
-            temp = _coerce_float(info.get("temp", 0)) or 0.0
+            # Instantaneous readings. A missing/unparseable ASIC temp is a sensor
+            # fault, NOT "cold" - it must trigger the safety step-down below.
+            temp = _coerce_float(info.get("temp", None))
+            temp_sensor_fault = temp is None
+            if temp_sensor_fault:
+                temp = 0.0
             vr_temp = _coerce_float(info.get("vrTemp", 0)) or 0.0
             # Optional second temperature sensor (often board temp). Some firmware reports -1 when unavailable.
             temp2 = _coerce_float(info.get("temp2", None))
@@ -1183,33 +1060,36 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             # not on individual 5-second samples.
 
             # ---- Immediate safety guard (instantaneous) ----
-            if power_consumption > max_watts or temp > max_temp or vr_temp > max_vr_temp:
+            if temp_sensor_fault or power_consumption > max_watts or temp > max_temp or vr_temp > max_vr_temp:
                 new_voltage, new_frequency = current_voltage, current_frequency
+
+                reason_text = _format_exceeded_safety(power_consumption, temp, vr_temp, max_watts, max_temp, max_vr_temp)
+                if temp_sensor_fault:
+                    reason_text = f"temp sensor unavailable; {reason_text}" if reason_text != "unknown" else "temp sensor unavailable"
 
                 if tier_list:
                     lower_freq = _find_lower_tier_freq(current_frequency, tier_list)
                     if lower_freq is not None and lower_freq < current_frequency:
                         new_frequency = lower_freq
                         new_voltage = get_tier_voltage_for_freq(new_frequency, tier_list)
-                        reason_text = _format_exceeded_safety(power_consumption, temp, vr_temp, max_watts, max_temp, max_vr_temp)
                         log_callback(f"{bitaxe_ip} -> Safety limit exceeded ({reason_text}). Dropping to tier: {new_frequency} MHz / {new_voltage} mV", "warning")
                     else:
-                        reason_text = _format_exceeded_safety(power_consumption, temp, vr_temp, max_watts, max_temp, max_vr_temp)
                         log_callback(f"{bitaxe_ip} -> Safety limit exceeded ({reason_text}) but already at minimum tier. Holding.", "warning")
                 else:
                     new_frequency = max(min_freq, current_frequency - frequency_step)
                     new_voltage = max(min_volt, current_voltage - voltage_step)
-                    reason_text = _format_exceeded_safety(power_consumption, temp, vr_temp, max_watts, max_temp, max_vr_temp)
                     log_callback(f"{bitaxe_ip} -> Safety limit exceeded ({reason_text}). Stepping down to {new_frequency} MHz / {new_voltage} mV", "warning")
 
                 if new_voltage != current_voltage or new_frequency != current_frequency:
-                    applied_settings = set_system_settings(bitaxe_ip, new_voltage, new_frequency)
-                    log_callback(applied_settings, "info")
-                    current_voltage, current_frequency = new_voltage, new_frequency
+                    applied_ok, applied_settings = apply_system_settings(bitaxe_ip, new_voltage, new_frequency)
+                    log_callback(applied_settings, "info" if applied_ok else "error")
+                    if applied_ok:
+                        current_voltage, current_frequency = new_voltage, new_frequency
+                    # Reset settle/observation only when something actually changed;
+                    # holding at the minimum must not starve the observation window.
+                    last_setting_change_time = time.time()
+                    _reset_observation()
 
-                # Reset settle/observation after any safety event
-                last_setting_change_time = time.time()
-                _reset_observation()
                 undervolt_mode = False
                 undervolt_target_hash = None
                 time.sleep(SAMPLE_INTERVAL)
@@ -1247,7 +1127,6 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
 
             # Observation window complete -> compute window averages
             samples_list = list(observation_samples)
-            window_span = samples_list[-1]["ts"] - samples_list[0]["ts"] if len(samples_list) >= 2 else (required_samples * SAMPLE_INTERVAL)
 
             stats = _summarize_observation(samples_list)
             avg_temp = stats.get("avg_temp", temp)
@@ -1266,9 +1145,6 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             # Track peak hashrate seen so far (window averages)
             if avg_hash_rate > peak_hash_rate:
                 peak_hash_rate = float(avg_hash_rate)
-                peak_eff_j_per_th = avg_j_per_th
-                peak_frequency = int(round(current_frequency))
-                peak_voltage = int(round(current_voltage))
 
             # CSV logging (observation-window averages) -> per-miner file keyed by MAC
             logs_dir = config.get("logs_dir", DEFAULT_LOGS_DIR) or DEFAULT_LOGS_DIR
@@ -1313,7 +1189,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             #      reboot, and wait up to 60 seconds.
             #   3) If still flatlined: pick a profile roughly 10% below the best hashrate with best efficiency,
             #      apply + reboot, and continue autotuning.
-            if flatline_enabled and flatline_repeat_count >= 2:
+            if flatline_enabled:
                 window_hashrate_history.append(float(avg_hash_rate))
                 if len(window_hashrate_history) > flatline_repeat_count:
                     window_hashrate_history.pop(0)
@@ -1326,17 +1202,36 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                             logs_dir = config.get("logs_dir", DEFAULT_LOGS_DIR) or DEFAULT_LOGS_DIR
                             existing_csv = _find_metrics_csv_for_mac(runtime_mac, logs_dir=logs_dir)
 
+                            # Recovery threshold scaled to this miner (half its
+                            # target hashrate) instead of a fixed 1000 GH/s that
+                            # smaller ASICs can never reach.
+                            try:
+                                recovery_min_hash = 0.5 * float(target_hashrate) if (target_hashrate and float(target_hashrate) > 0) else 1000.0
+                            except (TypeError, ValueError):
+                                recovery_min_hash = 1000.0
+
                             def _apply_and_reboot(freq_mhz: int, volt_mv: int, label: str):
                                 nonlocal current_frequency, current_voltage, last_setting_change_time
+                                nonlocal peak_hash_rate, undervolt_mode, undervolt_target_hash
+                                nonlocal error_recovery_mode, error_recovery_target, freq_increase_consecutive_sets
                                 log_callback(
                                     f"{bitaxe_ip} -> {label}: applying {freq_mhz} MHz / {volt_mv} mV and rebooting.",
                                     "error",
                                 )
-                                log_callback(set_system_settings(bitaxe_ip, int(volt_mv), int(freq_mhz)), "info")
-                                current_voltage, current_frequency = int(volt_mv), int(freq_mhz)
+                                applied_ok, applied_msg = apply_system_settings(bitaxe_ip, int(volt_mv), int(freq_mhz))
+                                log_callback(applied_msg, "info" if applied_ok else "error")
+                                if applied_ok:
+                                    current_voltage, current_frequency = int(volt_mv), int(freq_mhz)
                                 last_setting_change_time = time.time()
                                 _reset_observation()
                                 window_hashrate_history.clear()
+                                # The reboot invalidates all accumulated recovery state.
+                                peak_hash_rate = 0.0
+                                undervolt_mode = False
+                                undervolt_target_hash = None
+                                error_recovery_mode = False
+                                error_recovery_target = None
+                                freq_increase_consecutive_sets = 0
                                 log_callback(restart_bitaxe(bitaxe_ip), "warning")
 
                             # If we don't have a logfile, fall back to original start settings (but keep autotuning on)
@@ -1346,7 +1241,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                     int(original_start_voltage),
                                     f"Flatline detected at max settings but no logfile found. Using default start settings {original_start_frequency}MHz / {original_start_voltage}mV",
                                 )
-                                _wait_for_hashrate_recovery(bitaxe_ip, wait_seconds=60, min_hashrate_ghs=1000.0)
+                                _wait_for_hashrate_recovery(bitaxe_ip, wait_seconds=60, min_hashrate_ghs=recovery_min_hash)
                                 time.sleep(SAMPLE_INTERVAL)
                                 continue
 
@@ -1365,7 +1260,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                     int(original_start_voltage),
                                     f"Flatline detected at max settings but logfile had no usable rows. Using default start settings {original_start_frequency}MHz / {original_start_voltage}mV",
                                 )
-                                _wait_for_hashrate_recovery(bitaxe_ip, wait_seconds=60, min_hashrate_ghs=1000.0)
+                                _wait_for_hashrate_recovery(bitaxe_ip, wait_seconds=60, min_hashrate_ghs=recovery_min_hash)
                                 time.sleep(SAMPLE_INTERVAL)
                                 continue
 
@@ -1382,9 +1277,13 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                 f"Flatline recovery attempt 1 (best {base_freq}MHz/{base_volt}mV -> {freq1}MHz/{volt1}mV)",
                             )
 
-                            if _wait_for_hashrate_recovery(bitaxe_ip, wait_seconds=60, min_hashrate_ghs=1000.0):
+                            if _wait_for_hashrate_recovery(bitaxe_ip, wait_seconds=60, min_hashrate_ghs=recovery_min_hash):
                                 log_callback(f"{bitaxe_ip} -> Flatline recovery attempt 1 succeeded. Continuing autotuning.", "warning")
                                 time.sleep(SAMPLE_INTERVAL)
+                                continue
+
+                            # Respect a stop request between reboot attempts
+                            if not running:
                                 continue
 
                             # Attempt 2: -25 MHz again and -10 mV
@@ -1396,9 +1295,13 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                 f"Flatline recovery attempt 2 ({freq2}MHz/{volt2}mV)",
                             )
 
-                            if _wait_for_hashrate_recovery(bitaxe_ip, wait_seconds=60, min_hashrate_ghs=1000.0):
+                            if _wait_for_hashrate_recovery(bitaxe_ip, wait_seconds=60, min_hashrate_ghs=recovery_min_hash):
                                 log_callback(f"{bitaxe_ip} -> Flatline recovery attempt 2 succeeded. Continuing autotuning.", "warning")
                                 time.sleep(SAMPLE_INTERVAL)
+                                continue
+
+                            # Respect a stop request between reboot attempts
+                            if not running:
                                 continue
 
                             # Attempt 3: choose ~10% below best hashrate with best efficiency
@@ -1424,7 +1327,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                     sv,
                                     f"Flatline persists after attempt 2. Applying safer profile (~10% below best, target ~{target_hash:.0f} GH/s) {sf}MHz/{sv}mV",
                                 )
-                                _wait_for_hashrate_recovery(bitaxe_ip, wait_seconds=60, min_hashrate_ghs=1000.0)
+                                _wait_for_hashrate_recovery(bitaxe_ip, wait_seconds=60, min_hashrate_ghs=recovery_min_hash)
                             else:
                                 log_callback(
                                     f"{bitaxe_ip} -> Flatline persists after attempt 2, but no suitable ~10% lower profile found in logfile. "
@@ -1435,11 +1338,41 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                             time.sleep(SAMPLE_INTERVAL)
                             continue
 
+            # ---- Error-rate based recovery (stability) ----
+            try:
+                max_error_pct = float(miner_cfg.get("max_error_pct", DEFAULT_MAX_ERROR_PCT))
+            except (TypeError, ValueError):
+                max_error_pct = DEFAULT_MAX_ERROR_PCT
+            if not max_error_pct or max_error_pct <= 0:
+                max_error_pct = DEFAULT_MAX_ERROR_PCT
+
+            # Enter error-recovery mode if average error exceeds the configured maximum.
+            if err_pct_win is not None and (not error_recovery_mode) and err_pct_win > max_error_pct:
+                error_recovery_mode = True
+                error_recovery_target = max_error_pct / 2.0
+                # Prioritize stability; clear other recovery modes/counters.
+                undervolt_mode = False
+                undervolt_target_hash = None
+                freq_increase_consecutive_sets = 0
+                log_callback(
+                    f"{bitaxe_ip} -> AvgErr {err_pct_win:.3f}% > MaxErr {max_error_pct:.3f}%. Entering error-recovery mode (target <= {error_recovery_target:.3f}%).",
+                    "warning",
+                )
+
+            # Exit error-recovery mode once average error is at/below the target.
+            if error_recovery_mode and err_pct_win is not None and error_recovery_target is not None and err_pct_win <= error_recovery_target:
+                log_callback(
+                    f"{bitaxe_ip} -> AvgErr {err_pct_win:.3f}% <= target {error_recovery_target:.3f}%. Exiting error-recovery mode.",
+                    "info",
+                )
+                error_recovery_mode = False
+                error_recovery_target = None
+
             # ---- Hashrate drop / domain imbalance detection ("undervoltage" symptoms) ----
             # 1) After N consecutive sample sets where we increased frequency, if average hashrate drops by
             #    more than the configured percent, enter voltage-recovery mode.
-            # 2) Additional trigger: if any domain is <100 OR min(domain) < 50% of max(domain)
-            #    (based on observation-window averages).
+            # 2) Additional trigger: min(domain) < 50% of max(domain)
+            #    (based on observation-window averages; relative so it works on any ASIC size).
 
             try:
                 drop_pct = float(config.get("hashrate_drop_threshold_pct", 1.0))
@@ -1459,10 +1392,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 if valid:
                     dmax = max(valid)
                     dmin = min(valid)
-                    if any(d < 100 for d in valid) or (dmax > 0 and dmin < (0.5 * dmax)):
+                    if dmax > 0 and dmin < (0.5 * dmax):
                         domains_undervolt = True
 
-            if (not undervolt_mode) and peak_hash_rate > 0:
+            if (not undervolt_mode) and (not error_recovery_mode) and peak_hash_rate > 0:
                 dropped = avg_hash_rate < (peak_hash_rate * (1.0 - (drop_pct / 100.0)))
                 should_trigger = domains_undervolt or (
                     freq_increase_consecutive_sets >= drop_sets_required and dropped
@@ -1482,6 +1415,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             # ---- Decide next adjustment (based on observation averages) ----
             new_voltage, new_frequency = current_voltage, current_frequency
             decision_note = None
+            # True when the undervolt-recovery ladder itself lowers frequency, so
+            # the "reduced frequency -> exit undervolt mode" rule below doesn't
+            # cancel the ladder after its first step.
+            undervolt_freq_step = False
 
             # 1) If we're in undervoltage recovery, handle that first
             if undervolt_mode and undervolt_target_hash is not None:
@@ -1500,6 +1437,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         # At max voltage, lower frequency until we recover or reach original start frequency
                         if current_frequency > original_start_frequency:
                             new_frequency = max(original_start_frequency, current_frequency - frequency_step)
+                            undervolt_freq_step = True
                             decision_note = (
                                 f"{bitaxe_ip} -> Undervoltage recovery: at max voltage {max_volt}mV. "
                                 f"Lowering frequency to {new_frequency}MHz to recover hashrate."
@@ -1525,21 +1463,21 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                     f"{bitaxe_ip} -> Undervoltage recovery failed even at start frequency. "
                                     f"Applying best-known settings from CSV: {new_frequency}MHz / {new_voltage}mV "
                                     f"(rounded hash {best['rounded_hash']} GH/s, rounded eff {best['rounded_eff']:.2f} J/TH, err {best.get('error_pct', float('nan')):.3f}%) "
-                                    f"and stopping autotuner."
+                                    f"and stopping autotuning for this miner."
                                 )
                             else:
                                 decision_note = (
                                     f"{bitaxe_ip} -> Undervoltage recovery failed and no CSV metrics found. "
-                                    f"Stopping autotuner."
+                                    f"Stopping autotuning for this miner."
                                 )
                                 log_callback(decision_note, "error")
-                                stop_autotuning()
+                                # Exit only THIS miner's loop; other miners keep tuning.
                                 break
 
                             log_callback(decision_note, "warning")
-                            applied_settings = set_system_settings(bitaxe_ip, int(new_voltage), int(new_frequency))
-                            log_callback(applied_settings, "info")
-                            stop_autotuning()
+                            applied_ok, applied_settings = apply_system_settings(bitaxe_ip, int(new_voltage), int(new_frequency))
+                            log_callback(applied_settings, "info" if applied_ok else "error")
+                            # Exit only THIS miner's loop; other miners keep tuning.
                             break
 
             # 2) Normal tuning logic (only if not in undervoltage mode)
@@ -1560,12 +1498,73 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         new_voltage = max(min_volt, current_voltage - voltage_step)
                         decision_note = f"{bitaxe_ip} -> Avg safety limits exceeded ({reason_text}). Stepping down to {new_frequency} MHz / {new_voltage} mV"
 
-                elif avg_temp < (max_temp - temp_tolerance) and avg_power < max_watts and avg_hash_rate < target_hashrate:
+                elif error_recovery_mode and err_pct_win is not None and error_recovery_target is not None and err_pct_win > error_recovery_target:
+                    # High error rate -> stabilize: either lower frequency (if thermally constrained) or raise voltage.
+                    asic_hot = False
+                    vr_hot = False
+                    try:
+                        asic_hot = (avg_asic_temp is not None) and (float(avg_asic_temp) >= (float(max_temp) - 2.0))
+                    except Exception:
+                        asic_hot = False
+                    try:
+                        if max_vr_temp not in (None, "", float("inf")) and float(max_vr_temp) != float("inf"):
+                            vr_hot = (avg_vr_temp is not None) and (float(avg_vr_temp) >= (float(max_vr_temp) - 2.0))
+                    except Exception:
+                        vr_hot = False
+
+                    target_err = float(error_recovery_target)
+
+                    if asic_hot or vr_hot:
+                        if current_frequency > min_freq:
+                            new_frequency = max(min_freq, current_frequency - frequency_step)
+                            decision_note = (
+                                f"{bitaxe_ip} -> AvgErr {err_pct_win:.3f}% > MaxErr {max_error_pct:.3f}%. "
+                                f"ASIC/VR near temp limit; lowering frequency to {new_frequency}MHz until AvgErr <= {target_err:.3f}%."
+                            )
+                        else:
+                            decision_note = (
+                                f"{bitaxe_ip} -> AvgErr {err_pct_win:.3f}% > MaxErr {max_error_pct:.3f}% "
+                                f"but already at min_freq ({min_freq}MHz) while thermally constrained. Holding."
+                            )
+                    else:
+                        if current_voltage < max_volt:
+                            new_voltage = min(current_voltage + voltage_step, max_volt)
+                            decision_note = (
+                                f"{bitaxe_ip} -> AvgErr {err_pct_win:.3f}% > MaxErr {max_error_pct:.3f}%. "
+                                f"Increasing voltage to {new_voltage}mV until AvgErr <= {target_err:.3f}%."
+                            )
+                        elif current_frequency > min_freq:
+                            new_frequency = max(min_freq, current_frequency - frequency_step)
+                            decision_note = (
+                                f"{bitaxe_ip} -> AvgErr {err_pct_win:.3f}% > MaxErr {max_error_pct:.3f}% and already at max_volt ({max_volt}mV). "
+                                f"Lowering frequency to {new_frequency}MHz until AvgErr <= {target_err:.3f}%."
+                            )
+                        else:
+                            decision_note = (
+                                f"{bitaxe_ip} -> AvgErr {err_pct_win:.3f}% > MaxErr {max_error_pct:.3f}% but cannot adjust (min_freq/max_volt). Holding."
+                            )
+
+                elif (not error_recovery_mode) and avg_temp < (max_temp - temp_tolerance) and avg_power < max_watts and avg_hash_rate < target_hashrate:
                     # Headroom -> push upward until we hit configured bounds
                     can_increase_freq = current_frequency < max_freq
                     can_increase_volt = current_voltage < max_volt
 
-                    if can_increase_freq and can_increase_volt:
+                    if tier_list:
+                        # With safe pairing enforced, step up along the tier table so
+                        # voltage stays paired to frequency (mirrors the step-down path).
+                        upper_freq = _find_upper_tier_freq(current_frequency, tier_list)
+                        if upper_freq is not None and upper_freq > current_frequency and upper_freq <= max_freq:
+                            tier_volt = get_tier_voltage_for_freq(upper_freq, tier_list)
+                            if tier_volt is not None and tier_volt <= max_volt:
+                                new_frequency = upper_freq
+                                new_voltage = tier_volt
+                                decision_note = f"{bitaxe_ip} -> Headroom available. Stepping up to tier: {new_frequency} MHz / {new_voltage} mV."
+                            else:
+                                decision_note = f"{bitaxe_ip} -> Headroom available but next tier needs {tier_volt} mV > max_volt ({max_volt} mV). Holding."
+                        else:
+                            decision_note = f"{bitaxe_ip} -> Headroom available but already at the highest allowed tier. Holding."
+
+                    elif can_increase_freq and can_increase_volt:
                         # Keep them roughly balanced based on progress through min->max range
                         freq_progress = (current_frequency - min_freq) / frequency_range if frequency_range else 1.0
                         volt_progress = (current_voltage - min_volt) / voltage_range if voltage_range else 1.0
@@ -1603,9 +1602,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 log_callback(decision_note, "info" if "Holding" in decision_note or "No adjustment" in decision_note else "warning" if "Dropping" in decision_note or "Stepping down" in decision_note else "info")
 
             if changed:
-                applied_settings = set_system_settings(bitaxe_ip, int(new_voltage), int(new_frequency))
-                log_callback(applied_settings, "info")
-                current_voltage, current_frequency = int(new_voltage), int(new_frequency)
+                applied_ok, applied_settings = apply_system_settings(bitaxe_ip, int(new_voltage), int(new_frequency))
+                log_callback(applied_settings, "info" if applied_ok else "error")
+                if applied_ok:
+                    current_voltage, current_frequency = int(new_voltage), int(new_frequency)
                 last_setting_change_time = time.time()
 
                 # Track consecutive frequency increases for hashrate-drop detection
@@ -1614,8 +1614,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 else:
                     freq_increase_consecutive_sets = 0
 
-                # If we reduced frequency, exit undervolt mode (we're already backing off)
-                if current_frequency < old_freq:
+                # If a NON-recovery decision reduced frequency, exit undervolt mode
+                # (we're already backing off). The recovery ladder's own frequency
+                # steps must NOT cancel the ladder.
+                if current_frequency < old_freq and not undervolt_freq_step:
                     undervolt_mode = False
                     undervolt_target_hash = None
             else:

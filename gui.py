@@ -2,14 +2,14 @@ import tkinter as tk
 from tkinter import scrolledtext, ttk, messagebox
 import threading
 from datetime import datetime
-from config import get_miner_defaults, add_miner, remove_miner, get_miners, update_miner, load_config, save_config, detect_miners
+from config import (get_miner_defaults, add_miner, remove_miner, get_miners, update_miner,
+                    load_config, save_config, detect_miners, _normalize_mac, DEFAULT_MAX_ERROR_PCT)
 from autotune import monitor_and_adjust, stop_autotuning, get_system_info, restart_bitaxe, apply_best_settings_for_all
 import os
 import sys
 import time
 import webbrowser
 import platform
-import re
 
 
 def resource_path(relative_path):
@@ -20,15 +20,6 @@ def resource_path(relative_path):
         base_path = os.path.abspath(".")
     return os.path.join(base_path, relative_path)
 
-
-def _normalize_mac(mac: str) -> str:
-    if not mac:
-        return ""
-    mac = str(mac).strip()
-    hex_only = re.sub(r"[^0-9A-Fa-f]", "", mac)
-    if len(hex_only) == 12:
-        mac = ":".join(hex_only[i:i+2] for i in range(0, 12, 2))
-    return mac.upper()
 
 class BitaxeAutotuningApp:
     def __init__(self):
@@ -679,7 +670,7 @@ class BitaxeAutotuningApp:
         scrollbar.pack(side="right", fill="y")
 
         headers = ["Enable", "Miner", "Min Freq", "Max Freq", "Start Freq", "Min Volt", "Max Volt", "Start Volt",
-                   "Max Temp", "Max Watts", "Max VR Temp", "Target GH/s", "Actions"]
+                   "Max Temp", "Max Watts", "Max VR Temp", "Max Err (%)", "Target GH/s", "Actions"]
 
         for col_idx, header in enumerate(headers):
             tk.Label(scrollable_frame, text=header, font=("Arial", 10, "bold"), bg="white", fg="black").grid(
@@ -708,7 +699,7 @@ class BitaxeAutotuningApp:
             validate_miner_settings(row_idx)
 
         def validate_miner_settings(row_idx):
-            has_empty_values = any(entry.get() == "" for field, entry in settings_entries[row_idx].items() if field != "target_hashrate")
+            has_empty_values = any(entry.get() == "" for field, entry in settings_entries[row_idx].items() if field not in ("target_hashrate", "max_error_pct"))
             if has_empty_values:
                 selected_miners[row_idx].set(False)
                 enable_checkboxes[row_idx].config(state=tk.DISABLED)
@@ -729,7 +720,7 @@ class BitaxeAutotuningApp:
                      font=("Arial", 10)).grid(row=row_idx, column=1, padx=5, pady=5, sticky="w")
 
             fields = ["min_freq", "max_freq", "start_freq", "min_volt", "max_volt",
-                      "start_volt", "max_temp", "max_watts", "max_vr_temp", "target_hashrate"]
+                      "start_volt", "max_temp", "max_watts", "max_vr_temp", "max_error_pct", "target_hashrate"]
 
             miner_settings = {}
 
@@ -762,7 +753,7 @@ class BitaxeAutotuningApp:
                         raw_val = entry.get().strip() if entry.get() is not None else ""
                         if raw_val == "":
                             miner[field] = ""
-                        elif field == "target_hashrate":
+                        elif field in ("target_hashrate", "max_error_pct"):
                             try:
                                 miner[field] = float(raw_val)
                             except ValueError:
@@ -819,6 +810,7 @@ class BitaxeAutotuningApp:
                 "max_temp": miner_defaults.get("max_temp", ""),
                 "max_watts": miner_defaults.get("max_watts", ""),
                 "max_vr_temp": miner_defaults.get("max_vr_temp", ""),
+                "max_error_pct": miner_defaults.get("max_error_pct", DEFAULT_MAX_ERROR_PCT),
                 "target_hashrate": miner_defaults.get("target_hashrate", ""),
                 "enabled": enabled
             }
@@ -968,7 +960,15 @@ class BitaxeAutotuningApp:
 
         config = load_config()
         miners = config.get("miners", [])
-        miner_by_id = {(_normalize_mac(m.get("mac")) or m.get("ip")): m for m in miners}
+        # Index by BOTH MAC and IP: a tree row created before the miner's MAC was
+        # discovered is keyed by IP and must still resolve after the MAC is saved.
+        miner_by_id = {}
+        for m in miners:
+            mac = _normalize_mac(m.get("mac"))
+            if mac:
+                miner_by_id[mac] = m
+            if m.get("ip"):
+                miner_by_id.setdefault(m.get("ip"), m)
 
         for miner_id, item in self.tree_items_by_id.items():
             miner = miner_by_id.get(miner_id)
@@ -1007,8 +1007,7 @@ class BitaxeAutotuningApp:
 
             self.tree.item(item, values=updated_values)
 
-        # schedule the next update based on monitor interval
-        config = load_config()
+        # schedule the next update based on monitor interval (config already loaded above)
         interval = config.get("monitor_interval", 5)
         self.root.after(interval * 1000, self.update_miner_display, interval)
 

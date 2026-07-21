@@ -151,15 +151,7 @@ The application can be run in two different modes.
 
 ### 1\. Desktop GUI (Default)
 
-To launch the desktop application, run the script without any arguments. This is ideal for managing a miner on your local machine.
-
-```bash
-python3 main.py
-```
-
-### 2\. Headless Web Server
-
-To launch the web interface, use the `headless` argument. This is perfect for remote servers.
+To launch the desktop application, run the script without an
 
 ```bash
 python3 main.py headless

@@ -1,9 +1,9 @@
 import os
 import sys
 import threading
+import time
 import webbrowser
 from datetime import datetime
-import re
 
 from flask import Flask, jsonify, render_template, request
 
@@ -16,18 +16,8 @@ from config import (
     load_config,
     remove_miner,
     save_config,
+    _normalize_mac,
 )
-
-
-def _normalize_mac(mac: str) -> str:
-    """Normalize a MAC string for consistent matching."""
-    if not mac:
-        return ""
-    mac = str(mac).strip()
-    hex_only = re.sub(r"[^0-9A-Fa-f]", "", mac)
-    if len(hex_only) == 12:
-        mac = ":".join(hex_only[i:i+2] for i in range(0, 12, 2))
-    return mac.upper()
 
 
 def _find_miner_by_id(miner_id: str):
@@ -59,13 +49,14 @@ autotune_running = False
 
 # --- Logging ---
 def log_message(message, level="info"):
-    global log_messages
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     formatted_message = f"[{timestamp}] [{level.upper()}] {message}"
     print(formatted_message)
     log_messages.append(formatted_message)
+    # Trim in place: rebinding the global would drop appends racing in from
+    # other threads between the slice and the rebind.
     if len(log_messages) > 200:
-        log_messages = log_messages[-200:]
+        del log_messages[:len(log_messages) - 200]
 
 
 # --- Routes ---
@@ -110,24 +101,28 @@ def save_miner_settings():
     data = (request.json or {}).get('miners', [])
     config = load_config()
 
-    # Key existing miners by MAC (preferred) or IP for legacy configs
-    existing_miners_map = {(_normalize_mac(m.get('mac')) or m.get('ip')): m for m in config.get('miners', [])}
+    # Index existing miners by BOTH MAC and IP so a row rendered before a MAC
+    # was discovered (keyed by IP) still matches its now-MAC-keyed config entry
+    # instead of being replaced by a bare stub.
+    existing = config.get('miners', [])
+    by_mac = {_normalize_mac(m.get('mac')): m for m in existing if _normalize_mac(m.get('mac'))}
+    by_ip = {m.get('ip'): m for m in existing if m.get('ip')}
 
     updated_miners_list = []
     for miner_data in data:
         ip = (miner_data.get('ip') or '').strip()
         mac = _normalize_mac(miner_data.get('mac') or "")
-        key = mac or ip
 
-        if key in existing_miners_map:
-            existing_miner = existing_miners_map[key]
+        existing_miner = by_mac.get(mac) or by_ip.get(ip)
+        if existing_miner is not None:
             existing_miner['nickname'] = miner_data.get('nickname', existing_miner.get('nickname'))
             existing_miner['type'] = miner_data.get('type', existing_miner.get('type'))
             if ip:
                 existing_miner['ip'] = ip
             if mac:
                 existing_miner['mac'] = mac
-            updated_miners_list.append(existing_miner)
+            if existing_miner not in updated_miners_list:
+                updated_miners_list.append(existing_miner)
         else:
             updated_miners_list.append({
                 "nickname": miner_data.get('nickname'),
@@ -177,7 +172,11 @@ def get_settings():
 @app.route('/api/settings', methods=['POST'])
 def update_settings():
     new_settings = request.json or {}
-    save_config(new_settings)
+    # Merge onto the current config so a partial payload can't silently drop
+    # top-level keys (e.g. the whole miners list).
+    config = load_config()
+    config.update(new_settings)
+    save_config(config)
     log_message("Global and Autotuner settings updated.", "success")
     return jsonify({"message": "Settings updated."})
 
@@ -187,26 +186,32 @@ def update_settings():
 @app.route('/api/autotune/apply-best', methods=['POST'])
 def apply_best_settings_api():
     """Apply best settings to all configured miners based on the current autotune goal and log files."""
-    global autotune_running
     if autotune_running:
         log_message('Autotuner is currently running. Applied best settings may be overridden unless you stop autotuning.', 'warning')
 
-    try:
-        result = apply_best_settings_for_all(log_message)
-        applied = result.get('applied', [])
-        skipped = result.get('skipped', [])
-        log_message(f'Apply-best complete: applied to {len(applied)} miner(s), skipped {len(skipped)}.', 'success')
-        return jsonify(result)
-    except Exception as e:
-        log_message(f'Apply-best failed: {e}', 'error')
-        return jsonify({'message': str(e)}), 500
+    # Run in the background: this loops all miners with CSV parsing and blocking
+    # HTTP writes, which would otherwise stall every other request.
+    def _task():
+        try:
+            result = apply_best_settings_for_all(log_message)
+            applied = result.get('applied', [])
+            skipped = result.get('skipped', [])
+            log_message(f'Apply-best complete: applied to {len(applied)} miner(s), skipped {len(skipped)}.', 'success')
+        except Exception as e:
+            log_message(f'Apply-best failed: {e}', 'error')
+
+    threading.Thread(target=_task, daemon=True).start()
+    return jsonify({"message": "Apply-best started in background."})
 
 
 @app.route('/api/autotune/start', methods=['POST'])
 def start_autotuning():
     global autotune_threads, autotune_running
-    if autotune_running:
+    # Check actual thread liveness, not just the flag: a tuner that stopped on
+    # its own (e.g. failed recovery) must not block a restart.
+    if autotune_running and any(t.is_alive() for t in autotune_threads):
         return jsonify({"message": "Autotuner is already running."}), 400
+    autotune_running = False
 
     config = load_config()
     active_miners = [m for m in config.get("miners", []) if m.get("enabled")]
@@ -274,9 +279,40 @@ def open_web_ui(miner_id):
     return jsonify({"message": f"Attempted to open {url} in browser."})
 
 
-def run_web_server(host='0.0.0.0', port=5000):
+_daily_reset_thread_started = False
+
+
+def start_daily_reset_watcher():
+    """Restart all miners daily at the configured time (headless mode).
+
+    The GUI has its own watcher; call this only when running without the GUI.
+    """
+    global _daily_reset_thread_started
+    if _daily_reset_thread_started:
+        return
+    _daily_reset_thread_started = True
+
+    def _watcher():
+        while True:
+            cfg = load_config()
+            if cfg.get("daily_reset_enabled", False):
+                now = datetime.now().strftime("%H:%M")
+                if now == cfg.get("daily_reset_time", "03:00"):
+                    log_message("Daily reset triggered. Restarting all miners...", "warning")
+                    for miner in get_miners():
+                        ip = miner.get("ip")
+                        if ip:
+                            log_message(restart_bitaxe(ip), "warning")
+                    time.sleep(60)  # Prevent multiple resets in one minute
+            time.sleep(10)
+
+    threading.Thread(target=_watcher, daemon=True).start()
+
+
+def run_web_server(host='0.0.0.0', port=5050):
     app.run(host=host, port=port, debug=False, use_reloader=False)
 
 
 if __name__ == '__main__':
+    start_daily_reset_watcher()
     run_web_server()

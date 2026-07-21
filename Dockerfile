@@ -16,5 +16,6 @@ COPY . .
 # Make port 5000 available to the world outside this container
 EXPOSE 5000
 
-# Define the command to run the app using Gunicorn
-CMD ["gunicorn", "--bind", "0.0.0.0:5000", "main:app"]
+# Define the command to run the app using Gunicorn.
+# The Flask app lives in headless.py (main.py imports it as web_app).
+CMD ["gunicorn", "--bind", "0.0.0.0:5000", "headless:app"]

@@ -161,6 +161,12 @@
         return (miner.mac && miner.mac.trim()) ? miner.mac.trim() : (miner.ip || '').trim();
     }
 
+    function escapeHtml(value) {
+        return String(value ?? '').replace(/[&<>"']/g, c => (
+            {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]
+        ));
+    }
+
     function displayVoltage(liveData) {
         if (!liveData) return '-';
         if (liveData.coreVoltageActual !== undefined && liveData.coreVoltageActual !== null) return liveData.coreVoltageActual;
@@ -626,6 +632,7 @@
                         <th class="p-2">Max Temp</th>
                         <th class="p-2">Max Watts</th>
                         <th class="p-2">Max VR Temp</th>
+                        <th class="p-2">Max Err (%)</th>
                         <th class="p-2">Target GH/s</th>
                         <th class="p-2">Actions</th>
                     </tr>
@@ -636,8 +643,8 @@
                 const mac = (miner.mac && miner.mac.trim()) ? miner.mac.trim() : '-';
                 const ip = miner.ip || '-';
                 const minerLabel = `
-                    <div>${miner.nickname || ''}</div>
-                    <div class="text-xs text-gray-500">MAC: <span class="mono">${mac}</span><br>IP: <span class="mono">${ip}</span></div>
+                    <div>${escapeHtml(miner.nickname || '')}</div>
+                    <div class="text-xs text-gray-500">MAC: <span class="mono">${escapeHtml(mac)}</span><br>IP: <span class="mono">${escapeHtml(ip)}</span></div>
                 `;
 
                 tableHTML += `<tr class="border-b border-gray-700">
@@ -652,6 +659,7 @@
                     <td class="p-2"><input type="number" id="at-max_temp-${i}" value="${miner.max_temp ?? ''}" class="w-20"></td>
                     <td class="p-2"><input type="number" id="at-max_watts-${i}" value="${miner.max_watts ?? ''}" class="w-20"></td>
                     <td class="p-2"><input type="number" id="at-max_vr_temp-${i}" value="${miner.max_vr_temp ?? ''}" class="w-20"></td>
+                    <td class="p-2"><input type="number" step="0.01" id="at-max_error_pct-${i}" value="${miner.max_error_pct ?? ''}" class="w-20" placeholder="1.25"></td>
                     <td class="p-2"><input type="number" step="0.01" id="at-target_hashrate-${i}" value="${miner.target_hashrate ?? ''}" class="w-28" placeholder="e.g. 1200"></td>
                     <td class="p-2">
                         <div class="flex gap-1">
@@ -680,6 +688,7 @@
             max_temp: document.getElementById(`at-max_temp-${index}`).value,
             max_watts: document.getElementById(`at-max_watts-${index}`).value,
             max_vr_temp: document.getElementById(`at-max_vr_temp-${index}`).value,
+            max_error_pct: document.getElementById(`at-max_error_pct-${index}`).value,
             target_hashrate: document.getElementById(`at-target_hashrate-${index}`).value,
         };
         logMessage(`Copied settings from row ${index + 1}.`, 'info');
@@ -699,6 +708,7 @@
         document.getElementById(`at-max_temp-${index}`).value = autotunerClipboard.max_temp;
         document.getElementById(`at-max_watts-${index}`).value = autotunerClipboard.max_watts;
         document.getElementById(`at-max_vr_temp-${index}`).value = autotunerClipboard.max_vr_temp;
+        document.getElementById(`at-max_error_pct-${index}`).value = autotunerClipboard.max_error_pct;
         document.getElementById(`at-target_hashrate-${index}`).value = autotunerClipboard.target_hashrate;
         logMessage(`Pasted settings to row ${index + 1}.`, 'info');
     }
@@ -720,8 +730,13 @@
             miner.max_watts = parseInt(document.getElementById(`at-max_watts-${i}`).value) || null;
             miner.max_vr_temp = parseInt(document.getElementById(`at-max_vr_temp-${i}`).value) || null;
 
+            const me = document.getElementById(`at-max_error_pct-${i}`).value;
+            const meParsed = parseFloat(me);
+            miner.max_error_pct = (me === '' || isNaN(meParsed)) ? null : meParsed;
+
             const th = document.getElementById(`at-target_hashrate-${i}`).value;
-            miner.target_hashrate = (th === '' || th === null || th === undefined) ? null : (parseFloat(th) || null);
+            const thParsed = parseFloat(th);
+            miner.target_hashrate = (th === '' || isNaN(thParsed)) ? null : thParsed;
         });
 
         try {
