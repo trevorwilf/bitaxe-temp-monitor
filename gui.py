@@ -2,22 +2,41 @@ import tkinter as tk
 from tkinter import scrolledtext, ttk, messagebox
 import threading
 from datetime import datetime
-from config import (get_miner_defaults, add_miner, remove_miner, get_miners, update_miner,
-                    load_config, save_config, detect_miners, _normalize_mac, DEFAULT_MAX_ERROR_PCT)
-from autotune import monitor_and_adjust, stop_autotuning, get_system_info, restart_bitaxe, apply_best_settings_for_all
+from config import (
+    DEFAULT_MAX_ERROR_PCT,
+    _normalize_mac,
+    add_miner,
+    detect_miners,
+    get_miner_defaults,
+    get_miners,
+    load_config,
+    mutate_config,
+    remove_miner,
+    update_miner,
+    validate_global_settings,
+    validate_miners,
+    validate_scan_range,
+    validate_tuning_settings,
+)
+from autotune import (
+    apply_best_settings_for_all,
+    clear_recovery_state,
+    get_system_info,
+    is_apply_best_active,
+    is_autotuning_active,
+    monitor_and_adjust,
+    restart_bitaxe,
+    stop_autotuning,
+)
 import os
 import sys
-import time
 import webbrowser
 import platform
 
 
 def resource_path(relative_path):
     """Get absolute path to resource (for PyInstaller compatibility)"""
-    try:
-        base_path = sys._MEIPASS  # When running from PyInstaller bundle
-    except Exception:
-        base_path = os.path.abspath(".")
+    base_path = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base_path, relative_path)
 
 
@@ -30,14 +49,19 @@ class BitaxeAutotuningApp:
         if platform.system() == "Windows":
             try:
                 self.root.iconbitmap(resource_path("bitaxe_icon.ico"))
-            except:
-                pass # Icon loading can silently fail if not found or invalid
+            except (OSError, tk.TclError):
+                pass  # Icon loading can silently fail if not found or invalid
 
         self.root.config(bg="black")
         self.root.resizable(True, True)
 
         self.running = False
         self.threads = []
+        self.stop_event = None
+        self._shutdown_event = threading.Event()
+        self._display_refresh_in_progress = False
+        self._display_after_id = None
+        self._apply_best_in_progress = False
 
         # Enable Full-Screen Toggle
         self.root.bind("<F11>", self.toggle_fullscreen)
@@ -142,6 +166,7 @@ class BitaxeAutotuningApp:
         self.tree_menu.add_command(label="Edit Miner Settings", command=self.edit_miner_settings)  # Added Edit Miner
         self.tree_menu.add_command(label="Refresh", command=self.refresh_selected_miner)
         self.tree_menu.add_command(label="Restart Miner", command=self.restart_selected_miner)
+        self.tree_menu.add_command(label="Clear Recovery Lockout", command=self.clear_selected_recovery)
         self.tree_menu.add_separator()
         self.tree_menu.add_command(label="Open Miner Web UI", command=self.open_miner_webpage)
 
@@ -157,6 +182,8 @@ class BitaxeAutotuningApp:
 
         # Load miners from config.json on startup
         self.load_miners_from_config()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        threading.Thread(target=self.daily_reset_watcher, daemon=True).start()
 
     def open_miner_webpage(self):
         """Opens the selected miner's IP address in the default web browser."""
@@ -179,7 +206,7 @@ class BitaxeAutotuningApp:
         if platform.system() == "Windows":
             try:
                 scan_window.iconbitmap(resource_path("bitaxe_icon.ico"))
-            except:
+            except (OSError, tk.TclError):
                 pass  # Icon loading can silently fail if not found or invalid
 
         scan_window.config(bg="white")
@@ -203,6 +230,11 @@ class BitaxeAutotuningApp:
             if not start_ip or not end_ip:
                 messagebox.showerror("Error", "Both Starting IP and Ending IP are required.")
                 return
+            try:
+                start_ip, end_ip, _ = validate_scan_range(start_ip, end_ip)
+            except ValueError as exc:
+                messagebox.showerror("Invalid Scan Range", str(exc))
+                return
 
             self.log_message(f"Scanning network from {start_ip} to {end_ip}...", "info")
             scan_window.destroy()  # Close the scan window
@@ -212,9 +244,13 @@ class BitaxeAutotuningApp:
 
             # Background scanning process
             def scan_task():
-                detect_miners(start_ip, end_ip)  # Call detect_miners() with the range
-                self.root.after(100, self.load_miners_from_config)  # Update UI safely
-                self.scan_button.config(state=tk.NORMAL)  # Re-enable button
+                try:
+                    detect_miners(start_ip, end_ip)
+                    self.root.after(0, self.load_miners_from_config)
+                except Exception as exc:
+                    self.log_message(f"Network scan failed: {exc}", "error")
+                finally:
+                    self.root.after(0, lambda: self.scan_button.config(state=tk.NORMAL))
 
             threading.Thread(target=scan_task, daemon=True).start()
 
@@ -255,7 +291,7 @@ class BitaxeAutotuningApp:
         if platform.system() == "Windows":
             try:
                 add_window.iconbitmap(resource_path("bitaxe_icon.ico"))
-            except:
+            except (OSError, tk.TclError):
                 pass  # Icon loading can silently fail if not found or invalid
 
         add_window.config(bg="white")
@@ -277,7 +313,11 @@ class BitaxeAutotuningApp:
                 messagebox.showerror("Error", "IP Address is required.")
                 return
 
-            add_miner("Unknown", ip, nickname)
+            try:
+                add_miner("Unknown", ip, nickname)
+            except ValueError as exc:
+                messagebox.showerror("Invalid Miner", str(exc))
+                return
             # Reload miners so MAC/type can be filled from the device
             self.load_miners_from_config()
             messagebox.showinfo("Success", f"Miner {nickname} added successfully.")
@@ -288,6 +328,9 @@ class BitaxeAutotuningApp:
 
     def delete_miner(self):
         """Deletes the selected miner from the UI and config.json."""
+        if self.running or is_autotuning_active():
+            messagebox.showwarning("Autotuner Running", "Stop autotuning before removing miners.")
+            return
         selected_items = self.tree.selection()
 
         if not selected_items:
@@ -325,42 +368,49 @@ class BitaxeAutotuningApp:
 
         self.log_message(f"Refreshing data for miner at {ip}...", "info")
 
-        # Fetch miner data
-        miner_data = get_system_info(ip)
-        if isinstance(miner_data, str):
-            self.log_message(f"Error fetching miner data from {ip}: {miner_data}", "error")
-            return
+        def worker():
+            miner_data = get_system_info(ip)
 
-        # Extract real-time values
-        new_frequency = miner_data.get("frequency", "-")
-        new_voltage = miner_data.get("coreVoltage", "-")
-        new_temp = f"{miner_data.get('temp', '-')}°C"
-        new_vr_temp = f"{miner_data.get('vrTemp', '-')}°C"
-        new_hashrate = f"{float(miner_data.get('hashRate', 0)):.2f} GH/s"
-        new_power = f"{float(miner_data.get('power', 0)):.2f} W"
+            def apply_result():
+                if isinstance(miner_data, str):
+                    self.log_message(miner_data, "error")
+                    return
+                try:
+                    new_hashrate = f"{float(miner_data.get('hashRate', 0)):.2f} GH/s"
+                    new_power = f"{float(miner_data.get('power', 0)):.2f} W"
+                except (TypeError, ValueError):
+                    new_hashrate = new_power = "-"
+                updated_values = list(self.tree.item(selected_item, "values"))
+                updated_values[4] = miner_data.get("frequency", "-")
+                updated_values[5] = miner_data.get(
+                    "coreVoltageActual", miner_data.get("coreVoltage", "-")
+                )
+                updated_values[6] = f"{miner_data.get('temp', '-')}°C"
+                updated_values[7] = f"{miner_data.get('vrTemp', '-')}°C"
+                updated_values[8] = new_hashrate
+                updated_values[9] = new_power
+                target = get_miner_defaults(miner_id).get("target_hashrate", "")
+                if len(updated_values) > 10:
+                    updated_values[10] = (
+                        f"{target} GH/s" if target not in (None, "", "-") else "-"
+                    )
+                self.tree.item(selected_item, values=updated_values)
+                self.log_message(f"Refreshed data for miner at {ip}.", "success")
 
-        # Update displayed values in-place
-        updated_values = list(values)
-        updated_values[4] = new_frequency  # Applied Freq
-        updated_values[5] = new_voltage  # Voltage
-        updated_values[6] = new_temp  # Temp
-        updated_values[7] = new_vr_temp  # VR Temp
-        updated_values[8] = new_hashrate  # Hash Rate
-        updated_values[9] = new_power  # Power
+            try:
+                self.root.after(0, apply_result)
+            except tk.TclError:
+                pass
 
-        # Update target hashrate display (from config)
-        cfg = get_miner_defaults(miner_id)
-        target = cfg.get("target_hashrate", "")
-        target_disp = f"{target} GH/s" if target not in (None, "", "-") else "-"
-        if len(updated_values) > 10:
-            updated_values[10] = target_disp
-
-        self.tree.item(selected_item, values=updated_values)
-
-        self.log_message(f"Refreshed data for miner at {ip}.", "success")
+        threading.Thread(target=worker, daemon=True).start()
 
     def edit_miner_settings(self):
         """Opens a window to edit a miner's nickname, type, and IP address."""
+        if self.running or is_autotuning_active():
+            messagebox.showwarning(
+                "Autotuner Running", "Stop autotuning before changing miner identities."
+            )
+            return
         selected_item = self.tree.selection()
         if not selected_item:
             messagebox.showwarning("No Selection", "Please select a miner first.")
@@ -405,32 +455,23 @@ class BitaxeAutotuningApp:
                 messagebox.showerror("Error", "IP Address is required.")
                 return
 
-            # Update the miner in config.json (identified by MAC when possible)
-            config = load_config()
             miner_id = miner_mac or miner_ip
-            updated = False
-            for miner in config.get("miners", []):
-                if miner_mac and _normalize_mac(miner.get("mac")) == miner_mac:
-                    miner["nickname"] = new_nickname
-                    miner["type"] = new_type
-                    miner["ip"] = new_ip
-                    updated = True
-                    break
-                if (not miner_mac) and miner.get("ip") == miner_ip:
-                    miner["nickname"] = new_nickname
-                    miner["type"] = new_type
-                    miner["ip"] = new_ip
-                    updated = True
-                    break
-
-            save_config(config)
+            try:
+                updated = update_miner(
+                    miner_id,
+                    {"nickname": new_nickname, "type": new_type, "ip": new_ip},
+                )
+            except ValueError as exc:
+                messagebox.showerror("Invalid Miner", str(exc))
+                return
+            if not updated:
+                messagebox.showerror("Miner Not Found", "This miner is no longer configured.")
+                return
             self.log_message(f"Updated miner settings: {new_nickname} ({new_type}) at {new_ip}", "success")
             edit_window.destroy()
             self.load_miners_from_config()  # Refresh UI
 
         tk.Button(edit_window, text="Save", font=("Arial", 10), command=save_miner_settings, bg="gold").pack(pady=10)
-
-    import platform  # Ensure this is imported at the top of your file
 
     def open_global_settings(self):
         """Opens a settings window for modifying global autotuner parameters."""
@@ -446,7 +487,7 @@ class BitaxeAutotuningApp:
         if platform.system() == "Windows":
             try:
                 self.global_settings_window.iconbitmap(resource_path("bitaxe_icon.ico"))
-            except:
+            except (OSError, tk.TclError):
                 pass  # Skip icon if loading fails
 
 
@@ -474,13 +515,15 @@ class BitaxeAutotuningApp:
                 new_settings["daily_reset_time"] = time_entry.get().strip()
                 new_settings["flatline_detection_enabled"] = flatline_var.get()
                 new_settings["flatline_hashrate_repeat_count"] = int(flatline_entry.get())
-                config.update(new_settings)
-                save_config(config)
+                new_settings["crash_recovery_enabled"] = recovery_var.get()
+                new_settings["recovery_safe_start_enabled"] = safe_start_var.get()
+                validated = validate_global_settings(new_settings)
+                mutate_config(lambda current: current.update(validated))
                 messagebox.showinfo("Success", "Settings updated successfully.")
                 self.global_settings_window.destroy()
                 self.log_message("Global settings updated.", "success")
-            except ValueError:
-                messagebox.showerror("Error", "Please enter valid integer values.")
+            except ValueError as exc:
+                messagebox.showerror("Invalid Settings", str(exc))
 
         self.global_settings_window.protocol("WM_DELETE_WINDOW", on_close)
 
@@ -504,7 +547,15 @@ class BitaxeAutotuningApp:
             "refresh_interval": "Autotuner Update Interval (sec):",
             "autotune_settle_time": "Autotuner Settle Time (sec):",
             "hashrate_drop_threshold_pct": "Hash rate Drop Threshold (%):",
-            "hashrate_drop_consecutive_sample_sets": "Hash rate Drop consecutive sample sets:"
+            "hashrate_drop_consecutive_sample_sets": "Hash rate Drop consecutive sample sets:",
+            "recovery_startup_soak_seconds": "Safe Startup Soak (sec):",
+            "recovery_zero_hash_seconds": "Recovery Zero-Hash Delay (sec):",
+            "recovery_verify_seconds": "Recovery Healthy Soak (sec):",
+            "recovery_boot_timeout_seconds": "Recovery Boot Timeout (sec):",
+            "recovery_cooldown_seconds": "Post-Crash Cooldown (sec):",
+            "recovery_max_restarts": "Max Recovery Restarts / Window:",
+            "recovery_max_crashes": "Crashes Before Safe Hold:",
+            "recovery_derate_step_mhz": "Failed-Profile Derate (MHz):",
         }
 
         input_frame = tk.Frame(self.global_settings_window, bg="white")
@@ -587,6 +638,36 @@ class BitaxeAutotuningApp:
         flatline_entry.insert(0, str(config.get("flatline_hashrate_repeat_count", 5)))
         flatline_entry.pack(pady=2)
 
+        recovery_var = tk.BooleanVar(value=config.get("crash_recovery_enabled", True))
+        recovery_checkbox = tk.Checkbutton(
+            self.global_settings_window,
+            text="Enable Fault-Aware Crash Recovery",
+            variable=recovery_var,
+            font=("Arial", 10, "bold"),
+            bg="white",
+            fg="black",
+            selectcolor="white",
+            activebackground="white",
+            activeforeground="black",
+        )
+        recovery_checkbox.pack(pady=5)
+
+        safe_start_var = tk.BooleanVar(
+            value=config.get("recovery_safe_start_enabled", True)
+        )
+        safe_start_checkbox = tk.Checkbutton(
+            self.global_settings_window,
+            text="Start Tuning at Recovery Profile, Then Ramp",
+            variable=safe_start_var,
+            font=("Arial", 10),
+            bg="white",
+            fg="black",
+            selectcolor="white",
+            activebackground="white",
+            activeforeground="black",
+        )
+        safe_start_checkbox.pack(pady=5)
+
         tk.Button(
             self.global_settings_window,
             text="Save",
@@ -606,8 +687,6 @@ class BitaxeAutotuningApp:
         h = min(req_h, scr_h)
         self.global_settings_window.geometry(f"{w}x{h}")
 
-    import platform  # Ensure this is at the top of your file
-
     def open_autotuner_settings(self):
         """Opens a window to modify AutoTuner settings for all miners, with a scrollbar for large lists."""
         config = load_config()
@@ -623,12 +702,12 @@ class BitaxeAutotuningApp:
 
         self.autotuner_window = tk.Toplevel(self.root)
         self.autotuner_window.title("AutoTuner Settings")
-        self.autotuner_window.geometry("1250x500")
+        self.autotuner_window.geometry("1450x500")
 
         if platform.system() == "Windows":
             try:
                 self.autotuner_window.iconbitmap(resource_path("bitaxe_icon.ico"))
-            except:
+            except (OSError, tk.TclError):
                 pass  # Icon loading can silently fail if not found or invalid
 
         self.autotuner_window.config(bg="white")
@@ -670,7 +749,7 @@ class BitaxeAutotuningApp:
         scrollbar.pack(side="right", fill="y")
 
         headers = ["Enable", "Miner", "Min Freq", "Max Freq", "Start Freq", "Min Volt", "Max Volt", "Start Volt",
-                   "Max Temp", "Max Watts", "Max VR Temp", "Max Err (%)", "Target GH/s", "Actions"]
+                   "Max Temp", "Max Watts", "Max VR Temp", "Max Err (%)", "Target GH/s", "Recovery Freq", "Recovery Volt", "Actions"]
 
         for col_idx, header in enumerate(headers):
             tk.Label(scrollable_frame, text=header, font=("Arial", 10, "bold"), bg="white", fg="black").grid(
@@ -699,7 +778,17 @@ class BitaxeAutotuningApp:
             validate_miner_settings(row_idx)
 
         def validate_miner_settings(row_idx):
-            has_empty_values = any(entry.get() == "" for field, entry in settings_entries[row_idx].items() if field not in ("target_hashrate", "max_error_pct"))
+            optional_fields = (
+                "target_hashrate",
+                "max_error_pct",
+                "recovery_freq",
+                "recovery_volt",
+            )
+            has_empty_values = any(
+                entry.get() == ""
+                for field, entry in settings_entries[row_idx].items()
+                if field not in optional_fields
+            )
             if has_empty_values:
                 selected_miners[row_idx].set(False)
                 enable_checkboxes[row_idx].config(state=tk.DISABLED)
@@ -720,7 +809,8 @@ class BitaxeAutotuningApp:
                      font=("Arial", 10)).grid(row=row_idx, column=1, padx=5, pady=5, sticky="w")
 
             fields = ["min_freq", "max_freq", "start_freq", "min_volt", "max_volt",
-                      "start_volt", "max_temp", "max_watts", "max_vr_temp", "max_error_pct", "target_hashrate"]
+                      "start_volt", "max_temp", "max_watts", "max_vr_temp", "max_error_pct", "target_hashrate",
+                      "recovery_freq", "recovery_volt"]
 
             miner_settings = {}
 
@@ -744,6 +834,11 @@ class BitaxeAutotuningApp:
             validate_miner_settings(row_idx)
 
         def save_autotuner_settings():
+            if self.running or is_autotuning_active():
+                messagebox.showwarning(
+                    "Autotuner Running", "Stop autotuning before changing miner settings."
+                )
+                return
             # Save global AutoTuner goal selection
             config["autotune_goal"] = goal_value_by_display.get(goal_var.get(), "best_hashrate")
 
@@ -765,7 +860,20 @@ class BitaxeAutotuningApp:
                                 miner[field] = ""
                 miner["enabled"] = selected_miners[idx].get()
 
-            save_config(config)
+            try:
+                goal_update = validate_global_settings({
+                    "autotune_goal": config["autotune_goal"]
+                })
+                validated_miners = validate_miners(config["miners"])
+                mutate_config(
+                    lambda current: current.update({
+                        **goal_update,
+                        "miners": validated_miners,
+                    })
+                )
+            except ValueError as exc:
+                messagebox.showerror("Invalid AutoTuner Settings", str(exc))
+                return
             self.log_message("Updated AutoTuner settings for all miners.", "success")
             messagebox.showinfo("Settings Saved", "AutoTuner settings have been successfully saved!")
             self.autotuner_window.destroy()
@@ -775,6 +883,11 @@ class BitaxeAutotuningApp:
 
     def save_settings(self):
         """Saves all miner tuning settings and miner details to config.json."""
+        if self.running or is_autotuning_active():
+            messagebox.showwarning(
+                "Autotuner Running", "Stop autotuning before changing miner settings."
+            )
+            return
         config = load_config()  # Load existing config
         existing_miners = config.get("miners", [])
 
@@ -812,14 +925,19 @@ class BitaxeAutotuningApp:
                 "max_vr_temp": miner_defaults.get("max_vr_temp", ""),
                 "max_error_pct": miner_defaults.get("max_error_pct", DEFAULT_MAX_ERROR_PCT),
                 "target_hashrate": miner_defaults.get("target_hashrate", ""),
+                "recovery_freq": miner_defaults.get("recovery_freq", ""),
+                "recovery_volt": miner_defaults.get("recovery_volt", ""),
                 "enabled": enabled
             }
 
             updated_miners.append(updated_miner)
 
-        config["miners"] = updated_miners  # Replace old miner data with updated values
-
-        save_config(config)  # Save back to config.json
+        try:
+            updated_miners = validate_miners(updated_miners)
+            mutate_config(lambda current: current.update({"miners": updated_miners}))
+        except ValueError as exc:
+            messagebox.showerror("Invalid Miner Settings", str(exc))
+            return
 
         self.log_message("Tuning & miner settings have been saved to config.json.", "success")
         messagebox.showinfo("Settings Saved", "All miner settings have been successfully saved!")
@@ -835,8 +953,16 @@ class BitaxeAutotuningApp:
 
         If autotuning is running, it may override these settings unless stopped.
         """
-        if self.running:
-            self.log_message('Autotuner is currently running. Applied best settings may be overridden unless you stop autotuning.', 'warning')
+        if self.running or is_autotuning_active():
+            messagebox.showwarning(
+                "Autotuner Running", "Stop autotuning before applying a saved profile."
+            )
+            return
+        if self._apply_best_in_progress or is_apply_best_active():
+            messagebox.showinfo("Already Running", "A saved profile is already being applied.")
+            return
+        self._apply_best_in_progress = True
+        self.apply_best_button.config(state=tk.DISABLED)
 
         # Run in background so UI stays responsive
         def _task():
@@ -847,6 +973,14 @@ class BitaxeAutotuningApp:
                 self.log_message(f'Apply-best complete: applied to {len(applied)} miner(s), skipped {len(skipped)}.', 'success')
             except Exception as e:
                 self.log_message(f'Apply-best failed: {e}', 'error')
+            finally:
+                self._apply_best_in_progress = False
+                try:
+                    self.root.after(
+                        0, lambda: self.apply_best_button.config(state=tk.NORMAL)
+                    )
+                except tk.TclError:
+                    pass
 
         threading.Thread(target=_task, daemon=True).start()
 
@@ -860,40 +994,19 @@ class BitaxeAutotuningApp:
 
     def start_autotuning(self):
         """Starts autotuning miners using the latest saved AutoTuner settings."""
-        self.running = True
-        self.threads.clear()
-
-        self.start_button.config(text="Autotuner Running", state=tk.DISABLED, bg="light green")
+        if self._apply_best_in_progress or is_apply_best_active():
+            messagebox.showwarning(
+                "Saved Profile Running", "Wait for the saved profile operation to finish."
+            )
+            return
+        if self.running or any(thread.is_alive() for thread in self.threads) or is_autotuning_active():
+            messagebox.showwarning("Already Running", "An autotuning session is already running.")
+            return
 
         config = load_config()  # Reload latest settings including updated monitor_interval
         interval = config.get("monitor_interval", 5)  # Refresh it here just once
 
         self.log_message("Checking AutoTuner settings before starting...", "info")
-
-        missing_settings = []
-        required_fields = ["min_freq", "max_freq", "min_volt", "max_volt", "max_temp", "max_watts"]
-
-        # Validate that each miner has all required AutoTuner settings
-        for miner in config.get("miners", []):
-            if not miner.get("enabled", False):  # Skip miners that are disabled
-                continue
-
-            for field in required_fields:
-                if field not in miner or miner[field] == "" or miner[field] is None:
-                    missing_settings.append((miner["ip"], field))
-
-        # If missing settings are found, alert the user and prevent startup
-        if missing_settings:
-            error_message = "AutoTuner settings are incomplete. Please populate the following missing fields:\n\n"
-            for ip, field in missing_settings:
-                error_message += f"- Miner {ip}: Missing {field}\n"
-
-            self.log_message(error_message, "error")
-            messagebox.showerror("Incomplete Settings", error_message)
-            self.running = False
-            return
-
-        self.log_message("Starting autotuning for selected miners...", "success")
 
         active_miners = [m for m in config.get("miners", []) if m.get("enabled", False)]
 
@@ -901,11 +1014,27 @@ class BitaxeAutotuningApp:
             self.log_message("No miners are enabled for AutoTuning. Please enable at least one miner.", "error")
             messagebox.showwarning("No Miners Enabled",
                                    "No miners are enabled for AutoTuning. Please enable at least one miner in settings.")
-            self.running = False
             return
 
+        normalized_miners = []
         for miner in active_miners:
-            ip, bitaxe_type = miner["ip"], miner["type"]
+            try:
+                normalized_miners.append(validate_tuning_settings(miner))
+            except ValueError as exc:
+                name = miner.get("nickname") or miner.get("ip") or "unknown miner"
+                error_message = f"Invalid AutoTuner settings for {name}: {exc}"
+                self.log_message(error_message, "error")
+                messagebox.showerror("Invalid AutoTuner Settings", error_message)
+                return
+
+        self.running = True
+        self.threads.clear()
+        self.stop_event = threading.Event()
+        self.start_button.config(text="Autotuner Running", state=tk.DISABLED, bg="light green")
+        self.log_message("Starting autotuning for selected miners...", "success")
+
+        for miner in normalized_miners:
+            ip, bitaxe_type = miner["ip"], miner.get("type", "Unknown")
 
             min_freq = miner.get("min_freq", 0)
             max_freq = miner.get("max_freq", 0)
@@ -925,7 +1054,8 @@ class BitaxeAutotuningApp:
                 args=(ip, bitaxe_type, interval, self.log_message,
                       min_freq, max_freq, min_volt, max_volt,
                       max_temp, max_watts, start_freq, start_volt, max_vr_temp,
-                      miner.get("mac"), miner.get("nickname"))
+                      miner.get("mac"), miner.get("nickname"), self.stop_event),
+                daemon=True,
             )
 
             thread.start()
@@ -934,13 +1064,18 @@ class BitaxeAutotuningApp:
         # Ensure UI updates based on monitor interval
         self.update_miner_display(interval)
 
-        # Start a new thread that watches the time and resets all miners at the configured time
-        threading.Thread(target=self.daily_reset_watcher, daemon=True).start()
-
     def stop_autotuning(self):
         """Stops all autotuning processes."""
         self.running = False
+        if self.stop_event is not None:
+            self.stop_event.set()
         stop_autotuning()
+        if self._display_after_id is not None:
+            try:
+                self.root.after_cancel(self._display_after_id)
+            except tk.TclError:
+                pass
+            self._display_after_id = None
 
         self.start_button.config(text="Start Autotuner", state=tk.NORMAL, bg="gold")
 
@@ -953,63 +1088,81 @@ class BitaxeAutotuningApp:
             self.tree.selection_set(selected_item)  # Select miner
             self.tree_menu.post(event.x_root, event.y_root)  # Show right-click menu
 
-    def update_miner_display(self, interval):
-        """Refresh miner status in the UI at the global monitor interval."""
+    def update_miner_display(self, interval=None):
+        """Refresh miner status without blocking Tk's event loop on HTTP calls."""
+        self._display_after_id = None
         if not self.running:
             return
 
         config = load_config()
-        miners = config.get("miners", [])
-        # Index by BOTH MAC and IP: a tree row created before the miner's MAC was
-        # discovered is keyed by IP and must still resolve after the MAC is saved.
+        try:
+            interval = max(1, int(config.get("monitor_interval", 5)))
+        except (TypeError, ValueError):
+            interval = 5
+        self._display_after_id = self.root.after(
+            interval * 1000, self.update_miner_display, interval
+        )
+
+        if self._display_refresh_in_progress:
+            return
+
         miner_by_id = {}
-        for m in miners:
-            mac = _normalize_mac(m.get("mac"))
+        for miner in config.get("miners", []):
+            mac = _normalize_mac(miner.get("mac"))
             if mac:
-                miner_by_id[mac] = m
-            if m.get("ip"):
-                miner_by_id.setdefault(m.get("ip"), m)
+                miner_by_id[mac] = miner
+            if miner.get("ip"):
+                miner_by_id.setdefault(miner["ip"], miner)
 
-        for miner_id, item in self.tree_items_by_id.items():
+        snapshot = []
+        for miner_id in self.tree_items_by_id:
             miner = miner_by_id.get(miner_id)
-            if not miner:
-                continue
-            ip = miner.get("ip")
+            if miner and miner.get("ip"):
+                snapshot.append((miner_id, miner["ip"], miner.get("target_hashrate", "")))
 
-            miner_data = get_system_info(ip)
-            if isinstance(miner_data, str):
-                self.log_message(f"Error fetching miner data from {ip}: {miner_data}", "error")
-                continue
+        self._display_refresh_in_progress = True
+        session_event = self.stop_event
 
-            # Extract real-time values
-            new_frequency = miner_data.get("frequency", "-")
-            new_voltage = miner_data.get("coreVoltage", "-")
-            new_temp = f"{miner_data.get('temp', '-')}°C"
-            new_vr_temp = f"{miner_data.get('vrTemp', '-')}°C"
-            new_hashrate = f"{float(miner_data.get('hashRate', 0)):.2f} GH/s"
-            new_power = f"{float(miner_data.get('power', 0)):.2f} W"
+        def worker():
+            results = []
+            for miner_id, ip, target in snapshot:
+                results.append((miner_id, ip, target, get_system_info(ip)))
 
-            # Update UI
-            values = self.tree.item(item, "values")
-            updated_values = list(values)
-            updated_values[4] = new_frequency  # Applied Frequency
-            updated_values[5] = new_voltage  # Current Voltage
-            updated_values[6] = new_temp  # Current Temp
-            updated_values[7] = new_vr_temp
-            updated_values[8] = new_hashrate  # Current Hashrate
-            updated_values[9] = new_power  # Current Power Usage
+            def apply_results():
+                self._display_refresh_in_progress = False
+                if not self.running or self.stop_event is not session_event:
+                    return
+                for miner_id, _ip, target, miner_data in results:
+                    item = self.tree_items_by_id.get(miner_id)
+                    if not item:
+                        continue
+                    if isinstance(miner_data, str):
+                        self.log_message(miner_data, "error")
+                        continue
+                    try:
+                        hash_text = f"{float(miner_data.get('hashRate', 0)):.2f} GH/s"
+                        power_text = f"{float(miner_data.get('power', 0)):.2f} W"
+                    except (TypeError, ValueError):
+                        hash_text = power_text = "-"
+                    updated_values = list(self.tree.item(item, "values"))
+                    updated_values[4] = miner_data.get("frequency", "-")
+                    updated_values[5] = miner_data.get("coreVoltageActual", miner_data.get("coreVoltage", "-"))
+                    updated_values[6] = f"{miner_data.get('temp', '-')}°C"
+                    updated_values[7] = f"{miner_data.get('vrTemp', '-')}°C"
+                    updated_values[8] = hash_text
+                    updated_values[9] = power_text
+                    if len(updated_values) > 10:
+                        updated_values[10] = (
+                            f"{target} GH/s" if target not in (None, "", "-") else "-"
+                        )
+                    self.tree.item(item, values=updated_values)
 
-            # Target hashrate column from config (GH/s)
-            target = miner.get("target_hashrate", "")
-            target_disp = f"{target} GH/s" if target not in (None, "", "-") else "-"
-            if len(updated_values) > 10:
-                updated_values[10] = target_disp
+            try:
+                self.root.after(0, apply_results)
+            except tk.TclError:
+                pass
 
-            self.tree.item(item, values=updated_values)
-
-        # schedule the next update based on monitor interval (config already loaded above)
-        interval = config.get("monitor_interval", 5)
-        self.root.after(interval * 1000, self.update_miner_display, interval)
+        threading.Thread(target=worker, daemon=True).start()
 
     def log_message(self, message, level="info"):
         """Logs messages to the UI, ensuring updates run on the main thread."""
@@ -1022,7 +1175,7 @@ class BitaxeAutotuningApp:
 
             colors = {"success": "green", "warning": "orange", "error": "red", "info": "black"}
             self.log_output.insert(tk.END, message + "\n", level)
-            self.log_output.tag_config(level, foreground=colors[level])
+            self.log_output.tag_config(level, foreground=colors.get(level, "black"))
             self.log_output.yview(tk.END)
     
         # Ensure Tkinter UI updates run on the main thread
@@ -1030,18 +1183,42 @@ class BitaxeAutotuningApp:
             self.root.after(0, _update_log)
 
     def daily_reset_watcher(self):
-        while True:
-            config = load_config()
-            if config.get("daily_reset_enabled", False):
-                now = datetime.now().strftime("%H:%M")
-                if now == config.get("daily_reset_time", "03:00"):
-                    self.log_message("Daily reset triggered. Restarting all miners...", "warning")
-                    for miner in get_miners():
-                        ip = miner["ip"]
-                        msg = restart_bitaxe(ip)
-                        self.log_message(msg, "warning")
-                    time.sleep(60)  # Prevent multiple resets in one minute
-            time.sleep(10)
+        while not self._shutdown_event.is_set():
+            try:
+                config = load_config()
+                if config.get("daily_reset_enabled", False):
+                    now = datetime.now().strftime("%H:%M")
+                    if now == config.get("daily_reset_time", "03:00"):
+                        if is_autotuning_active() or is_apply_best_active():
+                            self.log_message(
+                                "Daily reset skipped because tuning/profile application "
+                                "is active. No miner was interrupted.",
+                                "warning",
+                            )
+                        else:
+                            self.log_message("Daily reset triggered. Restarting all miners...", "warning")
+                            for miner in get_miners():
+                                ip = miner.get("ip")
+                                if ip:
+                                    self.log_message(restart_bitaxe(ip), "warning")
+                        self._shutdown_event.wait(60)
+            except Exception as exc:
+                self.log_message(f"Daily reset watcher error: {exc}", "error")
+            self._shutdown_event.wait(10)
+
+    def _on_close(self):
+        """Stop background work before destroying the Tk application."""
+        self.running = False
+        self._shutdown_event.set()
+        if self.stop_event is not None:
+            self.stop_event.set()
+        stop_autotuning()
+        if self._display_after_id is not None:
+            try:
+                self.root.after_cancel(self._display_after_id)
+            except tk.TclError:
+                pass
+        self.root.destroy()
 
     def restart_selected_miner(self):
         """Restarts the selected miner via API."""
@@ -1053,9 +1230,47 @@ class BitaxeAutotuningApp:
         values = self.tree.item(selected_item, "values")
         ip = values[2]
         self.log_message(f"Restarting miner at {ip}...", "warning")
-        msg = restart_bitaxe(ip)
-        self.log_message(msg, "warning")
-        messagebox.showinfo("Restart Triggered", msg)
+
+        def worker():
+            msg = restart_bitaxe(ip)
+
+            def report():
+                failed = "Error" in msg
+                self.log_message(msg, "error" if failed else "warning")
+                if failed:
+                    messagebox.showerror("Restart Failed", msg)
+                else:
+                    messagebox.showinfo("Restart Triggered", msg)
+
+            try:
+                self.root.after(0, report)
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def clear_selected_recovery(self):
+        """Clear recovery lockout/quarantine after an explicit confirmation."""
+        selected_item = self.tree.selection()
+        if not selected_item:
+            messagebox.showwarning("No Selection", "Please select a miner first.")
+            return
+        values = self.tree.item(selected_item, "values")
+        ip = values[2]
+        if not messagebox.askyesno(
+            "Clear Recovery Lockout",
+            "This allows the tuner to leave its safe hold and eventually revisit "
+            "higher settings. Clear it only after reviewing the crash and cooling/"
+            "power conditions. Continue?",
+        ):
+            return
+        try:
+            message = clear_recovery_state(ip)
+        except (OSError, RuntimeError, ValueError) as exc:
+            messagebox.showerror("Recovery Reset Failed", str(exc))
+            return
+        self.log_message(message, "warning")
+        messagebox.showinfo("Recovery State Cleared", message)
 
     def run(self):
         """Runs the Tkinter event loop."""

@@ -1,13 +1,11 @@
-from gui import BitaxeAutotuningApp
-from headless import app as web_app, start_daily_reset_watcher
 import sys
 import threading
 
-WEB_HOST = "0.0.0.0"
+WEB_HOST = "0.0.0.0"  # noqa: S104 - LAN access is an explicit application feature.
 WEB_PORT = 5050
 
 
-def run_web_server():
+def run_web_server(web_app):
     """Run the Flask Web UI (safe to run in a background thread)."""
     try:
         web_app.run(host=WEB_HOST, port=WEB_PORT, debug=False, use_reloader=False)
@@ -19,13 +17,18 @@ def run_web_server():
 if __name__ == "__main__":
     # If the first argument is "headless", launch only the web UI
     if len(sys.argv) > 1 and sys.argv[1].lower() == "headless":
+        from headless import app as web_app, start_daily_reset_watcher
+
         print(f"Starting Web UI in headless mode on http://{WEB_HOST}:{WEB_PORT} ...")
         # No GUI in this mode, so the web process owns the daily-reset watcher.
         start_daily_reset_watcher()
-        run_web_server()
+        run_web_server(web_app)
     else:
+        from gui import BitaxeAutotuningApp
+        from headless import app as web_app
+
         # Default: run the desktop GUI AND start the Web UI in the background
-        threading.Thread(target=run_web_server, daemon=True).start()
+        threading.Thread(target=run_web_server, args=(web_app,), daemon=True).start()
         print(f"Web UI running at http://localhost:{WEB_PORT} (and http://<this-pc-ip>:{WEB_PORT})")
 
         try:

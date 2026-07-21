@@ -4,8 +4,14 @@ import requests
 import ipaddress
 import re
 import threading
+import copy
+import errno
+import tempfile
+import math
 
-CONFIG_FILE = "config.json"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.environ.get("BITAXE_CONFIG_FILE", os.path.join(BASE_DIR, "config.json"))
+MAX_SCAN_ADDRESSES = 256
 
 # Default per-miner max average error percentage before error-recovery kicks in.
 DEFAULT_MAX_ERROR_PCT = 1.25
@@ -14,6 +20,65 @@ DEFAULT_MAX_ERROR_PCT = 1.25
 # Flask request handlers, and the GUI all touch the same file).
 _config_lock = threading.RLock()
 _last_good_config = None
+
+_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def _normalize_label(value, field_name, default=""):
+    value = str(value or "").strip()
+    if re.search(r"[\x00-\x1f\x7f]", value):
+        raise ValueError(f"{field_name} must not contain control characters.")
+    if len(value) > 200:
+        raise ValueError(f"{field_name} must be at most 200 characters.")
+    return value or default
+
+
+def normalize_miner_host(host: str) -> str:
+    """Validate and normalize an IPv4 address or DNS hostname.
+
+    Miner hosts are interpolated into local HTTP URLs, so URL syntax, ports,
+    credentials, whitespace, and paths are deliberately rejected here.
+    """
+    value = str(host or "").strip()
+    if not value:
+        raise ValueError("Miner IP address or hostname is required.")
+
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        address = None
+
+    if address is not None:
+        if address.version != 4:
+            raise ValueError("Only IPv4 miner addresses are supported.")
+        return str(address)
+
+    value = value.rstrip(".")
+    if len(value) > 253 or not value:
+        raise ValueError("Invalid miner hostname.")
+    labels = value.split(".")
+    if any(not _HOST_LABEL_RE.fullmatch(label) for label in labels):
+        raise ValueError("Invalid miner hostname.")
+    return value.lower()
+
+
+def validate_scan_range(start_ip: str, end_ip: str, max_addresses: int = MAX_SCAN_ADDRESSES):
+    """Return a validated inclusive IPv4 scan range and its address count."""
+    try:
+        start = ipaddress.IPv4Address(str(start_ip or "").strip())
+        end = ipaddress.IPv4Address(str(end_ip or "").strip())
+    except ipaddress.AddressValueError as exc:
+        raise ValueError("A valid IPv4 start and end address are required.") from exc
+
+    if int(end) < int(start):
+        raise ValueError("The scan end address must not be before the start address.")
+
+    count = int(end) - int(start) + 1
+    if count > max_addresses:
+        raise ValueError(
+            f"Scan range contains {count} addresses; the maximum is {max_addresses}."
+        )
+    return start, end, count
 
 
 def _derive_type_from_info(miner_info: dict) -> str:
@@ -39,15 +104,22 @@ def _derive_type_from_info(miner_info: dict) -> str:
 
 
 def _normalize_mac(mac: str) -> str:
-    """Return normalized MAC for matching (uppercase, colon-delimited if possible)."""
+    """Return a strict uppercase, colon-delimited MAC or an empty string."""
     if not mac:
         return ""
     mac = str(mac).strip()
-    # Accept formats like 1C:DB:D4:..., 1C-DB-D4-..., or 1CDBD4...
-    hex_only = re.sub(r"[^0-9A-Fa-f]", "", mac)
-    if len(hex_only) == 12:
-        mac = ":".join(hex_only[i:i+2] for i in range(0, 12, 2))
-    return mac.upper()
+    compact_match = re.fullmatch(r"[0-9A-Fa-f]{12}", mac)
+    separated_match = re.fullmatch(
+        r"([0-9A-Fa-f]{2})([:-])([0-9A-Fa-f]{2})(?:\2[0-9A-Fa-f]{2}){4}",
+        mac,
+    )
+    if compact_match:
+        hex_only = mac
+    elif separated_match:
+        hex_only = re.sub(r"[:-]", "", mac)
+    else:
+        return ""
+    return ":".join(hex_only[i:i+2] for i in range(0, 12, 2)).upper()
 
 
 def _find_miner_index(config: dict, miner_id: str):
@@ -76,76 +148,88 @@ def detect_miners(start_ip, end_ip):
     may change).
     """
 
-    # Convert IPs to IPv4 objects
-    try:
-        start_ip = ipaddress.IPv4Address(start_ip)
-        end_ip = ipaddress.IPv4Address(end_ip)
-    except ipaddress.AddressValueError:
-        print("Error: Invalid IP range provided.")
-        return []
-
-    detected_miners = []
-    config = load_config()
+    start_ip, end_ip, _ = validate_scan_range(start_ip, end_ip)
+    discovered = []
 
     for ip in range(int(start_ip), int(end_ip) + 1):
         ip_str = str(ipaddress.IPv4Address(ip))
         try:
-            response = requests.get(f"http://{ip_str}/api/system/info", timeout=1)
+            response = requests.get(
+                f"http://{ip_str}/api/system/info",
+                timeout=1,
+                allow_redirects=False,
+            )
             if response.status_code == 200:
                 miner_info = response.json()
+                if not isinstance(miner_info, dict):
+                    continue
                 mac = _normalize_mac(miner_info.get("macAddr") or miner_info.get("mac") or "")
-                model = _derive_type_from_info(miner_info)
+                try:
+                    model = _normalize_label(
+                        _derive_type_from_info(miner_info), "device type", "Unknown"
+                    )
+                except ValueError:
+                    model = "Unknown"
+                try:
+                    default_nickname = _normalize_label(
+                        miner_info.get("hostname"),
+                        "device hostname",
+                        f"Miner-{ip_str}",
+                    )
+                except ValueError:
+                    default_nickname = f"Miner-{ip_str}"
+                discovered.append({
+                    "ip": ip_str,
+                    "mac": mac,
+                    "type": model,
+                    "default_nickname": default_nickname,
+                })
 
-                # Prefer nickname from config; otherwise create one from hostname or IP.
-                default_nickname = miner_info.get("hostname") or f"Miner-{ip_str}"
-
-                # Prevent duplicates by MAC; update IP if we already know this miner.
-                existing_idx = _find_miner_index(config, mac) if mac else _find_miner_index(config, ip_str)
-                if existing_idx is not None:
-                    existing = config["miners"][existing_idx]
-                    # Update IP if it changed
-                    existing["ip"] = ip_str
-                    # Populate MAC if missing
-                    if mac and not existing.get("mac"):
-                        existing["mac"] = mac
-                    # Upgrade type if legacy "Unknown"
-                    if str(existing.get("type", "Unknown")).strip().lower() == "unknown":
-                        existing["type"] = model
-                    # Fill nickname if missing
-                    if not existing.get("nickname"):
-                        existing["nickname"] = default_nickname
-                    print(f"Detected known miner {existing.get('nickname') or ip_str} ({mac or ip_str}) at {ip_str}")
-                else:
-                    detected_miners.append({
-                        "nickname": default_nickname,
-                        "type": model,
-                        "ip": ip_str,
-                        "mac": mac,
-                        "min_freq": "",
-                        "max_freq": "",
-                        "start_freq": "",
-                        "min_volt": "",
-                        "max_volt": "",
-                        "start_volt": "",
-                        "max_temp": "",
-                        "max_watts": "",
-                        "max_vr_temp": "",
-                        "max_error_pct": DEFAULT_MAX_ERROR_PCT,
-                        "target_hashrate": "",
-                        "enabled": False,
-                    })
-                    print(f"Detected miner: {model} at {ip_str} (MAC {mac}), added as {default_nickname}")
-
-        except requests.exceptions.RequestException:
+        except (requests.exceptions.RequestException, ValueError):
             continue
 
-    if detected_miners:
-        config["miners"].extend(detected_miners)
-        save_config(config)
+    detected_miners = []
+
+    def merge_discovered(config):
+        for found in discovered:
+            mac = found["mac"]
+            ip_str = found["ip"]
+            existing_idx = (
+                _find_miner_index(config, mac)
+                if mac
+                else _find_miner_index(config, ip_str)
+            )
+            if existing_idx is not None:
+                existing = config["miners"][existing_idx]
+                existing["ip"] = ip_str
+                if mac and not existing.get("mac"):
+                    existing["mac"] = mac
+                if str(existing.get("type", "Unknown")).strip().lower() == "unknown":
+                    existing["type"] = found["type"]
+                if not existing.get("nickname"):
+                    existing["nickname"] = found["default_nickname"]
+                print(
+                    f"Detected known miner {existing.get('nickname') or ip_str} "
+                    f"({mac or ip_str}) at {ip_str}"
+                )
+                continue
+
+            new_miner = _new_miner(
+                found["type"], ip_str, found["default_nickname"], mac
+            )
+            config["miners"].append(new_miner)
+            detected_miners.append(copy.deepcopy(new_miner))
+            print(
+                f"Detected miner: {found['type']} at {ip_str} (MAC {mac or 'unknown'}), "
+                f"added as {found['default_nickname']}"
+            )
+
+    if discovered:
+        mutate_config(merge_discovered)
 
     return detected_miners
 
-def load_config():
+def load_config(strict=False):
     """Load configuration settings from config.json."""
     global _last_good_config
     with _config_lock:
@@ -153,48 +237,119 @@ def load_config():
             save_config(get_default_config())
 
         try:
-            with open(CONFIG_FILE, "r") as file:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as file:
                 cfg = json.load(file)
+            if not isinstance(cfg, dict):
+                raise ValueError("The configuration root must be a JSON object.")
 
             # Ensure new keys exist (non-destructive defaults)
             defaults = get_default_config()
             changed = False
             for k, v in defaults.items():
                 if k not in cfg:
-                    cfg[k] = v
+                    cfg[k] = copy.deepcopy(v)
                     changed = True
+
+            if not isinstance(cfg.get("miners"), list):
+                raise ValueError("The 'miners' configuration value must be a list.")
 
             # Normalize miner MACs if present
             for m in cfg.get("miners", []):
+                if not isinstance(m, dict):
+                    raise ValueError("Every miner configuration entry must be an object.")
                 if "mac" in m and m.get("mac"):
-                    m["mac"] = _normalize_mac(m.get("mac"))
+                    normalized_mac = _normalize_mac(m.get("mac"))
+                    if normalized_mac != m.get("mac"):
+                        m["mac"] = normalized_mac
+                        changed = True
                 # Per-miner defaults (non-destructive)
                 if m.get("max_error_pct") in (None, ""):
                     m["max_error_pct"] = DEFAULT_MAX_ERROR_PCT
                     changed = True
+                for recovery_key in ("recovery_freq", "recovery_volt"):
+                    if recovery_key not in m:
+                        m[recovery_key] = ""
+                        changed = True
             if changed:
                 save_config(cfg)
-            _last_good_config = json.loads(json.dumps(cfg))
-            return cfg
-        except (json.JSONDecodeError, FileNotFoundError):
+            _last_good_config = copy.deepcopy(cfg)
+            return copy.deepcopy(cfg)
+        except (json.JSONDecodeError, OSError, TypeError, ValueError) as exc:
+            if strict:
+                raise ValueError(f"Unable to load {CONFIG_FILE}: {exc}") from exc
             # Never overwrite the config file here: a torn/concurrent read would
             # otherwise wipe every configured miner. Fall back to the last good
             # copy from this process, or defaults, without writing to disk.
             if _last_good_config is not None:
-                print("Warning: config.json unreadable; using last known good config.")
-                return json.loads(json.dumps(_last_good_config))
-            print("Warning: config.json unreadable; using defaults (not persisted).")
+                print(f"Warning: config.json unreadable ({exc}); using last known good config.")
+                return copy.deepcopy(_last_good_config)
+            print(f"Warning: config.json unreadable ({exc}); using defaults (not persisted).")
             return get_default_config()
+
 
 def save_config(config):
     """Save configuration settings to config.json (atomic write)."""
     global _last_good_config
+    if not isinstance(config, dict):
+        raise ValueError("Configuration must be a dictionary.")
+
     with _config_lock:
-        tmp_path = f"{CONFIG_FILE}.tmp"
-        with open(tmp_path, "w") as file:
-            json.dump(config, file, indent=4)
-        os.replace(tmp_path, CONFIG_FILE)
-        _last_good_config = json.loads(json.dumps(config))
+        config_dir = os.path.dirname(os.path.abspath(CONFIG_FILE))
+        os.makedirs(config_dir, exist_ok=True)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=config_dir,
+                prefix=f".{os.path.basename(CONFIG_FILE)}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = tmp_file.name
+                json.dump(config, tmp_file, indent=4, allow_nan=False)
+                tmp_file.write("\n")
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+
+            try:
+                os.replace(tmp_path, CONFIG_FILE)
+                tmp_path = None
+            except OSError as exc:
+                # A single-file Docker bind mount cannot be replaced on Linux.
+                # Retain compatibility with a locked direct rewrite in that case.
+                if exc.errno not in {
+                    errno.EACCES,
+                    errno.EBUSY,
+                    errno.EPERM,
+                    errno.EXDEV,
+                }:
+                    raise
+                with open(CONFIG_FILE, "w", encoding="utf-8") as config_file:
+                    json.dump(config, config_file, indent=4, allow_nan=False)
+                    config_file.write("\n")
+                    config_file.flush()
+                    os.fsync(config_file.fileno())
+
+            _last_good_config = copy.deepcopy(config)
+        finally:
+            if tmp_path:
+                try:
+                    os.remove(tmp_path)
+                except FileNotFoundError:
+                    pass
+
+
+def mutate_config(mutator):
+    """Atomically load, mutate, and save config within this process."""
+    if not callable(mutator):
+        raise TypeError("mutator must be callable")
+    with _config_lock:
+        config = load_config(strict=True)
+        result = mutator(config)
+        save_config(config)
+        return result
+
 
 def get_default_config():
     return {
@@ -213,58 +368,36 @@ def get_default_config():
         "enforce_safe_pairing": True,
         "daily_reset_enabled": False,
         "daily_reset_time": "03:00",
+        "flatline_detection_enabled": True,
+        "flatline_hashrate_repeat_count": 5,
+        # Fault-aware crash recovery. Per-miner recovery_freq/recovery_volt may
+        # override the device-reported ASIC defaults; blanks use those defaults.
+        "crash_recovery_enabled": True,
+        "recovery_safe_start_enabled": True,
+        "recovery_startup_soak_seconds": 120,
+        "recovery_zero_hash_seconds": 30,
+        "recovery_api_failure_threshold": 3,
+        "recovery_verify_seconds": 120,
+        "recovery_boot_timeout_seconds": 300,
+        "recovery_cooldown_seconds": 1800,
+        "recovery_max_restarts": 2,
+        "recovery_restart_window_seconds": 3600,
+        "recovery_max_crashes": 3,
+        "recovery_derate_step_mhz": 50,
+        "recovery_quarantine_seconds": 86400,
+        "recovery_poll_seconds": 5,
+        "recovery_min_input_voltage_mv": 4750.0,
+        "recovery_min_hashrate_ratio": 0.50,
         "miners": []
     }
 
-def get_miner_defaults(miner_id):
-    """Returns the AutoTuner settings for a given miner (by MAC preferred; IP fallback)."""
-    config = load_config()
-    idx = _find_miner_index(config, miner_id)
-    if idx is None:
-        return {}
-    return config["miners"][idx]
 
-def add_miner(miner_type, ip, nickname=""):
-    """Adds a new miner (dedup by MAC)."""
-    config = load_config()
-
-    miner_info = None
-    try:
-        resp = requests.get(f"http://{ip}/api/system/info", timeout=3)
-        if resp.status_code == 200:
-            miner_info = resp.json()
-    except requests.exceptions.RequestException:
-        miner_info = None
-
-    mac = _normalize_mac((miner_info or {}).get("macAddr") or "")
-
-    # Prevent duplicates by MAC if known; otherwise fallback to IP
-    existing_idx = _find_miner_index(config, mac) if mac else _find_miner_index(config, ip)
-    if existing_idx is not None:
-        existing = config["miners"][existing_idx]
-        existing["ip"] = ip
-        if mac:
-            existing["mac"] = mac
-        if nickname:
-            existing["nickname"] = nickname
-        if str(existing.get("type", "Unknown")).strip().lower() == "unknown":
-            existing["type"] = _derive_type_from_info(miner_info or {})
-        save_config(config)
-        print(f"Miner already exists; updated IP/MAC for {existing.get('nickname') or ip}.")
-        return
-
-    derived_type = miner_type
-    if str(miner_type).strip().lower() == "unknown":
-        derived_type = _derive_type_from_info(miner_info or {})
-
-    if not nickname:
-        nickname = (miner_info or {}).get("hostname") or f"Miner-{ip}"
-
-    new_miner = {
+def _new_miner(miner_type, ip, nickname="", mac=""):
+    return {
         "nickname": nickname,
-        "type": derived_type,
+        "type": miner_type,
         "ip": ip,
-        "mac": mac,
+        "mac": _normalize_mac(mac),
         "min_freq": "",
         "max_freq": "",
         "start_freq": "",
@@ -276,36 +409,382 @@ def add_miner(miner_type, ip, nickname=""):
         "max_vr_temp": "",
         "max_error_pct": DEFAULT_MAX_ERROR_PCT,
         "target_hashrate": "",
+        "recovery_freq": "",
+        "recovery_volt": "",
         "enabled": False,
     }
 
-    config["miners"].append(new_miner)
-    save_config(config)
-    print(f"Added new miner: ({derived_type}) at {ip} with nickname '{nickname}' (MAC {mac or 'unknown'})")
+
+_INTEGER_SETTINGS = {
+    "voltage_step": (1, 1000),
+    "frequency_step": (1, 1000),
+    "monitor_interval": (1, 3600),
+    "refresh_interval": (5, 86400),
+    "autotune_settle_time": (0, 3600),
+    "hashrate_drop_consecutive_sample_sets": (1, 1000),
+    "flatline_hashrate_repeat_count": (2, 1000),
+    "recovery_zero_hash_seconds": (5, 3600),
+    "recovery_startup_soak_seconds": (0, 3600),
+    "recovery_api_failure_threshold": (1, 1000),
+    "recovery_verify_seconds": (10, 3600),
+    "recovery_boot_timeout_seconds": (30, 7200),
+    "recovery_cooldown_seconds": (0, 604800),
+    "recovery_max_restarts": (1, 100),
+    "recovery_restart_window_seconds": (60, 604800),
+    "recovery_max_crashes": (1, 100),
+    "recovery_derate_step_mhz": (5, 1000),
+    "recovery_quarantine_seconds": (60, 2592000),
+    "recovery_poll_seconds": (1, 60),
+}
+_FLOAT_SETTINGS = {
+    "default_target_temp": (1.0, 150.0),
+    "temp_tolerance": (0.0, 100.0),
+    "hashrate_drop_threshold_pct": (0.0, 100.0),
+    "recovery_min_input_voltage_mv": (3000.0, 6000.0),
+    "recovery_min_hashrate_ratio": (0.05, 1.0),
+}
+_BOOLEAN_SETTINGS = {
+    "enforce_safe_pairing",
+    "daily_reset_enabled",
+    "flatline_detection_enabled",
+    "crash_recovery_enabled",
+    "recovery_safe_start_enabled",
+}
+
+
+def validate_global_settings(settings):
+    """Validate a partial set of writable global settings."""
+    if not isinstance(settings, dict):
+        raise ValueError("Settings payload must be a JSON object.")
+
+    validated = {}
+    allowed = (
+        set(_INTEGER_SETTINGS)
+        | set(_FLOAT_SETTINGS)
+        | _BOOLEAN_SETTINGS
+        | {"daily_reset_time", "autotune_goal"}
+    )
+    unknown = set(settings) - allowed
+    if unknown:
+        names = ", ".join(sorted(unknown))
+        raise ValueError(f"Unknown or read-only setting(s): {names}.")
+
+    for key, (minimum, maximum) in _INTEGER_SETTINGS.items():
+        if key not in settings:
+            continue
+        value = settings[key]
+        if isinstance(value, bool):
+            raise ValueError(f"{key} must be an integer.")
+        if isinstance(value, float) and not value.is_integer():
+            raise ValueError(f"{key} must be an integer.")
+        try:
+            value = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key} must be an integer.") from exc
+        if not minimum <= value <= maximum:
+            raise ValueError(f"{key} must be between {minimum} and {maximum}.")
+        validated[key] = value
+
+    for key, (minimum, maximum) in _FLOAT_SETTINGS.items():
+        if key not in settings:
+            continue
+        value = settings[key]
+        if isinstance(value, bool):
+            raise ValueError(f"{key} must be numeric.")
+        try:
+            value = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key} must be numeric.") from exc
+        if not math.isfinite(value):
+            raise ValueError(f"{key} must be finite.")
+        if not minimum <= value <= maximum:
+            raise ValueError(f"{key} must be between {minimum} and {maximum}.")
+        validated[key] = value
+
+    for key in _BOOLEAN_SETTINGS:
+        if key in settings:
+            if not isinstance(settings[key], bool):
+                raise ValueError(f"{key} must be true or false.")
+            validated[key] = settings[key]
+
+    if "daily_reset_time" in settings:
+        value = str(settings["daily_reset_time"] or "").strip()
+        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+            raise ValueError("daily_reset_time must use 24-hour HH:MM format.")
+        validated["daily_reset_time"] = value
+
+    if "autotune_goal" in settings:
+        value = str(settings["autotune_goal"] or "").strip().lower()
+        if value not in {"best_hashrate", "efficiency", "sound"}:
+            raise ValueError("autotune_goal must be best_hashrate, efficiency, or sound.")
+        validated["autotune_goal"] = value
+
+    return validated
+
+
+def validate_tuning_settings(miner):
+    """Return normalized tuning bounds, raising ValueError when unsafe/invalid."""
+    if not isinstance(miner, dict):
+        raise ValueError("Miner settings must be an object.")
+
+    normalized = copy.deepcopy(miner)
+    if "ip" in normalized:
+        normalized["ip"] = normalize_miner_host(normalized["ip"])
+
+    integer_fields = (
+        "min_freq",
+        "max_freq",
+        "start_freq",
+        "min_volt",
+        "max_volt",
+        "start_volt",
+        "recovery_freq",
+        "recovery_volt",
+    )
+    float_fields = ("max_temp", "max_watts", "max_vr_temp", "max_error_pct", "target_hashrate")
+    required = {"min_freq", "max_freq", "min_volt", "max_volt", "max_temp", "max_watts"}
+
+    for key in integer_fields:
+        value = normalized.get(key)
+        if value in (None, ""):
+            if key in required:
+                raise ValueError(f"{key} is required.")
+            normalized[key] = ""
+            continue
+        if isinstance(value, bool):
+            raise ValueError(f"{key} must be an integer.")
+        if isinstance(value, float) and not value.is_integer():
+            raise ValueError(f"{key} must be an integer.")
+        try:
+            value = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key} must be an integer.") from exc
+        if value <= 0:
+            raise ValueError(f"{key} must be greater than zero.")
+        normalized[key] = value
+
+    for key in float_fields:
+        value = normalized.get(key)
+        if value in (None, ""):
+            if key in required:
+                raise ValueError(f"{key} is required.")
+            normalized[key] = ""
+            continue
+        if isinstance(value, bool):
+            raise ValueError(f"{key} must be numeric.")
+        try:
+            value = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key} must be numeric.") from exc
+        if not math.isfinite(value):
+            raise ValueError(f"{key} must be finite.")
+        if value <= 0:
+            raise ValueError(f"{key} must be greater than zero.")
+        normalized[key] = value
+
+    if normalized["min_freq"] > normalized["max_freq"]:
+        raise ValueError("min_freq must not exceed max_freq.")
+    if normalized["min_volt"] > normalized["max_volt"]:
+        raise ValueError("min_volt must not exceed max_volt.")
+    if (
+        normalized.get("recovery_freq") not in (None, "")
+        and normalized["recovery_freq"] > normalized["max_freq"]
+    ):
+        raise ValueError("recovery_freq must not exceed max_freq.")
+    if (
+        normalized.get("recovery_volt") not in (None, "")
+        and normalized["recovery_volt"] > normalized["max_volt"]
+    ):
+        raise ValueError("recovery_volt must not exceed max_volt.")
+
+    start_freq = normalized.get("start_freq") or normalized["min_freq"]
+    start_volt = normalized.get("start_volt") or normalized["min_volt"]
+    if not normalized["min_freq"] <= start_freq <= normalized["max_freq"]:
+        raise ValueError("start_freq must be within the configured frequency bounds.")
+    if not normalized["min_volt"] <= start_volt <= normalized["max_volt"]:
+        raise ValueError("start_volt must be within the configured voltage bounds.")
+    normalized["start_freq"] = start_freq
+    normalized["start_volt"] = start_volt
+
+    max_error = normalized.get("max_error_pct")
+    if max_error not in (None, "") and max_error > 100:
+        raise ValueError("max_error_pct must not exceed 100.")
+    return normalized
+
+
+def validate_miners(miners):
+    """Validate a complete miner list received from a UI/API boundary."""
+    if not isinstance(miners, list):
+        raise ValueError("miners must be a list.")
+
+    validated = []
+    identities = set()
+    for index, original in enumerate(miners, start=1):
+        if not isinstance(original, dict):
+            raise ValueError(f"Miner {index} must be an object.")
+        miner = copy.deepcopy(original)
+        try:
+            miner["ip"] = normalize_miner_host(miner.get("ip"))
+        except ValueError as exc:
+            raise ValueError(f"Miner {index}: {exc}") from exc
+
+        mac_value = miner.get("mac") or ""
+        mac = _normalize_mac(mac_value)
+        if mac_value and not mac:
+            raise ValueError(f"Miner {index}: invalid MAC address.")
+        miner["mac"] = mac
+
+        for key in ("nickname", "type"):
+            try:
+                miner[key] = _normalize_label(miner.get(key), key)
+            except ValueError as exc:
+                raise ValueError(f"Miner {index}: {exc}") from exc
+
+        enabled = miner.get("enabled", False)
+        if not isinstance(enabled, bool):
+            raise ValueError(f"Miner {index}: enabled must be true or false.")
+        miner["enabled"] = enabled
+
+        identity = mac or miner["ip"]
+        if identity in identities:
+            raise ValueError(f"Miner {index}: duplicate miner identity {identity}.")
+        identities.add(identity)
+
+        if enabled:
+            try:
+                miner = validate_tuning_settings(miner)
+            except ValueError as exc:
+                raise ValueError(f"Miner {index}: {exc}") from exc
+        validated.append(miner)
+    return validated
+
+def get_miner_defaults(miner_id):
+    """Returns the AutoTuner settings for a given miner (by MAC preferred; IP fallback)."""
+    config = load_config()
+    idx = _find_miner_index(config, miner_id)
+    if idx is None:
+        return {}
+    return config["miners"][idx]
+
+def add_miner(miner_type, ip, nickname=""):
+    """Adds a new miner (dedup by MAC)."""
+    ip = normalize_miner_host(ip)
+    nickname = _normalize_label(nickname, "nickname")
+    miner_type = _normalize_label(miner_type, "type", "Unknown")
+
+    miner_info = None
+    try:
+        resp = requests.get(
+            f"http://{ip}/api/system/info",
+            timeout=3,
+            allow_redirects=False,
+        )
+        if resp.status_code == 200:
+            miner_info = resp.json()
+            if not isinstance(miner_info, dict):
+                miner_info = None
+    except (requests.exceptions.RequestException, ValueError):
+        miner_info = None
+
+    mac = _normalize_mac((miner_info or {}).get("macAddr") or "")
+
+    derived_type = miner_type
+    if str(miner_type).strip().lower() == "unknown":
+        derived_type = _derive_type_from_info(miner_info or {})
+
+    if not nickname:
+        try:
+            nickname = _normalize_label(
+                (miner_info or {}).get("hostname"),
+                "device hostname",
+                f"Miner-{ip}",
+            )
+        except ValueError:
+            nickname = f"Miner-{ip}"
+    derived_type = _normalize_label(derived_type, "type", "Unknown")
+
+    result = {"created": False, "miner": None}
+
+    def add_or_update(config):
+        existing_idx = (
+            _find_miner_index(config, mac)
+            if mac
+            else _find_miner_index(config, ip)
+        )
+        if existing_idx is not None:
+            existing = config["miners"][existing_idx]
+            existing["ip"] = ip
+            if mac:
+                existing["mac"] = mac
+            if nickname:
+                existing["nickname"] = nickname
+            if str(existing.get("type", "Unknown")).strip().lower() == "unknown":
+                existing["type"] = derived_type
+            result["miner"] = copy.deepcopy(existing)
+            return
+
+        new_miner = _new_miner(derived_type, ip, nickname, mac)
+        config["miners"].append(new_miner)
+        result["created"] = True
+        result["miner"] = copy.deepcopy(new_miner)
+
+    mutate_config(add_or_update)
+
+    if result["created"]:
+        print(
+            f"Added new miner: ({derived_type}) at {ip} with nickname "
+            f"'{nickname}' (MAC {mac or 'unknown'})"
+        )
+    else:
+        existing = result["miner"] or {}
+        print(f"Miner already exists; updated IP/MAC for {existing.get('nickname') or ip}.")
+    return result
 
 def remove_miner(miner_id):
     """Removes a miner from the config by MAC (preferred) or IP."""
-    config = load_config()
-    idx = _find_miner_index(config, miner_id)
-    if idx is None:
+    result = {"removed": None}
+
+    def remove(config):
+        idx = _find_miner_index(config, miner_id)
+        if idx is not None:
+            result["removed"] = config["miners"].pop(idx)
+
+    mutate_config(remove)
+    removed = result["removed"]
+    if removed is None:
         print(f"Error: Miner '{miner_id}' not found.")
-        return
-    removed = config["miners"].pop(idx)
-    save_config(config)
+        return False
     print(f"Removed miner: {removed.get('nickname') or removed.get('ip')} ({removed.get('mac') or removed.get('ip')})")
+    return True
 
 def update_miner(miner_id, new_settings):
     """Updates an existing miner's settings in config.json by MAC (preferred) or IP."""
-    config = load_config()
-    idx = _find_miner_index(config, miner_id)
-    if idx is None:
+    updates = dict(new_settings or {})
+    for key in ("nickname", "type"):
+        if key in updates:
+            updates[key] = _normalize_label(updates[key], key)
+    if "mac" in updates and updates.get("mac"):
+        normalized_mac = _normalize_mac(updates.get("mac"))
+        if not normalized_mac:
+            raise ValueError("Invalid MAC address.")
+        updates["mac"] = normalized_mac
+    if "ip" in updates:
+        updates["ip"] = normalize_miner_host(updates["ip"])
+
+    result = {"updated": False}
+
+    def update(config):
+        idx = _find_miner_index(config, miner_id)
+        if idx is not None:
+            config["miners"][idx].update(updates)
+            result["updated"] = True
+
+    mutate_config(update)
+    if not result["updated"]:
         print(f"Error: Miner '{miner_id}' not found.")
-        return
-    if "mac" in new_settings and new_settings.get("mac"):
-        new_settings["mac"] = _normalize_mac(new_settings.get("mac"))
-    config["miners"][idx].update(new_settings)
-    save_config(config)
+        return False
     print(f"Updated miner {miner_id} settings successfully.")
+    return True
 
 def get_miners():
     """Returns the list of configured miners."""

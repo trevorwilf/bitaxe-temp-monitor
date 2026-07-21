@@ -1,0 +1,182 @@
+import copy
+import errno
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+import config
+
+
+class ConfigIsolationMixin:
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.original_config_file = config.CONFIG_FILE
+        self.original_last_good = config._last_good_config
+        config.CONFIG_FILE = os.path.join(self.temp_dir.name, "config.json")
+        config._last_good_config = None
+        config.save_config(config.get_default_config())
+
+    def tearDown(self):
+        config.CONFIG_FILE = self.original_config_file
+        config._last_good_config = self.original_last_good
+        self.temp_dir.cleanup()
+
+
+class HostValidationTests(unittest.TestCase):
+    def test_accepts_ipv4_and_dns_hostname(self):
+        self.assertEqual(config.normalize_miner_host("192.168.1.42"), "192.168.1.42")
+        self.assertEqual(config.normalize_miner_host("BitAxe.Local."), "bitaxe.local")
+
+    def test_rejects_url_syntax_and_ipv6(self):
+        for value in (
+            "http://192.168.1.42",
+            "192.168.1.42/api/system/info",
+            "user@example.com",
+            "example.com:8080",
+            "::1",
+        ):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                config.normalize_miner_host(value)
+
+    def test_scan_range_is_ordered_and_bounded(self):
+        start, end, count = config.validate_scan_range("192.168.1.1", "192.168.1.255")
+        self.assertEqual(str(start), "192.168.1.1")
+        self.assertEqual(str(end), "192.168.1.255")
+        self.assertEqual(count, 255)
+        with self.assertRaises(ValueError):
+            config.validate_scan_range("192.168.1.10", "192.168.1.1")
+        with self.assertRaises(ValueError):
+            config.validate_scan_range("10.0.0.1", "10.0.8.1")
+
+    def test_mac_normalization_rejects_extra_or_mixed_syntax(self):
+        self.assertEqual(
+            config._normalize_mac("1c-db-d4-55-a8-dc"),
+            "1C:DB:D4:55:A8:DC",
+        )
+        self.assertEqual(config._normalize_mac("xx1cdbd455a8dc"), "")
+        self.assertEqual(config._normalize_mac("1c-db:d4-55-a8-dc"), "")
+
+
+class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
+    def test_save_falls_back_for_single_file_bind_mount(self):
+        updated = config.get_default_config()
+        updated["voltage_step"] = 25
+        busy = OSError(errno.EBUSY, "busy mount point")
+
+        with mock.patch("config.os.replace", side_effect=busy):
+            config.save_config(updated)
+
+        with open(config.CONFIG_FILE, "r", encoding="utf-8") as file:
+            self.assertEqual(json.load(file)["voltage_step"], 25)
+
+    def test_mutation_does_not_overwrite_corrupt_config(self):
+        with open(config.CONFIG_FILE, "w", encoding="utf-8") as file:
+            file.write("{not-json")
+
+        with self.assertRaises(ValueError):
+            config.mutate_config(lambda current: current.update({"voltage_step": 20}))
+
+        with open(config.CONFIG_FILE, "r", encoding="utf-8") as file:
+            self.assertEqual(file.read(), "{not-json")
+
+    @mock.patch("config.requests.get")
+    def test_scan_persists_new_ip_for_known_miner(self, request_get):
+        miner = config._new_miner(
+            "Gamma", "192.168.1.10", "Office", "1C:DB:D4:55:A8:DC"
+        )
+        current = config.get_default_config()
+        current["miners"] = [miner]
+        config.save_config(current)
+
+        response = mock.Mock(status_code=200)
+        response.json.return_value = {
+            "macAddr": "1C:DB:D4:55:A8:DC",
+            "model": "Gamma",
+            "hostname": "bitaxe",
+        }
+        request_get.return_value = response
+
+        newly_detected = config.detect_miners("192.168.1.20", "192.168.1.20")
+
+        self.assertEqual(newly_detected, [])
+        self.assertEqual(config.load_config()["miners"][0]["ip"], "192.168.1.20")
+        request_get.assert_called_once_with(
+            "http://192.168.1.20/api/system/info",
+            timeout=1,
+            allow_redirects=False,
+        )
+
+    def test_validate_tuning_settings_normalizes_and_checks_bounds(self):
+        miner = {
+            "ip": "bitaxe.local",
+            "min_freq": "500",
+            "max_freq": "700",
+            "start_freq": "600",
+            "min_volt": "1000",
+            "max_volt": "1200",
+            "start_volt": "1100",
+            "max_temp": "70",
+            "max_watts": "50",
+        }
+        normalized = config.validate_tuning_settings(miner)
+        self.assertEqual(normalized["start_freq"], 600)
+        self.assertEqual(normalized["max_watts"], 50.0)
+
+        miner["recovery_freq"] = "525"
+        miner["recovery_volt"] = "1150"
+        normalized = config.validate_tuning_settings(miner)
+        self.assertEqual(normalized["recovery_freq"], 525)
+        self.assertEqual(normalized["recovery_volt"], 1150)
+
+        invalid = copy.deepcopy(miner)
+        invalid["start_freq"] = "900"
+        with self.assertRaisesRegex(ValueError, "start_freq"):
+            config.validate_tuning_settings(invalid)
+
+        invalid_recovery = copy.deepcopy(miner)
+        invalid_recovery["recovery_freq"] = "900"
+        with self.assertRaisesRegex(ValueError, "recovery_freq"):
+            config.validate_tuning_settings(invalid_recovery)
+
+    def test_load_adds_new_defaults_without_dropping_miners(self):
+        minimal = {
+            "voltage_step": 10,
+            "miners": [config._new_miner("Gamma", "192.168.1.4", "Miner")],
+        }
+        with open(config.CONFIG_FILE, "w", encoding="utf-8") as file:
+            json.dump(minimal, file)
+        config._last_good_config = None
+
+        loaded = config.load_config()
+
+        self.assertTrue(loaded["flatline_detection_enabled"])
+        self.assertTrue(loaded["crash_recovery_enabled"])
+        self.assertTrue(loaded["recovery_safe_start_enabled"])
+        self.assertEqual(loaded["recovery_startup_soak_seconds"], 120)
+        self.assertEqual(loaded["recovery_cooldown_seconds"], 1800)
+        self.assertIn("recovery_freq", loaded["miners"][0])
+        self.assertIn("recovery_volt", loaded["miners"][0])
+        self.assertEqual(len(loaded["miners"]), 1)
+
+    def test_recovery_global_settings_are_validated(self):
+        validated = config.validate_global_settings({
+            "crash_recovery_enabled": True,
+            "recovery_safe_start_enabled": True,
+            "recovery_startup_soak_seconds": 120,
+            "recovery_zero_hash_seconds": 30,
+            "recovery_verify_seconds": 120,
+            "recovery_cooldown_seconds": 1800,
+            "recovery_min_input_voltage_mv": 4750,
+            "recovery_min_hashrate_ratio": 0.5,
+        })
+        self.assertEqual(validated["recovery_zero_hash_seconds"], 30)
+        self.assertEqual(validated["recovery_min_hashrate_ratio"], 0.5)
+
+        with self.assertRaisesRegex(ValueError, "recovery_min_hashrate_ratio"):
+            config.validate_global_settings({"recovery_min_hashrate_ratio": 1.5})
+
+
+if __name__ == "__main__":
+    unittest.main()

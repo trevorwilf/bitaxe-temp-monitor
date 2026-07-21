@@ -1,7 +1,3 @@
-Of course. Here is the updated guide with the correct `config.json` example.
-
------
-
 # How to Deploy with Docker Compose
 
 This guide explains how to run the Bitaxe application on a Linux server using Docker Compose. This is the recommended method for a stable, long-running deployment, as it handles container creation, networking, and restarting automatically.
@@ -25,41 +21,31 @@ First, you need to get the application code and configuration files onto your se
 1.  **Clone the repository** (replace the URL with the actual project's Git URL):
 
     ```bash
-    git clone https://github.com/your-username/bitaxe-app.git
+    git clone https://github.com/andewkuehne/bitaxe-temp-monitor.git
     ```
 
 2.  **Navigate into the new project directory:**
 
     ```bash
-    cd bitaxe-app
+    cd bitaxe-temp-monitor
     ```
 
     This directory should contain your `Dockerfile`, `docker-compose.yaml`, `main.py`, and other necessary files.
 
 -----
 
-## Step 2: Update Your Configuration (optional)
+## Step 2: Create or Update Your Configuration
 
-The application uses a `config.json` file for settings. You can edit this file before launching the app if needed.
+The application uses a runtime `config.json` file for settings. If one is not
+already present, copy the safe example before launching:
 
-1.  **Adjust your configuration settings.** This is the default configuration `config.json`.
+```bash
+test -f config.json || cp config.example.json config.json
+```
 
-    ```json
-    {
-        "voltage_step": 10,
-        "frequency_step": 5,
-        "monitor_interval": 5,
-        "default_target_temp": 50,
-        "temp_tolerance": 2,
-        "refresh_interval": 5,
-        "enforce_safe_pairing": true,
-        "daily_reset_enabled": false,
-        "daily_reset_time": "03:00",
-        "flatline_detection_enabled": true,
-        "flatline_hashrate_repeat_count": 5,
-        "miners": []
-    }
-    ```
+You can then edit `config.json`, or configure miners through the web interface.
+The Compose configuration persists both `config.json` and the `logs/` metrics
+directory on the host.
 
 -----
 
@@ -85,6 +71,10 @@ With the files in place, you can now launch the application using a single Docke
 
 The application is now running and accessible on your network.
 
+> **Security note:** The web interface has no built-in authentication and can
+> change miner hardware settings. Do not expose port 5000 to the public
+> internet; restrict it to a trusted LAN, firewall, VPN, or authenticated proxy.
+
 1.  **Find your server's IP address** by running this command in the server's terminal:
 
     ```bash
@@ -106,7 +96,7 @@ Here are some common commands for managing your running application:
   * **View Logs:** To see the live output from the application (useful for debugging), use:
 
     ```bash
-    docker-compose logs -f
+    docker compose logs -f
     ```
 
     (Press `Ctrl+C` to stop viewing the logs).
@@ -114,17 +104,17 @@ Here are some common commands for managing your running application:
   * **Stop the Application:** To stop and remove the running container, use:
 
     ```bash
-    docker-compose down
+    docker compose down
     ```
 
   * **Restart the Application:**
 
     ```bash
-    docker-compose restart
+    docker compose restart
     ```
 
   * **Update the Application:** After pulling new changes with `git pull`, you can rebuild and restart the app with:
 
     ```bash
-    docker-compose up -d --build
+    docker compose up -d --build
     ```

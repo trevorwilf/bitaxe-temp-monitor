@@ -1,6 +1,10 @@
 # How to Run the Web Interface (Headless Mode)
 
-This guide explains how to launch the Bitaxe-temp-monitor application as a local web server ("headless mode"). This allows you to interact with the interface using a web browser on the same machine.
+This guide explains how to launch the Bitaxe-temp-monitor application as a web server ("headless mode"). This allows you to interact with the interface from the same machine or another device on a trusted local network.
+
+> **Important:** The web interface has no built-in user authentication and can
+> change hardware settings. Do not expose port 5050 directly to the public
+> internet. Use a firewall, VPN, or authenticated reverse proxy.
 
 -----
 
@@ -44,8 +48,7 @@ Now you can run the main script with the `headless` argument to start the local 
 2.  You should see output indicating that the server is active and listening for connections, similar to this:
 
     ```
-    Starting Flask web server in headless mode...
-     * Running on http://127.0.0.1:5050
+    Starting Web UI in headless mode on http://0.0.0.0:5050 ...
     ```
 
 The server is now running. **Keep this terminal window open.**
@@ -64,7 +67,8 @@ With the server running, you can access the interface in your browser.
     http://localhost:5050
     ```
 
-    Alternatively, you can use `http://127.0.0.1:5050`.
+    Alternatively, use `http://127.0.0.1:5050`, or
+    `http://<server-ip>:5050` from another machine on the trusted network.
 
 The Bitaxe web interface should now load in your browser tab.
 

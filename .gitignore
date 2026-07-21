@@ -10,8 +10,13 @@ env/
 # IDE specific folders
 .vscode/
 .idea/
+.claude/settings.local.json
 
 # ephemeral files
 *.log
 *.tmp
 logs/
+
+# Runtime device configuration can contain private IP and MAC addresses.
+config.json
+!config.example.json

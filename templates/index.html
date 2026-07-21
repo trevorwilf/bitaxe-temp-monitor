@@ -80,6 +80,7 @@
         <div onclick="editMinerSettings()">Edit Miner</div>
         <div onclick="refreshMiner()">Refresh</div>
         <div onclick="restartMiner()">Restart Miner</div>
+        <div onclick="clearRecoveryState()">Clear Recovery Lockout</div>
         <div onclick="openMinerWebUI()">Open Miner Web UI</div>
         <div class="border-t border-gray-500 mt-1 pt-1" onclick="deleteMiner()">Delete Miner</div>
     </div>
@@ -153,7 +154,10 @@
         const now = new Date().toISOString().slice(11, 19);
         const levelColors = { info: 'text-gray-300', success: 'text-green-400', warning: 'text-yellow-400', error: 'text-red-400' };
         const colorClass = levelColors[level] || 'text-gray-300';
-        logOutput.innerHTML += `<div class="${colorClass}">[${now}] ${message}</div>`;
+        const line = document.createElement('div');
+        line.className = colorClass;
+        line.textContent = `[${now}] ${message}`;
+        logOutput.appendChild(line);
         logOutput.scrollTop = logOutput.scrollHeight;
     }
 
@@ -277,16 +281,21 @@
         try {
             const logs = await apiCall('/api/logs');
             const logOutput = document.getElementById('log-output');
-            logOutput.innerHTML = logs.map(l => {
+            const fragment = document.createDocumentFragment();
+            logs.forEach(l => {
                 const levelMatch = l.match(/\[(.*?)\]/g);
+                let colorClass = 'text-gray-300';
                 if (levelMatch && levelMatch[1]) {
                     const level = levelMatch[1].replace(/[\[\]]/g, '').toLowerCase();
                     const levelColors = { info: 'text-gray-300', success: 'text-green-400', warning: 'text-yellow-400', error: 'text-red-400' };
-                    const colorClass = levelColors[level] || 'text-gray-300';
-                    return `<div class="${colorClass}">${l}</div>`;
+                    colorClass = levelColors[level] || 'text-gray-300';
                 }
-                return `<div>${l}</div>`;
-            }).join('');
+                const line = document.createElement('div');
+                line.className = colorClass;
+                line.textContent = l;
+                fragment.appendChild(line);
+            });
+            logOutput.replaceChildren(fragment);
             logOutput.scrollTop = logOutput.scrollHeight;
         } catch (error) {
             /* already logged */
@@ -357,8 +366,9 @@
                     row.cells[1].contentEditable = 'false';
                 }
             });
+            return true;
         } catch (error) {
-            /* already logged */
+            return false;
         }
     }
 
@@ -416,7 +426,8 @@
 
         logMessage(`Saving changes for ${id}...`, 'info');
         try {
-            await saveSettings();
+            const saved = await saveSettings();
+            if (!saved) throw new Error('Save failed');
         } catch (error) {
             logMessage(`Failed to save changes for ${id}. Reverting.`, 'error');
             unifiedRefresh();
@@ -504,7 +515,28 @@
 
     async function openMinerWebUI() {
         if (contextMenuId) {
-            await apiCall(`/api/open-web-ui/${encodeURIComponent(contextMenuId)}`);
+            // Open synchronously from the click gesture so popup blockers allow it,
+            // then navigate only after the server confirms the configured target.
+            const minerWindow = window.open('about:blank', '_blank');
+            try {
+                const result = await apiCall(`/api/open-web-ui/${encodeURIComponent(contextMenuId)}`);
+                if (minerWindow) {
+                    minerWindow.opener = null;
+                    minerWindow.location.replace(result.url);
+                }
+            } catch (error) {
+                if (minerWindow) minerWindow.close();
+            }
+        }
+        document.getElementById('context-menu').style.display = 'none';
+    }
+
+    async function clearRecoveryState() {
+        if (contextMenuId && confirm(
+            'This lets the tuner leave safe hold and eventually revisit higher settings. ' +
+            'Clear only after reviewing cooling, power, and the crash evidence. Continue?'
+        )) {
+            await apiCall(`/api/recovery/clear/${encodeURIComponent(contextMenuId)}`, { method: 'POST' });
         }
         document.getElementById('context-menu').style.display = 'none';
     }
@@ -535,20 +567,36 @@
 
             form.innerHTML = `
                 <div class="grid grid-cols-2 gap-4">
-                    <p>Voltage Step (mV): <input type="number" id="gs-voltage_step" value="${configData.voltage_step || 10}"></p>
-                    <p>Frequency Step (MHz): <input type="number" id="gs-frequency_step" value="${configData.frequency_step || 5}"></p>
-                    <p>Monitor Interval (sec): <input type="number" id="gs-monitor_interval" value="${configData.monitor_interval || 5}"></p>
-                    <p>Default Target Temp (°C): <input type="number" id="gs-default_target_temp" value="${configData.default_target_temp || 50}"></p>
-                    <p>Temp Tolerance (°C): <input type="number" id="gs-temp_tolerance" value="${configData.temp_tolerance || 2}"></p>
-                    <p>Auto Update Interval (sec): <input type="number" id="gs-refresh_interval" value="${configData.refresh_interval || 60}"></p>
-                    <p>Autotuner Settle Time (sec): <input type="number" id="gs-autotune_settle_time" value="${configData.autotune_settle_time || 30}"></p>
-                    <p>Hash rate Drop Threshold (%): <input type="number" step="0.1" id="gs-hashrate_drop_threshold_pct" value="${dropThreshold}"></p>
-                    <p>Hash rate Drop consecutive sample sets: <input type="number" id="gs-hashrate_drop_consecutive_sample_sets" value="${dropSets}"></p>
-                    <p>Daily Reset Time (HH:MM): <input type="text" id="gs-daily_reset_time" value="${configData.daily_reset_time || '03:00'}"></p>
-                    <p>Flatline Repeat Count: <input type="number" id="gs-flatline_hashrate_repeat_count" value="${configData.flatline_hashrate_repeat_count || 5}"></p>
+                    <p>Voltage Step (mV): <input type="number" id="gs-voltage_step" value="${escapeHtml(configData.voltage_step ?? 10)}"></p>
+                    <p>Frequency Step (MHz): <input type="number" id="gs-frequency_step" value="${escapeHtml(configData.frequency_step ?? 5)}"></p>
+                    <p>Monitor Interval (sec): <input type="number" id="gs-monitor_interval" value="${escapeHtml(configData.monitor_interval ?? 5)}"></p>
+                    <p>Default Target Temp (°C): <input type="number" id="gs-default_target_temp" value="${escapeHtml(configData.default_target_temp ?? 50)}"></p>
+                    <p>Temp Tolerance (°C): <input type="number" id="gs-temp_tolerance" value="${escapeHtml(configData.temp_tolerance ?? 2)}"></p>
+                    <p>Auto Update Interval (sec): <input type="number" id="gs-refresh_interval" value="${escapeHtml(configData.refresh_interval ?? 60)}"></p>
+                    <p>Autotuner Settle Time (sec): <input type="number" id="gs-autotune_settle_time" value="${escapeHtml(configData.autotune_settle_time ?? 30)}"></p>
+                    <p>Hash rate Drop Threshold (%): <input type="number" step="0.1" id="gs-hashrate_drop_threshold_pct" value="${escapeHtml(dropThreshold)}"></p>
+                    <p>Hash rate Drop consecutive sample sets: <input type="number" id="gs-hashrate_drop_consecutive_sample_sets" value="${escapeHtml(dropSets)}"></p>
+                    <p>Daily Reset Time (HH:MM): <input type="text" id="gs-daily_reset_time" value="${escapeHtml(configData.daily_reset_time ?? '03:00')}"></p>
+                    <p>Flatline Repeat Count: <input type="number" id="gs-flatline_hashrate_repeat_count" value="${escapeHtml(configData.flatline_hashrate_repeat_count ?? 5)}"></p>
+                    <p>Safe Startup Soak (sec): <input type="number" id="gs-recovery_startup_soak_seconds" value="${escapeHtml(configData.recovery_startup_soak_seconds ?? 120)}"></p>
+                    <p>Zero-Hash Detection (sec): <input type="number" id="gs-recovery_zero_hash_seconds" value="${escapeHtml(configData.recovery_zero_hash_seconds ?? 30)}"></p>
+                    <p>API Failures Before Outage: <input type="number" id="gs-recovery_api_failure_threshold" value="${escapeHtml(configData.recovery_api_failure_threshold ?? 3)}"></p>
+                    <p>Healthy Verification Soak (sec): <input type="number" id="gs-recovery_verify_seconds" value="${escapeHtml(configData.recovery_verify_seconds ?? 120)}"></p>
+                    <p>Recovery Boot Timeout (sec): <input type="number" id="gs-recovery_boot_timeout_seconds" value="${escapeHtml(configData.recovery_boot_timeout_seconds ?? 300)}"></p>
+                    <p>Post-Crash Cooldown (sec): <input type="number" id="gs-recovery_cooldown_seconds" value="${escapeHtml(configData.recovery_cooldown_seconds ?? 1800)}"></p>
+                    <p>Max Restarts / Window: <input type="number" id="gs-recovery_max_restarts" value="${escapeHtml(configData.recovery_max_restarts ?? 2)}"></p>
+                    <p>Restart Window (sec): <input type="number" id="gs-recovery_restart_window_seconds" value="${escapeHtml(configData.recovery_restart_window_seconds ?? 3600)}"></p>
+                    <p>Crashes Before Safe Hold: <input type="number" id="gs-recovery_max_crashes" value="${escapeHtml(configData.recovery_max_crashes ?? 3)}"></p>
+                    <p>Failed-Profile Derate (MHz): <input type="number" id="gs-recovery_derate_step_mhz" value="${escapeHtml(configData.recovery_derate_step_mhz ?? 50)}"></p>
+                    <p>Failed-Profile Quarantine (sec): <input type="number" id="gs-recovery_quarantine_seconds" value="${escapeHtml(configData.recovery_quarantine_seconds ?? 86400)}"></p>
+                    <p>Recovery Poll Interval (sec): <input type="number" id="gs-recovery_poll_seconds" value="${escapeHtml(configData.recovery_poll_seconds ?? 5)}"></p>
+                    <p>Minimum Input Voltage (mV): <input type="number" step="0.1" id="gs-recovery_min_input_voltage_mv" value="${escapeHtml(configData.recovery_min_input_voltage_mv ?? 4750)}"></p>
+                    <p>Minimum Hashrate Ratio: <input type="number" min="0.05" max="1" step="0.05" id="gs-recovery_min_hashrate_ratio" value="${escapeHtml(configData.recovery_min_hashrate_ratio ?? 0.5)}"></p>
                     <label class="flex items-center"><input type="checkbox" id="gs-enforce_safe_pairing" ${configData.enforce_safe_pairing ? 'checked' : ''}> Enforce Safe Tiers</label>
                     <label class="flex items-center"><input type="checkbox" id="gs-daily_reset_enabled" ${configData.daily_reset_enabled ? 'checked' : ''}> Enable Daily Reset</label>
                     <label class="flex items-center"><input type="checkbox" id="gs-flatline_detection_enabled" ${configData.flatline_detection_enabled ? 'checked' : ''}> Enable Flatline Detection</label>
+                    <label class="flex items-center font-semibold"><input type="checkbox" id="gs-crash_recovery_enabled" ${configData.crash_recovery_enabled !== false ? 'checked' : ''}> Enable Fault-Aware Crash Recovery</label>
+                    <label class="flex items-center"><input type="checkbox" id="gs-recovery_safe_start_enabled" ${configData.recovery_safe_start_enabled !== false ? 'checked' : ''}> Start at Recovery Profile, Then Ramp</label>
                 </div>
             `;
 
@@ -574,15 +622,67 @@
 
         configData.daily_reset_time = document.getElementById('gs-daily_reset_time').value;
         configData.flatline_hashrate_repeat_count = parseInt(document.getElementById('gs-flatline_hashrate_repeat_count').value);
+        const recoveryIntegerKeys = [
+            'recovery_zero_hash_seconds',
+            'recovery_startup_soak_seconds',
+            'recovery_api_failure_threshold',
+            'recovery_verify_seconds',
+            'recovery_boot_timeout_seconds',
+            'recovery_cooldown_seconds',
+            'recovery_max_restarts',
+            'recovery_restart_window_seconds',
+            'recovery_max_crashes',
+            'recovery_derate_step_mhz',
+            'recovery_quarantine_seconds',
+            'recovery_poll_seconds'
+        ];
+        recoveryIntegerKeys.forEach((key) => {
+            configData[key] = parseInt(document.getElementById(`gs-${key}`).value);
+        });
+        configData.recovery_min_input_voltage_mv = parseFloat(document.getElementById('gs-recovery_min_input_voltage_mv').value);
+        configData.recovery_min_hashrate_ratio = parseFloat(document.getElementById('gs-recovery_min_hashrate_ratio').value);
         configData.enforce_safe_pairing = document.getElementById('gs-enforce_safe_pairing').checked;
         configData.daily_reset_enabled = document.getElementById('gs-daily_reset_enabled').checked;
         configData.flatline_detection_enabled = document.getElementById('gs-flatline_detection_enabled').checked;
+        configData.crash_recovery_enabled = document.getElementById('gs-crash_recovery_enabled').checked;
+        configData.recovery_safe_start_enabled = document.getElementById('gs-recovery_safe_start_enabled').checked;
 
         try {
             await apiCall('/api/settings', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(configData)
+                body: JSON.stringify({
+                    voltage_step: configData.voltage_step,
+                    frequency_step: configData.frequency_step,
+                    monitor_interval: configData.monitor_interval,
+                    default_target_temp: configData.default_target_temp,
+                    temp_tolerance: configData.temp_tolerance,
+                    refresh_interval: configData.refresh_interval,
+                    autotune_settle_time: configData.autotune_settle_time,
+                    hashrate_drop_threshold_pct: configData.hashrate_drop_threshold_pct,
+                    hashrate_drop_consecutive_sample_sets: configData.hashrate_drop_consecutive_sample_sets,
+                    daily_reset_time: configData.daily_reset_time,
+                    flatline_hashrate_repeat_count: configData.flatline_hashrate_repeat_count,
+                    recovery_zero_hash_seconds: configData.recovery_zero_hash_seconds,
+                    recovery_startup_soak_seconds: configData.recovery_startup_soak_seconds,
+                    recovery_api_failure_threshold: configData.recovery_api_failure_threshold,
+                    recovery_verify_seconds: configData.recovery_verify_seconds,
+                    recovery_boot_timeout_seconds: configData.recovery_boot_timeout_seconds,
+                    recovery_cooldown_seconds: configData.recovery_cooldown_seconds,
+                    recovery_max_restarts: configData.recovery_max_restarts,
+                    recovery_restart_window_seconds: configData.recovery_restart_window_seconds,
+                    recovery_max_crashes: configData.recovery_max_crashes,
+                    recovery_derate_step_mhz: configData.recovery_derate_step_mhz,
+                    recovery_quarantine_seconds: configData.recovery_quarantine_seconds,
+                    recovery_poll_seconds: configData.recovery_poll_seconds,
+                    recovery_min_input_voltage_mv: configData.recovery_min_input_voltage_mv,
+                    recovery_min_hashrate_ratio: configData.recovery_min_hashrate_ratio,
+                    enforce_safe_pairing: configData.enforce_safe_pairing,
+                    daily_reset_enabled: configData.daily_reset_enabled,
+                    flatline_detection_enabled: configData.flatline_detection_enabled,
+                    crash_recovery_enabled: configData.crash_recovery_enabled,
+                    recovery_safe_start_enabled: configData.recovery_safe_start_enabled
+                })
             });
             logMessage('Global settings saved.', 'success');
         } finally {
@@ -634,6 +734,8 @@
                         <th class="p-2">Max VR Temp</th>
                         <th class="p-2">Max Err (%)</th>
                         <th class="p-2">Target GH/s</th>
+                        <th class="p-2">Recovery Freq</th>
+                        <th class="p-2">Recovery Volt</th>
                         <th class="p-2">Actions</th>
                     </tr>
                 </thead><tbody>`;
@@ -650,17 +752,19 @@
                 tableHTML += `<tr class="border-b border-gray-700">
                     <td class="p-2"><input type="checkbox" id="at-enabled-${i}" ${miner.enabled ? 'checked' : ''}></td>
                     <td class="p-2">${minerLabel}</td>
-                    <td class="p-2"><input type="number" id="at-min_freq-${i}" value="${miner.min_freq ?? ''}" class="w-20"></td>
-                    <td class="p-2"><input type="number" id="at-max_freq-${i}" value="${miner.max_freq ?? ''}" class="w-20"></td>
-                    <td class="p-2"><input type="number" id="at-start_freq-${i}" value="${miner.start_freq ?? ''}" class="w-20"></td>
-                    <td class="p-2"><input type="number" id="at-min_volt-${i}" value="${miner.min_volt ?? ''}" class="w-20"></td>
-                    <td class="p-2"><input type="number" id="at-max_volt-${i}" value="${miner.max_volt ?? ''}" class="w-20"></td>
-                    <td class="p-2"><input type="number" id="at-start_volt-${i}" value="${miner.start_volt ?? ''}" class="w-20"></td>
-                    <td class="p-2"><input type="number" id="at-max_temp-${i}" value="${miner.max_temp ?? ''}" class="w-20"></td>
-                    <td class="p-2"><input type="number" id="at-max_watts-${i}" value="${miner.max_watts ?? ''}" class="w-20"></td>
-                    <td class="p-2"><input type="number" id="at-max_vr_temp-${i}" value="${miner.max_vr_temp ?? ''}" class="w-20"></td>
-                    <td class="p-2"><input type="number" step="0.01" id="at-max_error_pct-${i}" value="${miner.max_error_pct ?? ''}" class="w-20" placeholder="1.25"></td>
-                    <td class="p-2"><input type="number" step="0.01" id="at-target_hashrate-${i}" value="${miner.target_hashrate ?? ''}" class="w-28" placeholder="e.g. 1200"></td>
+                    <td class="p-2"><input type="number" id="at-min_freq-${i}" value="${escapeHtml(miner.min_freq ?? '')}" class="w-20"></td>
+                    <td class="p-2"><input type="number" id="at-max_freq-${i}" value="${escapeHtml(miner.max_freq ?? '')}" class="w-20"></td>
+                    <td class="p-2"><input type="number" id="at-start_freq-${i}" value="${escapeHtml(miner.start_freq ?? '')}" class="w-20"></td>
+                    <td class="p-2"><input type="number" id="at-min_volt-${i}" value="${escapeHtml(miner.min_volt ?? '')}" class="w-20"></td>
+                    <td class="p-2"><input type="number" id="at-max_volt-${i}" value="${escapeHtml(miner.max_volt ?? '')}" class="w-20"></td>
+                    <td class="p-2"><input type="number" id="at-start_volt-${i}" value="${escapeHtml(miner.start_volt ?? '')}" class="w-20"></td>
+                    <td class="p-2"><input type="number" id="at-max_temp-${i}" value="${escapeHtml(miner.max_temp ?? '')}" class="w-20"></td>
+                    <td class="p-2"><input type="number" id="at-max_watts-${i}" value="${escapeHtml(miner.max_watts ?? '')}" class="w-20"></td>
+                    <td class="p-2"><input type="number" id="at-max_vr_temp-${i}" value="${escapeHtml(miner.max_vr_temp ?? '')}" class="w-20"></td>
+                    <td class="p-2"><input type="number" step="0.01" id="at-max_error_pct-${i}" value="${escapeHtml(miner.max_error_pct ?? '')}" class="w-20" placeholder="1.25"></td>
+                    <td class="p-2"><input type="number" step="0.01" id="at-target_hashrate-${i}" value="${escapeHtml(miner.target_hashrate ?? '')}" class="w-28" placeholder="e.g. 1200"></td>
+                    <td class="p-2"><input type="number" id="at-recovery_freq-${i}" value="${escapeHtml(miner.recovery_freq ?? '')}" class="w-24" placeholder="ASIC default"></td>
+                    <td class="p-2"><input type="number" id="at-recovery_volt-${i}" value="${escapeHtml(miner.recovery_volt ?? '')}" class="w-24" placeholder="ASIC default"></td>
                     <td class="p-2">
                         <div class="flex gap-1">
                             <button onclick="copyAutotunerRow(${i})" class="btn btn-small">Copy</button>
@@ -690,6 +794,8 @@
             max_vr_temp: document.getElementById(`at-max_vr_temp-${index}`).value,
             max_error_pct: document.getElementById(`at-max_error_pct-${index}`).value,
             target_hashrate: document.getElementById(`at-target_hashrate-${index}`).value,
+            recovery_freq: document.getElementById(`at-recovery_freq-${index}`).value,
+            recovery_volt: document.getElementById(`at-recovery_volt-${index}`).value,
         };
         logMessage(`Copied settings from row ${index + 1}.`, 'info');
     }
@@ -710,6 +816,8 @@
         document.getElementById(`at-max_vr_temp-${index}`).value = autotunerClipboard.max_vr_temp;
         document.getElementById(`at-max_error_pct-${index}`).value = autotunerClipboard.max_error_pct;
         document.getElementById(`at-target_hashrate-${index}`).value = autotunerClipboard.target_hashrate;
+        document.getElementById(`at-recovery_freq-${index}`).value = autotunerClipboard.recovery_freq;
+        document.getElementById(`at-recovery_volt-${index}`).value = autotunerClipboard.recovery_volt;
         logMessage(`Pasted settings to row ${index + 1}.`, 'info');
     }
 
@@ -729,6 +837,8 @@
             miner.max_temp = parseInt(document.getElementById(`at-max_temp-${i}`).value) || null;
             miner.max_watts = parseInt(document.getElementById(`at-max_watts-${i}`).value) || null;
             miner.max_vr_temp = parseInt(document.getElementById(`at-max_vr_temp-${i}`).value) || null;
+            miner.recovery_freq = parseInt(document.getElementById(`at-recovery_freq-${i}`).value) || null;
+            miner.recovery_volt = parseInt(document.getElementById(`at-recovery_volt-${i}`).value) || null;
 
             const me = document.getElementById(`at-max_error_pct-${i}`).value;
             const meParsed = parseFloat(me);
@@ -743,7 +853,10 @@
             await apiCall('/api/settings', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(configData)
+                body: JSON.stringify({
+                    autotune_goal: configData.autotune_goal,
+                    miners
+                })
             });
             logMessage('Autotuner settings saved.', 'success');
         } finally {

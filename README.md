@@ -23,10 +23,9 @@ The app aims to maximize the miner's hash rate while maintaining stable and safe
 
 ## Requirements
 
-  - **Python 3.x** (tested with Python 3.9+)
+  - **Python 3.10+**
   - All required Python modules are listed in `requirements.txt`. Key dependencies include:
       - `requests`
-      - `pandas`
       - `Flask`
       - `gunicorn`
       - `tkinter`
@@ -151,13 +150,29 @@ The application can be run in two different modes.
 
 ### 1\. Desktop GUI (Default)
 
-To launch the desktop application, run the script without an
+To launch the desktop application, run the script without arguments:
+
+```bash
+python3 main.py
+```
+
+The desktop process also starts the web interface on port `5050`.
+
+### 2\. Headless Web Server
+
+To launch only the web interface:
 
 ```bash
 python3 main.py headless
 ```
 
-Once running, access the interface from a web browser at `http://<your_server_ip>:5000`.
+Once running, access the interface at `http://localhost:5050` or
+`http://<your_server_ip>:5050` from another machine on the same trusted network.
+
+> **Security note:** The web interface can change miner voltage/frequency and
+> restart devices. It does not provide user authentication, so do not expose it
+> directly to the public internet. Restrict access with a host firewall, VPN, or
+> authenticated reverse proxy.
 
 -----
 
@@ -178,16 +193,16 @@ Using Docker is the best way to run the web server for a stable, long-running de
 2.  **Launch the container:**
     Run the application in detached mode (`-d`) to have it run in the background.
     ```bash
-    docker-compose up -d
+    docker compose up -d
     ```
 3.  **Access the Web Interface:**
     Navigate to `http://<your_server_ip>:5000` in your web browser.
 
 ### Managing the Docker Container
 
-  - **View Logs:** `docker-compose logs -f`
-  - **Stop the App:** `docker-compose down`
-  - **Update the App:** After a `git pull`, rebuild and restart with `docker-compose up -d --build`.
+  - **View Logs:** `docker compose logs -f`
+  - **Stop the App:** `docker compose down`
+  - **Update the App:** After a `git pull`, rebuild and restart with `docker compose up -d --build`.
 
 -----
 
@@ -196,10 +211,81 @@ Using Docker is the best way to run the web server for a stable, long-running de
 1.  **Initialization**: Applies the initial voltage and frequency settings to the Bitaxe.
 2.  **Autotuning Loop**:
       - Continuously polls the Bitaxe API.
-      - Decreases frequency or voltage if the temperature exceeds the target.
-      - Increases frequency or voltage if temperature is well below target and hashrate is low.
+      - Decreases frequency first when temperature, regulator temperature, power,
+        error rate, domain balance, or hashrate stability deteriorates.
+      - Increases frequency/voltage only while the miner has thermal, regulator,
+        power, fan, and failed-profile headroom.
 3.  **Dynamic Adjustment**: Applies updated settings in real-time.
-4.  **Graceful Exit**: On shutdown, the current state is logged and the app exits cleanly.
+4.  **Crash Recovery**: Detects explicit firmware faults, regulator-off signatures,
+    persistent zero hash, input undervoltage, fan stalls, API outages, and unexpected
+    uptime resets. It applies a conservative profile before a bounded restart and
+    requires sustained healthy telemetry before recovery is accepted.
+5.  **Graceful Exit**: On shutdown, the current state is logged and the app exits cleanly.
+
+### Fault-aware recovery
+
+Recovery is enabled by default and runs independently of the slower observation
+window. Its default sequence is:
+
+1. Start a new tuning session at the firmware-default recovery pair, require a
+   two-minute healthy soak, and then ramp toward the configured tuning range under
+   the normal safety gates. This avoids immediately reapplying a winter-aggressive
+   start profile on a warmer day. It can be disabled with
+   `recovery_safe_start_enabled`.
+2. Classify a fault and append a privacy-limited telemetry snapshot to a per-miner
+   JSONL event log under `logs/`.
+3. Quarantine the failed frequency/voltage pair and lower the run's maximum frequency
+   by 50 MHz.
+4. Apply the miner's recovery profile **before** requesting a restart. Blank
+   `recovery_freq` / `recovery_volt` values use the firmware-reported ASIC defaults;
+   explicit values may be set per miner in either UI. With recovery enabled, tuner
+   startup fails closed if neither a complete override nor firmware defaults are
+   available.
+5. Allow at most two automatic restarts per rolling hour by default.
+6. Require 120 continuous seconds of fault-free telemetry, adequate actual VCORE and
+   frequency, acceptable input voltage, working fan RPM, and at least 50% of the
+   recovery profile's expected hashrate.
+7. Hold the verified safe profile for a 30-minute cooldown. The tuner cannot climb
+   during this soak period and cannot exceed the derated failed-profile cap afterward.
+8. Enter persistent safe hold after repeated crashes or failed verification. Safe
+   hold survives an application restart. Stop autotuning, then use **Clear Recovery
+   Lockout** only after reviewing the event log and correcting cooling/power causes.
+
+Manual and scheduled restarts are marked as planned and do not consume the crash
+budget. A scheduled daily restart is skipped when autotuning or saved-profile
+application is active, so it cannot interrupt an in-progress tuning transition.
+Fan-stall and manually paused-mining states do not trigger a restart loop.
+
+Recovery state is stored as `logs/recovery-state-<miner>.json`; an append-only audit
+trail is stored as `logs/recovery-events-<miner>.jsonl`. Recovery event payloads omit
+MAC/IP, Wi-Fi, and pool credential fields, although the per-miner filename may be
+derived from a MAC address. The existing metrics CSV also contains the miner identity
+fields needed by the application's profile history, so protect the entire `logs/`
+directory accordingly.
+
+Important recovery settings are available in **Global Settings**:
+
+| Setting | Default | Purpose |
+|---|---:|---|
+| `crash_recovery_enabled` | `true` | Enables the fault-aware state machine |
+| `recovery_safe_start_enabled` | `true` | Starts sessions at the safe pair instead of the aggressive start pair |
+| `recovery_startup_soak_seconds` | `120` | Healthy hold before a guarded startup ramp |
+| `recovery_zero_hash_seconds` | `30` | Persistence required before zero hash is a crash |
+| `recovery_api_failure_threshold` | `3` | Consecutive failed polls before history is invalidated |
+| `recovery_verify_seconds` | `120` | Continuous healthy soak required after restart |
+| `recovery_boot_timeout_seconds` | `300` | Maximum time for one restart verification attempt |
+| `recovery_cooldown_seconds` | `1800` | Safe-profile hold after verified recovery |
+| `recovery_max_restarts` | `2` | Automatic restarts allowed in the rolling window |
+| `recovery_restart_window_seconds` | `3600` | Restart-budget rolling window |
+| `recovery_max_crashes` | `3` | Crash count that forces persistent safe hold |
+| `recovery_derate_step_mhz` | `50` | Frequency removed from a failed profile's runtime cap |
+| `recovery_quarantine_seconds` | `86400` | Duration for persisted failed-profile state |
+| `recovery_min_input_voltage_mv` | `4750` | Minimum acceptable 5 V input telemetry |
+| `recovery_min_hashrate_ratio` | `0.50` | Minimum verified hash fraction at the safe profile |
+
+The legacy repeated-flatline/history recovery remains available only when
+`crash_recovery_enabled` is disabled. It is superseded by the fault-aware path during
+normal operation.
 
 -----
 
@@ -233,4 +319,4 @@ The benchmark tool below is highly recommended for baselining and optimizing you
 
 ## License
 
-This project is licensed under the [MIT License](https://www.google.com/search?q=LICENSE).
+This project is licensed under the [MIT License](LICENSE).
