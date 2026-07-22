@@ -4,17 +4,27 @@ This project contains a Python-based monitoring and auto-tuning application for 
 
 ## Overview
 
-The **Bitaxe Temp Monitor & Auto-Tuner** continuously polls the Bitaxe's `/api/system/info` endpoint to monitor current temperature, hash rate, and voltage. Based on configurable parameters (target temperature, interval, voltage step, etc.), the script automatically adjusts:
+The **Bitaxe Temp Monitor & Auto-Tuner** continuously polls the Bitaxe's
+`/api/system/info` endpoint and uses independent recovery and optimization state
+machines. Recovery reacts quickly to faults and always has authority over tuning.
+When telemetry is healthy, the optimizer runs reversible, noise-aware trials to find
+the local maximum hashrate, qualifies that result, and then reduces energy use without
+giving up statistically meaningful throughput.
 
-  - **Frequency**: Decreases frequency if the temperature exceeds the target or increases it if the temperature is well below the target.
-  - **Voltage**: If frequency adjustments alone are insufficient or at their limits, voltage is also adjusted within safe operating ranges.
-
-The app aims to maximize the miner's hash rate while maintaining stable and safe operation.
+The live optimizer changes one experimental dimension at a time (except when an
+explicitly enabled safe-pairing tier requires a coupled frequency/voltage request),
+respects the configured frequency, voltage, power, ASIC-temperature, and
+voltage-regulator-temperature limits, and checks the actual PLL/VCORE reported by
+firmware rather than assuming every requested setting was applied.
 
 ## Features
 
-  - **Automatic Auto-Tuning**: Continuously monitors the Bitaxe's performance and temperature.
-  - **Dynamic Adjustment**: Automatically adjusts frequency and voltage in real-time based on temperature and hash rate.
+  - **Noise-aware Hypertuning**: Uses reversible A-B-A trials, repeated confirmation,
+    robust statistics, and coarse-to-fine frequency search.
+  - **Maximum TH/s, Then Efficiency**: Qualifies the local throughput maximum first,
+    then lowers voltage/frequency while enforcing an anchored hashrate floor.
+  - **Leading Indicators**: Uses error-rate/yield changes, temperature and VR-temperature
+    slopes, input voltage, fan reserve, power reserve, and ASIC-domain imbalance.
   - **Dual-Mode Operation**: Run as a desktop GUI or a headless web server.
   - **Docker Support**: Includes `Dockerfile` and `docker-compose.yaml` for easy deployment.
   - **Graceful Shutdown**: Listens for interrupt signals (Ctrl+C) and exits safely.
@@ -208,14 +218,18 @@ Using Docker is the best way to run the web server for a stable, long-running de
 
 ## How It Works
 
-1.  **Initialization**: Applies the initial voltage and frequency settings to the Bitaxe.
+1.  **Initialization**: Resolves the firmware-default recovery pair, starts safely, and
+    requires healthy telemetry before permitting optimization.
 2.  **Autotuning Loop**:
       - Continuously polls the Bitaxe API.
       - Decreases frequency first when temperature, regulator temperature, power,
         error rate, domain balance, or hashrate stability deteriorates.
-      - Increases frequency/voltage only while the miner has thermal, regulator,
-        power, fan, and failed-profile headroom.
-3.  **Dynamic Adjustment**: Applies updated settings in real-time.
+      - Compares a challenger with the champion using A-B-A observations to reduce
+        the effect of thermal drift and pool/share luck.
+      - Increases voltage only after the frequency frontier is bracketed and telemetry
+        indicates a voltage-limited response with cooling and power reserve.
+3.  **Qualification**: Requires repeated independent challenger wins and multiple
+    stable final windows before recording either a maximum-TH or efficiency profile.
 4.  **Crash Recovery**: Detects explicit firmware faults, regulator-off signatures,
     persistent zero hash, input undervoltage, fan stalls, API outages, and unexpected
     uptime resets. It applies a conservative profile before a bounded restart and
@@ -286,6 +300,87 @@ Important recovery settings are available in **Global Settings**:
 The legacy repeated-flatline/history recovery remains available only when
 `crash_recovery_enabled` is disabled. It is superseded by the fault-aware path during
 normal operation.
+
+### Noise-aware hypertuning
+
+The hypertuner is deliberately a local, reversible optimizer rather than a march
+toward a requested number. A configured per-miner `target_hashrate` is an optional
+**hashrate cap**: reaching it can stop the climb, but failing to reach it does not make
+the optimizer keep adding clock or voltage after adjacent trials stop improving
+throughput. Firmware tier targets and computed expected hashrate are diagnostics only.
+
+Each candidate is evaluated as an A-B-A sequence:
+
+1. Measure the current champion profile (A).
+2. Apply and measure one challenger profile (B).
+3. Return to and remeasure the champion (A).
+4. Compare B with the drift-adjusted A reference using the larger of the configured
+   noise floor and the observed median-absolute-deviation noise.
+5. Repeat a winning challenger in independent trials before promotion.
+
+Frequency search begins with a coarse step and halves the step after a failed upward
+probe until it reaches `frequency_step`, which remains the minimum physical step. It
+also tests the lower-frequency neighbor: on real hardware, a slightly lower requested
+clock can produce more accepted work when a higher point causes clock throttling,
+errors, or domain imbalance. Frequency trials retain the champion voltage unless a
+configured safe tier requires a higher voltage; a tier floor above `max_volt` makes the
+candidate ineligible rather than overriding the voltage ceiling.
+
+A voltage increase is not a routine companion to every frequency increase. The
+optimizer permits one small voltage bridge only after it has bracketed the frequency
+frontier and sees evidence such as deteriorating accepted-work yield or error rate.
+It also requires ASIC/VR temperature guardbands, non-rising temperatures, power and
+input-voltage reserve, and a fan below 100%. A saturated fan does **not** prevent
+frequency-only exploration, but it blocks voltage increases because there is no
+remaining cooling actuator.
+
+After the maximum profile passes its qualification windows, the optimizer anchors a
+hashrate floor to that measured maximum. It then tests lower voltage first and lower
+frequency second. It promotes an efficiency challenger only when it remains above the
+hashrate floor, avoids a material error regression, and improves measured J/TH. This
+means efficiency is optimized without silently redefining success around a much slower
+profile. Set `hypertune_efficiency_hashrate_tolerance_pct` above zero only when a small,
+explicit throughput trade is acceptable.
+
+Qualified profiles are stored by baseline-temperature environment bucket in
+`logs/hypertune-state-<miner>.json`, alongside a user-defined cooling-profile label,
+firmware, board, and ASIC context. These files are advisory: missing, corrupt, or
+unwritable tuning history cannot interrupt live mining, safety, or recovery. A warmer
+baseline naturally creates a different bucket instead of blindly reusing a winter
+champion. The full design and research notes are in
+[HYPERTUNING_REVIEW.md](HYPERTUNING_REVIEW.md).
+
+Live phase, A-B-A role, champion statistics, challenger, environmental bucket, and the
+latest decision are visible in the web dashboard and from the read-only endpoint
+`GET /api/autotune/status`.
+
+Important optimizer settings are available in **Global Settings**:
+
+| Setting | Default | Purpose |
+|---|---:|---|
+| `refresh_interval` | `180` | Seconds of telemetry per evidence window; existing configs retain their value |
+| `autotune_settle_time` | `30` | Samples excluded after each setting change |
+| `hypertune_enabled` | `true` | Enables the reversible optimizer beneath the recovery governor |
+| `hypertune_efficiency_enabled` | `true` | Runs efficiency descent after maximum-TH qualification |
+| `hypertune_cooling_profile` | `default` | Labels the installed cooling/environment context |
+| `hypertune_coarse_frequency_step_mhz` | `25` | Initial frequency search step |
+| `frequency_step` | `5` | Minimum fine-search and safety adjustment step |
+| `hypertune_voltage_step_mv` | `5` | Small diagnosed voltage-probe/descent step |
+| `hypertune_challenger_confirmations` | `2` | Independent A-B-A wins required to promote a challenger |
+| `hypertune_qualification_windows` | `3` | Stable windows required to persist a final profile |
+| `hypertune_noise_floor_pct` | `0.5` | Minimum material hashrate difference before a trial can win |
+| `hypertune_efficiency_hashrate_tolerance_pct` | `0.0` | Explicit maximum-TH trade allowed during efficiency descent |
+| `hypertune_error_warning_pct` | `0.05` | Leading error-rate increase used in trial diagnosis |
+| `hypertune_temperature_guardband_c` | `2.0` | ASIC headroom reserved before exploration |
+| `hypertune_vr_temperature_guardband_c` | `2.0` | Regulator headroom reserved before exploration |
+| `hypertune_max_temperature_slope_c_per_min` | `0.25` | Maximum rising ASIC-temperature trend allowed |
+| `hypertune_max_vr_temperature_slope_c_per_min` | `0.25` | Maximum rising VR-temperature trend allowed |
+
+The manual **Apply Best Settings** action remains available for historical CSV data.
+It aggregates repeated visits to a requested operating point, uses robust hash/error
+and efficiency statistics, and ignores one-off lucky profiles when repeatedly measured
+profiles are available. Its goal selector does not change the live maximum-then-
+efficiency state machine.
 
 -----
 

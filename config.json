@@ -51,5 +51,19 @@
     "recovery_min_input_voltage_mv": 4750.0,
     "recovery_min_hashrate_ratio": 0.5,
     "recovery_safe_start_enabled": true,
-    "recovery_startup_soak_seconds": 120
+    "recovery_startup_soak_seconds": 120,
+    "hypertune_enabled": true,
+    "hypertune_efficiency_enabled": true,
+    "hypertune_coarse_frequency_step_mhz": 25,
+    "hypertune_voltage_step_mv": 5,
+    "hypertune_challenger_confirmations": 2,
+    "hypertune_qualification_windows": 3,
+    "hypertune_noise_floor_pct": 0.5,
+    "hypertune_efficiency_hashrate_tolerance_pct": 0.0,
+    "hypertune_error_warning_pct": 0.05,
+    "hypertune_temperature_guardband_c": 2.0,
+    "hypertune_vr_temperature_guardband_c": 2.0,
+    "hypertune_max_temperature_slope_c_per_min": 0.25,
+    "hypertune_max_vr_temperature_slope_c_per_min": 0.25,
+    "hypertune_cooling_profile": "default"
 }

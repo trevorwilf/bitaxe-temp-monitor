@@ -154,6 +154,10 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
         self.assertTrue(loaded["flatline_detection_enabled"])
         self.assertTrue(loaded["crash_recovery_enabled"])
         self.assertTrue(loaded["recovery_safe_start_enabled"])
+        self.assertTrue(loaded["hypertune_enabled"])
+        self.assertTrue(loaded["hypertune_efficiency_enabled"])
+        self.assertEqual(loaded["hypertune_challenger_confirmations"], 2)
+        self.assertEqual(loaded["hypertune_cooling_profile"], "default")
         self.assertEqual(loaded["recovery_startup_soak_seconds"], 120)
         self.assertEqual(loaded["recovery_cooldown_seconds"], 1800)
         self.assertIn("recovery_freq", loaded["miners"][0])
@@ -176,6 +180,26 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "recovery_min_hashrate_ratio"):
             config.validate_global_settings({"recovery_min_hashrate_ratio": 1.5})
+
+    def test_hypertune_global_settings_are_validated(self):
+        validated = config.validate_global_settings({
+            "hypertune_enabled": True,
+            "hypertune_efficiency_enabled": True,
+            "hypertune_cooling_profile": "dual-fan summer",
+            "hypertune_coarse_frequency_step_mhz": 25,
+            "hypertune_challenger_confirmations": 2,
+            "hypertune_qualification_windows": 3,
+            "hypertune_noise_floor_pct": 0.5,
+            "hypertune_efficiency_hashrate_tolerance_pct": 0.0,
+            "hypertune_max_temperature_slope_c_per_min": 0.25,
+        })
+        self.assertEqual(validated["hypertune_cooling_profile"], "dual-fan summer")
+        self.assertEqual(validated["hypertune_challenger_confirmations"], 2)
+
+        with self.assertRaisesRegex(ValueError, "hypertune_cooling_profile"):
+            config.validate_global_settings({"hypertune_cooling_profile": "bad/profile"})
+        with self.assertRaisesRegex(ValueError, "hypertune_noise_floor_pct"):
+            config.validate_global_settings({"hypertune_noise_floor_pct": 30})
 
 
 if __name__ == "__main__":

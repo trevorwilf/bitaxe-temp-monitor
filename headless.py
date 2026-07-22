@@ -9,6 +9,7 @@ from autotune import (
     apply_best_settings_for_all,
     clear_recovery_state,
     get_system_info,
+    get_hypertune_status,
     is_apply_best_active,
     is_autotuning_active,
     monitor_and_adjust,
@@ -124,6 +125,14 @@ def index():
 def get_logs():
     with _log_lock:
         return jsonify(list(log_messages))
+
+
+@app.route('/api/autotune/status', methods=['GET'])
+def autotune_status():
+    return jsonify({
+        "active": is_autotuning_active(),
+        "miners": get_hypertune_status(),
+    })
 
 
 @app.route('/api/miners', methods=['GET'])

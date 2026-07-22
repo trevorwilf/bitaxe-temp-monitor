@@ -493,6 +493,41 @@ class BitaxeAutotuningApp:
 
         self.global_settings_window.config(bg="white")
 
+        settings_container = tk.Frame(self.global_settings_window, bg="white")
+        settings_container.pack(fill=tk.BOTH, expand=True)
+        settings_canvas = tk.Canvas(
+            settings_container,
+            bg="white",
+            highlightthickness=0,
+        )
+        settings_scrollbar = tk.Scrollbar(
+            settings_container,
+            orient="vertical",
+            command=settings_canvas.yview,
+        )
+        settings_content = tk.Frame(settings_canvas, bg="white")
+        settings_window_id = settings_canvas.create_window(
+            (0, 0),
+            window=settings_content,
+            anchor="nw",
+        )
+        settings_content.bind(
+            "<Configure>",
+            lambda _event: settings_canvas.configure(
+                scrollregion=settings_canvas.bbox("all")
+            ),
+        )
+        settings_canvas.bind(
+            "<Configure>",
+            lambda event: settings_canvas.itemconfigure(
+                settings_window_id,
+                width=event.width,
+            ),
+        )
+        settings_canvas.configure(yscrollcommand=settings_scrollbar.set)
+        settings_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        settings_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
         def on_close():
             self.global_settings_window.destroy()
             self.global_settings_window = None
@@ -505,8 +540,19 @@ class BitaxeAutotuningApp:
                     raw = entry.get().strip()
                     if raw == "":
                         continue
-                    # hashrate drop threshold is a percentage (float), others are ints
-                    if key == "hashrate_drop_threshold_pct":
+                    float_keys = {
+                        "hashrate_drop_threshold_pct",
+                        "hypertune_noise_floor_pct",
+                        "hypertune_efficiency_hashrate_tolerance_pct",
+                        "hypertune_error_warning_pct",
+                        "hypertune_temperature_guardband_c",
+                        "hypertune_vr_temperature_guardband_c",
+                        "hypertune_max_temperature_slope_c_per_min",
+                        "hypertune_max_vr_temperature_slope_c_per_min",
+                    }
+                    if key == "hypertune_cooling_profile":
+                        new_settings[key] = raw
+                    elif key in float_keys:
                         new_settings[key] = float(raw)
                     else:
                         new_settings[key] = int(float(raw))
@@ -517,6 +563,8 @@ class BitaxeAutotuningApp:
                 new_settings["flatline_hashrate_repeat_count"] = int(flatline_entry.get())
                 new_settings["crash_recovery_enabled"] = recovery_var.get()
                 new_settings["recovery_safe_start_enabled"] = safe_start_var.get()
+                new_settings["hypertune_enabled"] = hypertune_var.get()
+                new_settings["hypertune_efficiency_enabled"] = hypertune_efficiency_var.get()
                 validated = validate_global_settings(new_settings)
                 mutate_config(lambda current: current.update(validated))
                 messagebox.showinfo("Success", "Settings updated successfully.")
@@ -528,7 +576,7 @@ class BitaxeAutotuningApp:
         self.global_settings_window.protocol("WM_DELETE_WINDOW", on_close)
 
         tk.Label(
-            self.global_settings_window,
+            settings_content,
             text="Modify Settings",
             font=("Arial", 12, "bold"),
             bg="white",
@@ -544,8 +592,20 @@ class BitaxeAutotuningApp:
             "monitor_interval": "Monitor Interval (sec):",
             "default_target_temp": "Default Target Temp (°C):",
             "temp_tolerance": "Temp Tolerance (°C):",
-            "refresh_interval": "Autotuner Update Interval (sec):",
+            "refresh_interval": "Evidence Window (sec):",
             "autotune_settle_time": "Autotuner Settle Time (sec):",
+            "hypertune_coarse_frequency_step_mhz": "Hypertune Coarse Step (MHz):",
+            "hypertune_voltage_step_mv": "Hypertune Voltage Step (mV):",
+            "hypertune_cooling_profile": "Cooling Profile Label:",
+            "hypertune_challenger_confirmations": "Challenger Confirmations:",
+            "hypertune_qualification_windows": "Qualification Windows:",
+            "hypertune_noise_floor_pct": "Hashrate Noise Floor (%):",
+            "hypertune_efficiency_hashrate_tolerance_pct": "Efficiency Hash Tolerance (%):",
+            "hypertune_error_warning_pct": "Leading Error Warning (%):",
+            "hypertune_temperature_guardband_c": "ASIC Temperature Guardband (°C):",
+            "hypertune_vr_temperature_guardband_c": "VR Temperature Guardband (°C):",
+            "hypertune_max_temperature_slope_c_per_min": "Max ASIC Temp Slope (°C/min):",
+            "hypertune_max_vr_temperature_slope_c_per_min": "Max VR Temp Slope (°C/min):",
             "hashrate_drop_threshold_pct": "Hash rate Drop Threshold (%):",
             "hashrate_drop_consecutive_sample_sets": "Hash rate Drop consecutive sample sets:",
             "recovery_startup_soak_seconds": "Safe Startup Soak (sec):",
@@ -558,7 +618,7 @@ class BitaxeAutotuningApp:
             "recovery_derate_step_mhz": "Failed-Profile Derate (MHz):",
         }
 
-        input_frame = tk.Frame(self.global_settings_window, bg="white")
+        input_frame = tk.Frame(settings_content, bg="white")
         input_frame.pack(padx=20, pady=10, fill=tk.X)
 
         for key, label_text in settings_fields.items():
@@ -574,7 +634,7 @@ class BitaxeAutotuningApp:
 
         enforce_var = tk.BooleanVar(value=config.get("enforce_safe_pairing", False))
         tier_checkbox = tk.Checkbutton(
-            self.global_settings_window,
+            settings_content,
             text="Enforce Safe Frequency/Voltage Tiers (from 'cpu_voltage_scaling_safeguards.xlsx')",
             variable=enforce_var,
             font=("Arial", 10),
@@ -588,7 +648,7 @@ class BitaxeAutotuningApp:
 
         reset_var = tk.BooleanVar(value=config.get("daily_reset_enabled", False))
         reset_checkbox = tk.Checkbutton(
-            self.global_settings_window,
+            settings_content,
             text="Enable Daily Miner Reset",
             variable=reset_var,
             font=("Arial", 10),
@@ -601,20 +661,20 @@ class BitaxeAutotuningApp:
         reset_checkbox.pack(pady=5)
 
         tk.Label(
-            self.global_settings_window,
+            settings_content,
             text="Daily Reset Time (HH:MM, 24-hour format):",
             font=("Arial", 10),
             bg="white",
             fg="black"
         ).pack()
-        time_entry = tk.Entry(self.global_settings_window, font=("Arial", 10), width=10, bg="white", fg="black",
+        time_entry = tk.Entry(settings_content, font=("Arial", 10), width=10, bg="white", fg="black",
                               insertbackground="black")
         time_entry.insert(0, config.get("daily_reset_time", "03:00"))
         time_entry.pack(pady=2)
 
         flatline_var = tk.BooleanVar(value=config.get("flatline_detection_enabled", True))
         flatline_checkbox = tk.Checkbutton(
-            self.global_settings_window,
+            settings_content,
             text="Enable Flatline Hashrate Detection",
             variable=flatline_var,
             font=("Arial", 10),
@@ -627,20 +687,20 @@ class BitaxeAutotuningApp:
         flatline_checkbox.pack(pady=5)
 
         tk.Label(
-            self.global_settings_window,
+            settings_content,
             text="Flatline Repeat Count (e.g. 5):",
             font=("Arial", 10),
             bg="white",
             fg="black"
         ).pack()
-        flatline_entry = tk.Entry(self.global_settings_window, font=("Arial", 10), width=10, bg="white", fg="black",
+        flatline_entry = tk.Entry(settings_content, font=("Arial", 10), width=10, bg="white", fg="black",
                                   insertbackground="black")
         flatline_entry.insert(0, str(config.get("flatline_hashrate_repeat_count", 5)))
         flatline_entry.pack(pady=2)
 
         recovery_var = tk.BooleanVar(value=config.get("crash_recovery_enabled", True))
         recovery_checkbox = tk.Checkbutton(
-            self.global_settings_window,
+            settings_content,
             text="Enable Fault-Aware Crash Recovery",
             variable=recovery_var,
             font=("Arial", 10, "bold"),
@@ -656,7 +716,7 @@ class BitaxeAutotuningApp:
             value=config.get("recovery_safe_start_enabled", True)
         )
         safe_start_checkbox = tk.Checkbutton(
-            self.global_settings_window,
+            settings_content,
             text="Start Tuning at Recovery Profile, Then Ramp",
             variable=safe_start_var,
             font=("Arial", 10),
@@ -668,8 +728,36 @@ class BitaxeAutotuningApp:
         )
         safe_start_checkbox.pack(pady=5)
 
+        hypertune_var = tk.BooleanVar(value=config.get("hypertune_enabled", True))
+        tk.Checkbutton(
+            settings_content,
+            text="Enable Reversible Frontier Hypertuning",
+            variable=hypertune_var,
+            font=("Arial", 10, "bold"),
+            bg="white",
+            fg="black",
+            selectcolor="white",
+            activebackground="white",
+            activeforeground="black",
+        ).pack(pady=5)
+
+        hypertune_efficiency_var = tk.BooleanVar(
+            value=config.get("hypertune_efficiency_enabled", True)
+        )
+        tk.Checkbutton(
+            settings_content,
+            text="Optimize Efficiency After Maximum TH/s",
+            variable=hypertune_efficiency_var,
+            font=("Arial", 10),
+            bg="white",
+            fg="black",
+            selectcolor="white",
+            activebackground="white",
+            activeforeground="black",
+        ).pack(pady=5)
+
         tk.Button(
-            self.global_settings_window,
+            settings_content,
             text="Save",
             font=("Arial", 10),
             width=10,
@@ -679,8 +767,8 @@ class BitaxeAutotuningApp:
 
         # Dynamically size window so all options are visible with minimal unused space
         self.global_settings_window.update_idletasks()
-        req_w = self.global_settings_window.winfo_reqwidth() + 30
-        req_h = int((self.global_settings_window.winfo_reqheight() + 30) * 1.2)  # ~20% longer
+        req_w = settings_content.winfo_reqwidth() + 60
+        req_h = settings_content.winfo_reqheight() + 30
         scr_w = int(self.global_settings_window.winfo_screenwidth() * 0.9)
         scr_h = int(self.global_settings_window.winfo_screenheight() * 0.9)
         w = min(req_w, scr_w)
@@ -721,10 +809,11 @@ class BitaxeAutotuningApp:
         tk.Label(self.autotuner_window, text="Modify AutoTuner Settings", font=("Arial", 12, "bold"), bg="white",
                  fg="black").pack(pady=10)
 
-        # Optimization goal dropdown (future-proofing)
+        # Historical profile selector for the manual Apply Best action. The live
+        # optimizer always qualifies max throughput before its efficiency descent.
         goal_frame = tk.Frame(self.autotuner_window, bg="white")
         goal_frame.pack(fill=tk.X, padx=10, pady=(0, 10))
-        tk.Label(goal_frame, text="AutoTuner Goal:", font=("Arial", 10, "bold"), bg="white", fg="black").pack(side=tk.LEFT)
+        tk.Label(goal_frame, text="Apply Best Goal:", font=("Arial", 10, "bold"), bg="white", fg="black").pack(side=tk.LEFT)
         goal_display_by_value = {"best_hashrate": "best hashrate", "sound": "sound", "efficiency": "efficiency"}
         goal_value_by_display = {v: k for k, v in goal_display_by_value.items()}
         goal_var = tk.StringVar(value=goal_display_by_value.get(config.get("autotune_goal", "best_hashrate"), "best hashrate"))
@@ -749,7 +838,7 @@ class BitaxeAutotuningApp:
         scrollbar.pack(side="right", fill="y")
 
         headers = ["Enable", "Miner", "Min Freq", "Max Freq", "Start Freq", "Min Volt", "Max Volt", "Start Volt",
-                   "Max Temp", "Max Watts", "Max VR Temp", "Max Err (%)", "Target GH/s", "Recovery Freq", "Recovery Volt", "Actions"]
+                   "Max Temp", "Max Watts", "Max VR Temp", "Max Err (%)", "Hash Cap GH/s", "Recovery Freq", "Recovery Volt", "Actions"]
 
         for col_idx, header in enumerate(headers):
             tk.Label(scrollable_frame, text=header, font=("Arial", 10, "bold"), bg="white", fg="black").grid(

@@ -358,12 +358,32 @@ def get_default_config():
         "monitor_interval": 5,
         "default_target_temp": 50,
         "temp_tolerance": 2,
-        "refresh_interval": 5,
+        # Long observation windows reduce pool/share luck and thermal-transient
+        # noise. Existing user configs retain their configured value.
+        "refresh_interval": 180,
         "autotune_settle_time": 30,
+        # Noise-aware, reversible frontier optimizer. The ordinary frequency_step
+        # remains the smallest physical clock step; the optimizer shrinks from the
+        # coarse step to that value after a marginal-gain reversal.
+        "hypertune_enabled": True,
+        "hypertune_efficiency_enabled": True,
+        "hypertune_cooling_profile": "default",
+        "hypertune_coarse_frequency_step_mhz": 25,
+        "hypertune_voltage_step_mv": 5,
+        "hypertune_challenger_confirmations": 2,
+        "hypertune_qualification_windows": 3,
+        "hypertune_noise_floor_pct": 0.5,
+        "hypertune_efficiency_hashrate_tolerance_pct": 0.0,
+        "hypertune_error_warning_pct": 0.05,
+        "hypertune_temperature_guardband_c": 2.0,
+        "hypertune_vr_temperature_guardband_c": 2.0,
+        "hypertune_max_temperature_slope_c_per_min": 0.25,
+        "hypertune_max_vr_temperature_slope_c_per_min": 0.25,
         # Hashrate-drop based undervoltage detection (configurable)
         "hashrate_drop_threshold_pct": 1.0,
         "hashrate_drop_consecutive_sample_sets": 5,
-        # Future-proofing: the overall tuning goal (GUI/Web dropdown)
+        # Historical CSV selector used by the manual Apply Best action. Live
+        # hypertuning always qualifies maximum throughput first, then efficiency.
         "autotune_goal": "best_hashrate",
         "enforce_safe_pairing": True,
         "daily_reset_enabled": False,
@@ -421,6 +441,10 @@ _INTEGER_SETTINGS = {
     "monitor_interval": (1, 3600),
     "refresh_interval": (5, 86400),
     "autotune_settle_time": (0, 3600),
+    "hypertune_coarse_frequency_step_mhz": (1, 1000),
+    "hypertune_voltage_step_mv": (1, 1000),
+    "hypertune_challenger_confirmations": (1, 20),
+    "hypertune_qualification_windows": (1, 1000),
     "hashrate_drop_consecutive_sample_sets": (1, 1000),
     "flatline_hashrate_repeat_count": (2, 1000),
     "recovery_zero_hash_seconds": (5, 3600),
@@ -442,6 +466,13 @@ _FLOAT_SETTINGS = {
     "hashrate_drop_threshold_pct": (0.0, 100.0),
     "recovery_min_input_voltage_mv": (3000.0, 6000.0),
     "recovery_min_hashrate_ratio": (0.05, 1.0),
+    "hypertune_noise_floor_pct": (0.0, 25.0),
+    "hypertune_efficiency_hashrate_tolerance_pct": (0.0, 25.0),
+    "hypertune_error_warning_pct": (0.0, 100.0),
+    "hypertune_temperature_guardband_c": (0.0, 50.0),
+    "hypertune_vr_temperature_guardband_c": (0.0, 50.0),
+    "hypertune_max_temperature_slope_c_per_min": (0.0, 100.0),
+    "hypertune_max_vr_temperature_slope_c_per_min": (0.0, 100.0),
 }
 _BOOLEAN_SETTINGS = {
     "enforce_safe_pairing",
@@ -449,6 +480,8 @@ _BOOLEAN_SETTINGS = {
     "flatline_detection_enabled",
     "crash_recovery_enabled",
     "recovery_safe_start_enabled",
+    "hypertune_enabled",
+    "hypertune_efficiency_enabled",
 }
 
 
@@ -462,7 +495,7 @@ def validate_global_settings(settings):
         set(_INTEGER_SETTINGS)
         | set(_FLOAT_SETTINGS)
         | _BOOLEAN_SETTINGS
-        | {"daily_reset_time", "autotune_goal"}
+        | {"daily_reset_time", "autotune_goal", "hypertune_cooling_profile"}
     )
     unknown = set(settings) - allowed
     if unknown:
@@ -518,6 +551,14 @@ def validate_global_settings(settings):
         if value not in {"best_hashrate", "efficiency", "sound"}:
             raise ValueError("autotune_goal must be best_hashrate, efficiency, or sound.")
         validated["autotune_goal"] = value
+
+    if "hypertune_cooling_profile" in settings:
+        value = str(settings["hypertune_cooling_profile"] or "").strip()
+        if not value or len(value) > 80 or not re.fullmatch(r"[A-Za-z0-9_. -]+", value):
+            raise ValueError(
+                "hypertune_cooling_profile must be 1-80 plain letters, numbers, spaces, '.', '_' or '-'."
+            )
+        validated["hypertune_cooling_profile"] = value
 
     return validated
 

@@ -123,6 +123,101 @@ class ApplyBestTests(unittest.TestCase):
 
         self.assertEqual(best["frequency_mhz"], 650)
 
+    def test_selector_prefers_repeated_profile_over_single_lucky_window(self):
+        with open(self.csv_path, "w", encoding="utf-8", newline="") as file:
+            writer = csv.DictWriter(file, fieldnames=autotune.CSV_FIELDS)
+            writer.writeheader()
+            for hashrate in (1190, 1200, 1210):
+                writer.writerow({
+                    "requested_frequency_mhz": 650,
+                    "requested_voltage_mv": 1150,
+                    "frequency_mhz": 649.5,
+                    "voltage_mv": 1148,
+                    "hashrate_median_ghs": hashrate,
+                    "hashrate_ghs": hashrate,
+                    "joules_per_th": 20,
+                    "error_pct": 0.1,
+                })
+            writer.writerow({
+                "requested_frequency_mhz": 700,
+                "requested_voltage_mv": 1200,
+                "frequency_mhz": 699.5,
+                "voltage_mv": 1198,
+                "hashrate_median_ghs": 1500,
+                "hashrate_ghs": 1500,
+                "joules_per_th": 22,
+                "error_pct": 0.1,
+            })
+
+        best = autotune._select_best_settings_from_metrics_csv(self.csv_path)
+
+        self.assertEqual(best["frequency_mhz"], 650)
+        self.assertEqual(best["visits"], 3)
+
+    def test_efficiency_selector_preserves_maximum_hashrate_floor(self):
+        with open(self.csv_path, "w", encoding="utf-8", newline="") as file:
+            writer = csv.DictWriter(file, fieldnames=autotune.CSV_FIELDS)
+            writer.writeheader()
+            for _ in range(2):
+                writer.writerow({
+                    "frequency_mhz": 650,
+                    "voltage_mv": 1150,
+                    "hashrate_ghs": 1200,
+                    "joules_per_th": 20,
+                    "error_pct": 0.1,
+                })
+                writer.writerow({
+                    "frequency_mhz": 500,
+                    "voltage_mv": 1050,
+                    "hashrate_ghs": 900,
+                    "joules_per_th": 12,
+                    "error_pct": 0.1,
+                })
+
+        best = autotune._select_best_settings_from_metrics_csv(
+            self.csv_path,
+            goal="efficiency",
+            efficiency_hashrate_tolerance_pct=0.5,
+        )
+
+        self.assertEqual(best["frequency_mhz"], 650)
+
+
+class ObservationSummaryTests(unittest.TestCase):
+    def test_summary_exposes_robust_hashrate_and_leading_slopes(self):
+        samples = []
+        for index, hashrate in enumerate((2000, 1990, 2010, 1980, 2020)):
+            samples.append({
+                "ts": index * 5,
+                "temp": 50 + index * 0.1,
+                "asic_temp": 50 + index * 0.1,
+                "vr_temp": 70 + index * 0.05,
+                "hash_rate": hashrate,
+                "power": 40 + index * 0.02,
+                "fan_speed": 100,
+                "fan_rpm": 7000,
+                "fan_auto": False,
+                "frequency": 1100,
+                "core_voltage": 1290,
+                "input_voltage_mv": 5000 - index,
+                "expected_hashrate": 2240,
+                "shares_accepted": index,
+                "shares_rejected": 0,
+                "error_pct": 0.01,
+                "domains": [500, 500, 500, 500],
+            })
+
+        summary = autotune._summarize_observation(samples)
+        evidence = autotune._build_tuning_observation(summary, 1100, 1290)
+
+        self.assertEqual(summary["median_hash_rate"], 2000)
+        self.assertGreater(summary["hashrate_mad"], 0)
+        self.assertAlmostEqual(summary["asic_temp_slope_c_per_min"], 1.2, places=3)
+        self.assertEqual(summary["min_input_voltage_mv"], 4996)
+        self.assertEqual(summary["accepted_delta"], 4)
+        self.assertEqual(evidence.point.frequency_mhz, 1100)
+        self.assertAlmostEqual(evidence.hash_yield_per_mhz, 2000 / 1100)
+
 
 class StopEventTests(unittest.TestCase):
     def tearDown(self):

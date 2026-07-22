@@ -29,6 +29,13 @@ from recovery import (
     recovery_paths,
     safe_telemetry_snapshot,
 )
+from hypertune import (
+    HypertuneController,
+    OperatingPoint,
+    OptimizerPolicy,
+    TrialRole,
+    TuningObservation,
+)
 
 # Load global configuration
 config = load_config()
@@ -46,6 +53,8 @@ _planned_restart_deadlines = {}
 _planned_restart_lock = threading.Lock()
 _active_recovery_trackers = {}
 _active_recovery_tracker_lock = threading.Lock()
+_active_hypertune_controllers = {}
+_active_hypertune_lock = threading.Lock()
 
 
 def _prune_inactive_workers_locked():
@@ -89,6 +98,15 @@ def is_autotuning_active():
 def is_apply_best_active():
     with _active_worker_lock:
         return _apply_best_active
+
+
+def get_hypertune_status():
+    """Return privacy-limited optimizer state for active miners."""
+    with _active_hypertune_lock:
+        return {
+            host: controller.status()
+            for host, controller in _active_hypertune_controllers.items()
+        }
 
 
 def _begin_apply_best():
@@ -213,6 +231,27 @@ CSV_FIELDS = [
     "vr_temp_c",
     "asic_temp_c",
     "board_temp_c",
+    "requested_frequency_mhz",
+    "requested_voltage_mv",
+    "hashrate_median_ghs",
+    "hashrate_p10_ghs",
+    "hashrate_mad_ghs",
+    "power_w",
+    "actual_frequency_mhz",
+    "actual_voltage_mv",
+    "expected_hashrate_ghs",
+    "hash_yield_per_mhz",
+    "asic_temp_slope_c_per_min",
+    "vr_temp_slope_c_per_min",
+    "power_slope_w_per_min",
+    "min_input_voltage_mv",
+    "fan_rpm",
+    "domain_spread_ratio",
+    "accepted_delta",
+    "rejected_delta",
+    "optimizer_phase",
+    "optimizer_role",
+    "environment_bucket",
 ]
 # ---- Outlier filtering for metrics CSV selection ----
 # These protect against bad telemetry rows (e.g., impossible PH/s readings).
@@ -315,6 +354,14 @@ def _metrics_csv_path(miner_name: str, miner_mac: str, logs_dir: str = DEFAULT_L
     return os.path.join(logs_dir, f"autotune_metrics-{safe_name}-{safe_mac}.csv")
 
 
+def _hypertune_state_path(
+    miner_name: str, miner_mac: str, logs_dir: str = DEFAULT_LOGS_DIR
+) -> str:
+    safe_name = _sanitize_name_for_filename(miner_name)
+    safe_mac = _sanitize_mac_for_filename(miner_mac) if miner_mac else "unknown-mac"
+    return os.path.join(logs_dir, f"hypertune-state-{safe_name}-{safe_mac}.json")
+
+
 def _find_metrics_csv_for_mac(miner_mac: str, logs_dir: str = DEFAULT_LOGS_DIR):
     """Find the current metrics CSV for a miner by MAC (handles nickname changes).
 
@@ -370,9 +417,18 @@ def _load_metrics_candidates(
     with open(csv_path, "r", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:
-            freq = _coerce_float(row.get("frequency_mhz"))
-            volt = _coerce_float(row.get("voltage_mv"))
-            h = _coerce_float(row.get("hashrate_ghs"))
+            # New logs keep requested and actual values separately. Re-applying an
+            # actual PLL/VCORE reading as though it were a request can select a
+            # different physical point, so requested settings win when available.
+            freq = _coerce_float(row.get("requested_frequency_mhz"))
+            if freq is None:
+                freq = _coerce_float(row.get("frequency_mhz"))
+            volt = _coerce_float(row.get("requested_voltage_mv"))
+            if volt is None:
+                volt = _coerce_float(row.get("voltage_mv"))
+            h = _coerce_float(row.get("hashrate_median_ghs"))
+            if h is None:
+                h = _coerce_float(row.get("hashrate_ghs"))
             if not freq or not volt or not h:
                 continue
 
@@ -508,7 +564,68 @@ def _metrics_result(best):
         "fan_speed_pct": float(best["fan"]) if best["fan"] != float("inf") else float("nan"),
         "rounded_hash": int(best["rounded_hash"]),
         "rounded_eff": float(best["rounded_eff"]) if best["rounded_eff"] != float("inf") else float("nan"),
+        "visits": int(best.get("visits", 1)),
+        "p10_hashrate_ghs": float(best.get("p10_hash", best["hash"])),
+        "hashrate_mad_ghs": float(best.get("hash_mad", 0.0)),
     }
+
+
+def _aggregate_metrics_candidates(candidates):
+    """Aggregate repeat visits so one lucky window cannot become the champion."""
+    groups = {}
+    for candidate in candidates:
+        key = (int(round(candidate["freq"])), int(round(candidate["volt"])))
+        groups.setdefault(key, []).append(candidate)
+
+    aggregated = []
+    for (frequency, voltage), rows in groups.items():
+        hashes = [row["hash"] for row in rows]
+        finite_efficiencies = [
+            row["joules"]
+            for row in rows
+            if row["joules"] not in (None, float("inf"))
+        ]
+        finite_errors = [
+            row["error"]
+            for row in rows
+            if row["error"] not in (None, float("inf"))
+        ]
+        finite_fans = [
+            row["fan"]
+            for row in rows
+            if row["fan"] not in (None, float("inf"))
+        ]
+        robust_hash = statistics.median(hashes)
+        efficiency = (
+            statistics.median(finite_efficiencies)
+            if finite_efficiencies
+            else float("inf")
+        )
+        error = (
+            _percentile(finite_errors, 0.90)
+            if finite_errors
+            else float("inf")
+        )
+        fan = statistics.median(finite_fans) if finite_fans else float("inf")
+        aggregated.append({
+            **rows[0],
+            "freq": frequency,
+            "volt": voltage,
+            "hash": robust_hash,
+            "joules": efficiency,
+            "error": error,
+            "fan": fan,
+            "rounded_hash": int(_round_half_up(robust_hash / 10.0, 0) * 10),
+            "rounded_eff": (
+                _round_half_up(efficiency, 2)
+                if efficiency != float("inf")
+                else float("inf")
+            ),
+            "visits": len(rows),
+            "p10_hash": _percentile(hashes, 0.10) or robust_hash,
+            "hash_mad": _mad(hashes),
+        })
+    return aggregated
 
 
 def _select_best_settings_from_metrics_csv(
@@ -522,6 +639,8 @@ def _select_best_settings_from_metrics_csv(
     max_watts=None,
     max_vr_temp=None,
     max_error_pct=None,
+    efficiency_hashrate_tolerance_pct=0.5,
+    min_profile_visits=2,
 ):
     """Select best historical settings from a miner's metrics CSV.
 
@@ -542,19 +661,56 @@ def _select_best_settings_from_metrics_csv(
             max_vr_temp,
             max_error_pct,
         )
+        candidates = _aggregate_metrics_candidates(candidates)
         if not candidates:
             return None
+        try:
+            required_visits = max(1, int(min_profile_visits))
+        except (TypeError, ValueError):
+            required_visits = 2
+        repeated = [
+            candidate
+            for candidate in candidates
+            if candidate.get("visits", 0) >= required_visits
+        ]
+        if repeated:
+            candidates = repeated
 
         goal = (goal or "best_hashrate").strip().lower()
         if goal not in ("best_hashrate", "efficiency", "sound"):
             goal = "best_hashrate"
 
         if goal == "efficiency":
-            candidates.sort(key=lambda r: (r["rounded_eff"], -r["rounded_hash"], r["error"]))
+            best_hash = max(candidate["hash"] for candidate in candidates)
+            try:
+                tolerance_pct = max(0.0, float(efficiency_hashrate_tolerance_pct))
+            except (TypeError, ValueError):
+                tolerance_pct = 0.5
+            floor = best_hash * (1.0 - tolerance_pct / 100.0)
+            noninferior = [
+                candidate for candidate in candidates if candidate["hash"] >= floor
+            ]
+            candidates = noninferior or candidates
+            candidates.sort(
+                key=lambda r: (
+                    r["rounded_eff"],
+                    -r["p10_hash"],
+                    r["error"],
+                    -r["visits"],
+                )
+            )
         elif goal == "sound":
-            candidates.sort(key=lambda r: (r["fan"], -r["rounded_hash"], r["rounded_eff"], r["error"]))
+            candidates.sort(key=lambda r: (r["fan"], -r["rounded_hash"], r["rounded_eff"], r["error"], -r["visits"]))
         else:
-            candidates.sort(key=lambda r: (-r["rounded_hash"], r["rounded_eff"], r["error"]))
+            candidates.sort(
+                key=lambda r: (
+                    -r["rounded_hash"],
+                    -r["p10_hash"],
+                    r["rounded_eff"],
+                    r["error"],
+                    -r["visits"],
+                )
+            )
 
         return _metrics_result(candidates[0])
     except Exception:
@@ -1036,6 +1192,50 @@ def _find_upper_tier_freq(freq, tier_list):
     upper = [f for f in freqs if f > freq]
     return min(upper) if upper else freqs[-1]
 
+
+def _percentile(values, fraction):
+    usable = sorted(
+        value
+        for value in (_coerce_float(item) for item in values)
+        if value is not None
+    )
+    if not usable:
+        return None
+    if len(usable) == 1:
+        return usable[0]
+    position = (len(usable) - 1) * max(0.0, min(1.0, float(fraction)))
+    lower = int(math.floor(position))
+    upper = int(math.ceil(position))
+    if lower == upper:
+        return usable[lower]
+    weight = position - lower
+    return usable[lower] + (usable[upper] - usable[lower]) * weight
+
+
+def _linear_slope_per_min(samples, value_key):
+    """Least-squares slope using sample timestamps, expressed per minute."""
+    points = []
+    for sample in samples:
+        timestamp = _coerce_float(sample.get("ts"))
+        value = _coerce_float(sample.get(value_key))
+        if timestamp is not None and value is not None:
+            points.append((timestamp, value))
+    if len(points) < 2:
+        return None
+    origin = points[0][0]
+    xs = [timestamp - origin for timestamp, _ in points]
+    ys = [value for _, value in points]
+    mean_x = sum(xs) / len(xs)
+    mean_y = sum(ys) / len(ys)
+    denominator = sum((x - mean_x) ** 2 for x in xs)
+    if denominator <= 0:
+        return None
+    slope_per_second = sum(
+        (x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)
+    ) / denominator
+    return slope_per_second * 60.0
+
+
 def _summarize_observation(samples):
     """
     Summarize an observation window of samples.
@@ -1070,10 +1270,32 @@ def _summarize_observation(samples):
     avg_board_temp = (sum(board_vals) / len(board_vals)) if board_vals else None
 
     avg_fan_speed = (sum(fan_vals) / len(fan_vals)) if fan_vals else None
+    fan_rpm_vals = [
+        s.get("fan_rpm") for s in samples if s.get("fan_rpm") is not None
+    ]
+    avg_fan_rpm = (
+        sum(fan_rpm_vals) / len(fan_rpm_vals) if fan_rpm_vals else None
+    )
+    fan_auto_vals = [
+        bool(s.get("fan_auto")) for s in samples if s.get("fan_auto") is not None
+    ]
+    fan_auto = (
+        sum(1 for value in fan_auto_vals if value) >= (len(fan_auto_vals) / 2)
+        if fan_auto_vals
+        else None
+    )
+
+    hash_vals = [
+        s.get("hash_rate") for s in samples if s.get("hash_rate") is not None
+    ]
+    median_hash_rate = statistics.median(hash_vals) if hash_vals else avg_hash_rate
+    p10_hash_rate = _percentile(hash_vals, 0.10)
+    hashrate_mad = _mad(hash_vals) if hash_vals else 0.0
 
     # Average per-domain hashrate (best-effort, from hashrateMonitor.asics[0].domains)
     domains_lists = [s.get("domains") for s in samples if isinstance(s.get("domains"), list) and s.get("domains")]
     avg_domains = None
+    domain_spread_ratio = None
     if domains_lists:
         max_len = max(len(d) for d in domains_lists)
         sums = [0.0] * max_len
@@ -1087,6 +1309,11 @@ def _summarize_observation(samples):
                 sums[i] += fv
                 counts[i] += 1
         avg_domains = [(sums[i] / counts[i]) if counts[i] else None for i in range(max_len)]
+        valid_domains = [value for value in avg_domains if value is not None]
+        if valid_domains and max(valid_domains) > 0:
+            domain_spread_ratio = (
+                max(valid_domains) - min(valid_domains)
+            ) / max(valid_domains)
 
     # Efficiency: Joules per TeraHash (J/TH)
     avg_j_per_th = None
@@ -1142,6 +1369,20 @@ def _summarize_observation(samples):
     volts = [s.get("core_voltage") for s in samples if s.get("core_voltage") is not None]
     avg_frequency = (sum(freqs) / len(freqs)) if freqs else None
     avg_voltage = (sum(volts) / len(volts)) if volts else None
+    expected_values = [
+        s.get("expected_hashrate")
+        for s in samples
+        if s.get("expected_hashrate") is not None
+    ]
+    avg_expected_hashrate = (
+        sum(expected_values) / len(expected_values) if expected_values else None
+    )
+    input_values = [
+        s.get("input_voltage_mv")
+        for s in samples
+        if s.get("input_voltage_mv") is not None
+    ]
+    min_input_voltage = min(input_values) if input_values else None
 
     # Error percent for window (prefer miner-reported errorPercentage if present)
     err_pct_samples = [s.get("error_pct") for s in samples if s.get("error_pct") is not None]
@@ -1158,16 +1399,80 @@ def _summarize_observation(samples):
         "avg_asic_temp": avg_asic_temp,
         "avg_board_temp": avg_board_temp,
         "avg_hash_rate": avg_hash_rate,
+        "median_hash_rate": median_hash_rate,
+        "p10_hash_rate": p10_hash_rate if p10_hash_rate is not None else median_hash_rate,
+        "hashrate_mad": hashrate_mad,
         "avg_power": avg_power,
         "avg_fan_speed": avg_fan_speed,
+        "avg_fan_rpm": avg_fan_rpm,
+        "fan_auto": fan_auto,
         "avg_domains": avg_domains,
+        "domain_spread_ratio": domain_spread_ratio,
         "avg_j_per_th": avg_j_per_th,
         "err_rate": err_rate,
         "err_pct": err_pct,
         "avg_frequency": avg_frequency,
         "avg_voltage": avg_voltage,
+        "avg_expected_hashrate": avg_expected_hashrate,
+        "min_input_voltage_mv": min_input_voltage,
+        "accepted_delta": delta_acc if n >= 2 else None,
+        "rejected_delta": delta_rej if n >= 2 else None,
+        "asic_temp_slope_c_per_min": _linear_slope_per_min(samples, "asic_temp"),
+        "vr_temp_slope_c_per_min": _linear_slope_per_min(samples, "vr_temp"),
+        "power_slope_w_per_min": _linear_slope_per_min(samples, "power"),
 
     }
+
+
+def _build_tuning_observation(stats, requested_frequency, requested_voltage):
+    """Translate one completed telemetry window into optimizer evidence."""
+    mean_hash = _coerce_float(stats.get("avg_hash_rate"))
+    median_hash = _coerce_float(stats.get("median_hash_rate"))
+    p10_hash = _coerce_float(stats.get("p10_hash_rate"))
+    hash_mad = _coerce_float(stats.get("hashrate_mad"))
+    actual_frequency = _coerce_float(stats.get("avg_frequency"))
+    actual_voltage = _coerce_float(stats.get("avg_voltage"))
+    valid = all(
+        value is not None and value >= 0
+        for value in (
+            mean_hash,
+            median_hash,
+            p10_hash,
+            hash_mad,
+            actual_frequency,
+            actual_voltage,
+        )
+    )
+    return TuningObservation(
+        point=OperatingPoint(int(requested_frequency), int(requested_voltage)),
+        mean_hashrate_ghs=mean_hash or 0.0,
+        median_hashrate_ghs=median_hash or 0.0,
+        p10_hashrate_ghs=p10_hash or 0.0,
+        hashrate_mad_ghs=hash_mad or 0.0,
+        actual_frequency_mhz=actual_frequency or 0.0,
+        actual_voltage_mv=actual_voltage or 0.0,
+        expected_hashrate_ghs=_coerce_float(stats.get("avg_expected_hashrate")),
+        error_pct=_coerce_float(stats.get("err_pct")),
+        power_w=_coerce_float(stats.get("avg_power")),
+        joules_per_th=_coerce_float(stats.get("avg_j_per_th")),
+        asic_temp_c=_coerce_float(stats.get("avg_asic_temp")),
+        vr_temp_c=_coerce_float(stats.get("avg_vr_temp")),
+        asic_temp_slope_c_per_min=_coerce_float(
+            stats.get("asic_temp_slope_c_per_min")
+        ),
+        vr_temp_slope_c_per_min=_coerce_float(
+            stats.get("vr_temp_slope_c_per_min")
+        ),
+        power_slope_w_per_min=_coerce_float(stats.get("power_slope_w_per_min")),
+        min_input_voltage_mv=_coerce_float(stats.get("min_input_voltage_mv")),
+        fan_speed_pct=_coerce_float(stats.get("avg_fan_speed")),
+        fan_rpm=_coerce_float(stats.get("avg_fan_rpm")),
+        fan_auto=stats.get("fan_auto"),
+        domain_spread_ratio=_coerce_float(stats.get("domain_spread_ratio")),
+        accepted_delta=_coerce_int(stats.get("accepted_delta")),
+        rejected_delta=_coerce_int(stats.get("rejected_delta")),
+        valid=valid,
+    )
 
 def _limiting_safety_measure(
     avg_temp: float,
@@ -1453,6 +1758,44 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     except (TypeError, ValueError):
         max_vr_temp = float("inf")
 
+    try:
+        configured_max_error_pct = float(
+            configured_miner.get("max_error_pct", DEFAULT_MAX_ERROR_PCT)
+        )
+    except (TypeError, ValueError):
+        configured_max_error_pct = DEFAULT_MAX_ERROR_PCT
+    if not math.isfinite(configured_max_error_pct) or configured_max_error_pct < 0:
+        configured_max_error_pct = DEFAULT_MAX_ERROR_PCT
+
+    optimizer = HypertuneController(
+        OptimizerPolicy.from_config(config),
+        min_frequency=min_freq,
+        max_frequency=max_freq,
+        min_voltage=min_volt,
+        max_voltage=max_volt,
+        max_temperature=max_temp,
+        max_power=max_watts,
+        max_vr_temperature=(None if max_vr_temp == float("inf") else max_vr_temp),
+        max_error_pct=configured_max_error_pct,
+        initial_point=OperatingPoint(
+            int(current_frequency), int(current_voltage)
+        ),
+        store_path=_hypertune_state_path(
+            bitaxe_name or configured_miner.get("nickname") or "miner",
+            normalized_mac,
+            logs_dir,
+        ),
+        voltage_floor_by_frequency=[
+            (tier["frequency_(mhz)"], tier["voltage"])
+            for tier in tier_list
+            if "frequency_(mhz)" in tier and "voltage" in tier
+        ],
+        context={
+            "cooling_profile": config.get("hypertune_cooling_profile", "default"),
+            "asic_type": bitaxe_type,
+        },
+    )
+
     voltage_range = max_volt - min_volt
 
     applied_ok, applied_settings = apply_system_settings(bitaxe_ip, current_voltage, current_frequency)
@@ -1467,6 +1810,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 _active_recovery_trackers.pop(bitaxe_ip, None)
         _unregister_worker(stop_event)
         return
+    with _active_hypertune_lock:
+        _active_hypertune_controllers[bitaxe_ip] = optimizer
 
     # ---- Settling + observation window ----
     last_setting_change_time = time.time()
@@ -1512,6 +1857,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 config = load_config()
                 last_config_refresh = now
                 recovery_tracker.update_policy(RecoveryPolicy.from_config(config))
+                optimizer.update_policy(OptimizerPolicy.from_config(config))
             recovery_tracker.refresh(now)
             can_optimize_now = (
                 recovery_tracker.can_optimize(now)
@@ -1574,6 +1920,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     error_recovery_target = None
                     error_recovery_frequency_steps = 0
                     freq_increase_consecutive_sets = 0
+                    optimizer.reset(
+                        OperatingPoint(int(current_frequency), int(current_voltage)),
+                        "API outage invalidated champion/challenger references",
+                    )
                     append_recovery_event(
                         recovery_tracker.event_path,
                         {
@@ -1599,6 +1949,11 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
 
             pre_reconnect_frequency = current_frequency
             pre_reconnect_voltage = current_voltage
+            optimizer.update_context(
+                firmware_version=info.get("version") or info.get("axeOSVersion"),
+                board_version=info.get("boardVersion"),
+                asic_model=info.get("ASICModel") or info.get("asicModel"),
+            )
             reconnect_status = recovery_tracker.note_api_success(info, now)
             planned_reboot = (
                 reconnect_status.rebooted
@@ -1615,6 +1970,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 error_recovery_target = None
                 error_recovery_frequency_steps = 0
                 freq_increase_consecutive_sets = 0
+                optimizer.reset(
+                    OperatingPoint(int(current_frequency), int(current_voltage)),
+                    "reconnect invalidated champion/challenger references",
+                )
                 last_setting_change_time = now
 
                 reported_frequency = _coerce_int(info.get("frequency"))
@@ -1829,6 +2188,11 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 error_recovery_target = None
                 error_recovery_frequency_steps = 0
                 freq_increase_consecutive_sets = 0
+                optimizer.reset(
+                    OperatingPoint(int(current_frequency), int(current_voltage)),
+                    "crash recovery returned the miner to its safe profile",
+                    preserve_profiles=False,
+                )
                 if recovered_info:
                     recovery_tracker.note_api_success(recovered_info)
                 stop_event.wait(SAMPLE_INTERVAL)
@@ -1920,14 +2284,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             freq_read = _coerce_float(info.get("actualFrequency", None))
             if freq_read is None:
                 freq_read = _coerce_float(info.get("frequency", None))
-            if freq_read is None:
-                freq_read = float(current_frequency)
 
             core_volt_read = _coerce_float(info.get("coreVoltageActual", None))
             if core_volt_read is None:
                 core_volt_read = _coerce_float(info.get("coreVoltage", None))
-            if core_volt_read is None:
-                core_volt_read = float(current_voltage)
 
             error_pct = _coerce_float(info.get("errorPercentage", None))
             if error_pct is None:
@@ -1965,6 +2325,15 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             )
             fan_rpm_read = _coerce_float(info.get("fanrpm"))
             fan_command_read = _coerce_float(info.get("fanspeed"))
+            fan_auto_raw = info.get("autofanspeed")
+            fan_auto_read = None
+            if fan_auto_raw not in (None, ""):
+                if isinstance(fan_auto_raw, bool):
+                    fan_auto_read = fan_auto_raw
+                else:
+                    fan_auto_number = _coerce_int(fan_auto_raw)
+                    if fan_auto_number is not None:
+                        fan_auto_read = bool(fan_auto_number)
             fan_stall_warning = (
                 fan_rpm_read is not None
                 and fan_rpm_read <= 0
@@ -2067,6 +2436,12 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     log_callback(applied_settings, "info" if applied_ok else "error")
                     if applied_ok:
                         current_voltage, current_frequency = new_voltage, new_frequency
+                        optimizer.reset(
+                            OperatingPoint(
+                                int(current_frequency), int(current_voltage)
+                            ),
+                            "instantaneous safety governor changed the operating point",
+                        )
                     # Reset settle/observation only when something actually changed;
                     # holding at the minimum must not starve the observation window.
                     last_setting_change_time = time.time()
@@ -2093,6 +2468,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 "hash_rate": float(hash_rate),
                 "power": float(power_consumption),
                 "fan_speed": float(fan_speed) if fan_speed is not None else None,
+                "fan_rpm": float(fan_rpm_read) if fan_rpm_read is not None else None,
+                "fan_auto": fan_auto_read,
                 "domains": domains if isinstance(domains, list) else None,
                 "shares_accepted": shares_accepted,
                 "shares_rejected": shares_rejected,
@@ -2101,6 +2478,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 "frequency": float(freq_read) if freq_read is not None else None,
                 "core_voltage": float(core_volt_read) if core_volt_read is not None else None,
                 "error_pct": float(error_pct) if error_pct is not None else None,
+                "expected_hashrate": _coerce_float(info.get("expectedHashrate")),
+                "input_voltage_mv": input_voltage_read,
             })
 
             if len(observation_samples) < required_samples:
@@ -2123,6 +2502,15 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             err_pct_win = stats.get("err_pct", None)
             avg_frequency = stats.get("avg_frequency", None) or current_frequency
             avg_voltage = stats.get("avg_voltage", None) or current_voltage
+            tuning_observation = _build_tuning_observation(
+                stats, current_frequency, current_voltage
+            )
+            if (
+                int(current_frequency) == int(recovery_frequency)
+                and int(current_voltage) == int(recovery_voltage)
+            ):
+                optimizer.note_environment_baseline(tuning_observation)
+            optimizer_status = optimizer.status()
 
             # Track peak hashrate seen so far (window averages)
             if avg_hash_rate > peak_hash_rate:
@@ -2147,6 +2535,27 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     "vr_temp_c": round(float(avg_vr_temp), 3) if avg_vr_temp is not None else "",
                     "asic_temp_c": round(float(avg_asic_temp), 3) if avg_asic_temp is not None else "",
                     "board_temp_c": round(float(avg_board_temp), 3) if avg_board_temp is not None else "",
+                    "requested_frequency_mhz": int(current_frequency),
+                    "requested_voltage_mv": int(current_voltage),
+                    "hashrate_median_ghs": round(tuning_observation.median_hashrate_ghs, 6),
+                    "hashrate_p10_ghs": round(tuning_observation.p10_hashrate_ghs, 6),
+                    "hashrate_mad_ghs": round(tuning_observation.hashrate_mad_ghs, 6),
+                    "power_w": round(float(avg_power), 6) if avg_power is not None else "",
+                    "actual_frequency_mhz": round(tuning_observation.actual_frequency_mhz, 6),
+                    "actual_voltage_mv": round(tuning_observation.actual_voltage_mv, 6),
+                    "expected_hashrate_ghs": round(tuning_observation.expected_hashrate_ghs, 6) if tuning_observation.expected_hashrate_ghs is not None else "",
+                    "hash_yield_per_mhz": round(tuning_observation.hash_yield_per_mhz, 9) if tuning_observation.hash_yield_per_mhz is not None else "",
+                    "asic_temp_slope_c_per_min": round(tuning_observation.asic_temp_slope_c_per_min, 6) if tuning_observation.asic_temp_slope_c_per_min is not None else "",
+                    "vr_temp_slope_c_per_min": round(tuning_observation.vr_temp_slope_c_per_min, 6) if tuning_observation.vr_temp_slope_c_per_min is not None else "",
+                    "power_slope_w_per_min": round(tuning_observation.power_slope_w_per_min, 6) if tuning_observation.power_slope_w_per_min is not None else "",
+                    "min_input_voltage_mv": round(tuning_observation.min_input_voltage_mv, 3) if tuning_observation.min_input_voltage_mv is not None else "",
+                    "fan_rpm": round(tuning_observation.fan_rpm, 3) if tuning_observation.fan_rpm is not None else "",
+                    "domain_spread_ratio": round(tuning_observation.domain_spread_ratio, 6) if tuning_observation.domain_spread_ratio is not None else "",
+                    "accepted_delta": tuning_observation.accepted_delta if tuning_observation.accepted_delta is not None else "",
+                    "rejected_delta": tuning_observation.rejected_delta if tuning_observation.rejected_delta is not None else "",
+                    "optimizer_phase": optimizer_status["phase"],
+                    "optimizer_role": optimizer_status["role"],
+                    "environment_bucket": optimizer_status["environment_bucket"],
                 },
             )
 
@@ -2217,6 +2626,13 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                 error_recovery_mode = False
                                 error_recovery_target = None
                                 freq_increase_consecutive_sets = 0
+                                optimizer.reset(
+                                    OperatingPoint(
+                                        int(current_frequency), int(current_voltage)
+                                    ),
+                                    "legacy flatline recovery changed the operating profile",
+                                    preserve_profiles=False,
+                                )
                                 restart_msg = restart_bitaxe(bitaxe_ip)
                                 restart_ok = "Error" not in restart_msg
                                 log_callback(restart_msg, "warning" if restart_ok else "error")
@@ -2431,6 +2847,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
 
             if (
                 can_optimize_now
+                and (not optimizer.policy.enabled)
                 and (not undervolt_mode)
                 and (not error_recovery_mode)
                 and peak_hash_rate > 0
@@ -2455,6 +2872,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             # ---- Decide next adjustment (based on observation averages) ----
             new_voltage, new_frequency = current_voltage, current_frequency
             decision_note = None
+            optimizer_managed_change = False
             # True when the undervolt-recovery ladder itself lowers frequency, so
             # the "reduced frequency -> exit undervolt mode" rule below doesn't
             # cancel the ladder after its first step.
@@ -2575,6 +2993,33 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                             f"{remaining}s. Holding the verified safe profile."
                         )
 
+                elif (
+                    optimizer.policy.enabled
+                    and optimizer.role == TrialRole.CHALLENGER
+                    and can_optimize_now
+                    and current_frequency >= min_freq
+                ):
+                    # A-B-A already has a safer response for a bad challenger:
+                    # return directly to the known champion. Do that before the
+                    # generic error ladder can walk through unqualified intermediate
+                    # clocks and discard the trial's useful rejection evidence.
+                    optimizer_decision = optimizer.observe(
+                        tuning_observation,
+                        can_optimize=True,
+                        runtime_max_frequency=effective_max_frequency,
+                        target_hashrate_cap=user_target,
+                    )
+                    decision_note = (
+                        f"{bitaxe_ip} -> Hypertune "
+                        f"[{optimizer_decision.phase.value}/"
+                        f"{optimizer_decision.role.value}]: "
+                        f"{optimizer_decision.reason}"
+                    )
+                    if optimizer_decision.point is not None:
+                        new_frequency = optimizer_decision.point.frequency_mhz
+                        new_voltage = optimizer_decision.point.voltage_mv
+                        optimizer_managed_change = True
+
                 elif error_recovery_mode and err_pct_win is not None and error_recovery_target is not None and err_pct_win > error_recovery_target:
                     # High errors have several possible causes. Back off clock
                     # first. Add VCORE only after at least one clock rollback and
@@ -2639,6 +3084,32 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         )
 
                 elif (
+                    optimizer.policy.enabled
+                    and (not error_recovery_mode)
+                    and can_optimize_now
+                    and current_frequency >= min_freq
+                ):
+                    optimizer_decision = optimizer.observe(
+                        tuning_observation,
+                        can_optimize=True,
+                        runtime_max_frequency=effective_max_frequency,
+                        # A configured target is an optional ceiling. Firmware or
+                        # tier estimates are diagnostics, never a demand that keeps
+                        # pushing after marginal hashrate turns negative.
+                        target_hashrate_cap=user_target,
+                    )
+                    decision_note = (
+                        f"{bitaxe_ip} -> Hypertune "
+                        f"[{optimizer_decision.phase.value}/"
+                        f"{optimizer_decision.role.value}]: "
+                        f"{optimizer_decision.reason}"
+                    )
+                    if optimizer_decision.point is not None:
+                        new_frequency = optimizer_decision.point.frequency_mhz
+                        new_voltage = optimizer_decision.point.voltage_mv
+                        optimizer_managed_change = True
+
+                elif (
                     (not error_recovery_mode)
                     and can_optimize_now
                     and avg_temp < (max_temp - max(2.0, temp_tolerance))
@@ -2654,7 +3125,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     and input_voltage_mv(info) is not None
                     and input_voltage_mv(info) >= recovery_tracker.policy.min_input_voltage_mv
                     and avg_fan_speed is not None
-                    and avg_fan_speed < 90.0
+                    and (
+                        current_frequency < min_freq
+                        or avg_fan_speed < 90.0
+                    )
                     and (
                         current_frequency < min_freq
                         or avg_hash_rate < target_hashrate
@@ -2841,8 +3315,22 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 if applied_ok:
                     current_voltage, current_frequency = int(new_voltage), int(new_frequency)
                     last_setting_change_time = time.time()
+                    if not optimizer_managed_change:
+                        optimizer.reset(
+                            OperatingPoint(
+                                int(current_frequency), int(current_voltage)
+                            ),
+                            "safety/recovery/startup logic changed the operating point",
+                        )
                     if error_recovery_mode and current_frequency < old_freq:
                         error_recovery_frequency_steps += 1
+                elif optimizer_managed_change:
+                    optimizer.reset(
+                        OperatingPoint(
+                            int(current_frequency), int(current_voltage)
+                        ),
+                        "optimizer setting write failed; trial evidence discarded",
+                    )
 
                 # Track consecutive frequency increases for hashrate-drop detection
                 if current_frequency > old_freq:
@@ -2873,6 +3361,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     with _active_recovery_tracker_lock:
         if _active_recovery_trackers.get(bitaxe_ip) is recovery_tracker:
             _active_recovery_trackers.pop(bitaxe_ip, None)
+    with _active_hypertune_lock:
+        if _active_hypertune_controllers.get(bitaxe_ip) is optimizer:
+            _active_hypertune_controllers.pop(bitaxe_ip, None)
     _unregister_worker(stop_event)
     log_callback(f"{bitaxe_ip} -> Autotuning stopped.", "warning")
 
@@ -2927,6 +3418,10 @@ def _apply_best_settings_for_all(log_callback=None):
             max_watts=m.get("max_watts"),
             max_vr_temp=m.get("max_vr_temp"),
             max_error_pct=m.get("max_error_pct", DEFAULT_MAX_ERROR_PCT),
+            efficiency_hashrate_tolerance_pct=cfg.get(
+                "hypertune_efficiency_hashrate_tolerance_pct", 0.0
+            ),
+            min_profile_visits=cfg.get("hypertune_challenger_confirmations", 2),
         )
 
         if not best:

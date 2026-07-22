@@ -610,6 +610,64 @@ Default policy values are documented in `README.md` and `config.example.json`.
 Future sessions should inspect those files and current `config.json`, because policy
 values can be changed without altering this historical report.
 
+## Implementation follow-up: reversible hypertuning
+
+The noise-aware hypertuning recommendations were implemented later on July 21, 2026,
+on top of recovery baseline commit `e68851b`. The implementation was developed and
+tested without applying settings to the live miner.
+
+The new optimizer is isolated in `hypertune.py`; it consumes completed telemetry
+windows and emits optional operating-point requests, but performs no device/network
+I/O itself. `autotune.py` remains the integration layer, and the fast recovery and
+safety paths remain authoritative.
+
+Implemented behavior:
+
+- Reversible A-B-A champion/challenger/return trials to control for drift.
+- Repeated independent challenger wins before promotion.
+- Robust median, p10, median-absolute-deviation, and noise-floor comparisons.
+- Coarse-to-fine upward frequency search, followed by a deliberate lower-frequency
+  neighbor test when marginal throughput is exhausted.
+- Verification that firmware-reported frequency/VCORE changed; missing critical
+  operating, thermal, power, input-voltage, or fan telemetry pauses exploration.
+- The per-miner hashrate setting now acts as an optional cap, not a demand. Tier and
+  expected hashrates remain diagnostic values.
+- Small voltage probes only after the frequency frontier is bracketed and only when
+  error/yield evidence, input power, thermal/VR slopes, power headroom, and cooling
+  reserve support a timing-margin hypothesis. A 100% fan blocks voltage increases,
+  but not frequency-only characterization.
+- Safe-tier voltage floors are honored only when safe pairing is enabled and can
+  never exceed the configured voltage ceiling.
+- Multi-window maximum-TH qualification followed by voltage-first, then
+  frequency-based efficiency descent under an anchored maximum-hashrate floor.
+- Environment buckets derived from the recovery-profile ASIC temperature, with a
+  user cooling-profile label and firmware/board/ASIC context in the persisted record.
+- Atomic, advisory qualified-profile persistence. Missing, corrupt, full, or
+  unwritable history storage cannot stop mining, recovery, or in-memory optimization.
+- Recovery, API outages/reconnects, safety changes, and failed setting writes discard
+  stale A-B-A evidence and restart local characterization safely.
+- Extended CSV evidence and robust historical Apply Best aggregation that favors
+  repeatedly visited profiles over one lucky observation.
+- Live optimizer status in the web dashboard and `GET /api/autotune/status`.
+- Validated settings in both UIs; the desktop global-settings dialog is scrollable.
+- A conservative 180-second evidence-window default for new installs. Existing
+  configuration values are retained during migration.
+
+Important remaining evidence limits:
+
+- Temperature buckets use the recovery-point ASIC temperature as an environment
+  proxy because no intake/ambient sensor is available. They are not literal room
+  temperature.
+- Qualified records are retained for inspection and future learning but are not
+  blindly re-applied or used to skip safe startup. This is intentional until a
+  persisted profile has stronger hot-ambient, firmware-compatible validation.
+- The default three final qualification windows are a screening/short qualification,
+  not proof of all-season or multi-hour stability. Operators should require longer
+  real-world fault-free mining before treating an extreme profile as durable.
+- Accepted/rejected deltas, actual frequency/VCORE, thermal slopes, and domain spread
+  are recorded and used as quality/safety evidence, but pool/network randomness can
+  never be eliminated by a local controller.
+
 ## Uncertainties and evidence limits
 
 - No synchronized telemetry from an actual summer crash was available.

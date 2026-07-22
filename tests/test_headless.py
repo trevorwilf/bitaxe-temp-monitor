@@ -78,6 +78,24 @@ class HeadlessApiTests(unittest.TestCase):
         self.assertEqual(updated["voltage_step"], 20)
         self.assertEqual(len(updated["miners"]), 1)
 
+    @mock.patch("headless.get_hypertune_status")
+    @mock.patch("headless.is_autotuning_active", return_value=True)
+    def test_autotune_status_exposes_optimizer_state(self, _active, status):
+        status.return_value = {
+            "192.168.1.42": {
+                "phase": "maximize",
+                "role": "challenger",
+                "champion": {"frequency_mhz": 1000, "voltage_mv": 1200},
+            }
+        }
+
+        response = self.client.get("/api/autotune/status")
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload["active"])
+        self.assertEqual(payload["miners"]["192.168.1.42"]["phase"], "maximize")
+
     def test_read_only_or_unknown_setting_is_rejected(self):
         response = self.client.post("/api/settings", json={"logs_dir": "C:/Windows"})
         self.assertEqual(response.status_code, 400)

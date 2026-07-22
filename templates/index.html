@@ -47,7 +47,7 @@
                     <th scope="col" class="px-6 py-3">VR Temp</th>
                     <th scope="col" class="px-6 py-3">Hash Rate</th>
                     <th scope="col" class="px-6 py-3">Watts</th>
-                    <th scope="col" class="px-6 py-3">Target</th>
+                    <th scope="col" class="px-6 py-3">Hash Cap</th>
                 </tr>
             </thead>
             <tbody>
@@ -70,6 +70,30 @@
     <div class="flex justify-center gap-4 mb-4">
         <button id="start-autotuner-btn" onclick="startAutotuning()" class="btn bg-green-500 hover:bg-green-600">Start Autotuner</button>
         <button id="stop-autotuner-btn" onclick="stopAutotuning()" class="btn bg-red-500 hover:bg-red-600">Stop Autotuner</button>
+    </div>
+
+    <!-- Live Optimizer State -->
+    <div class="overflow-x-auto shadow-md rounded-lg mb-4">
+        <div class="bg-gray-800 px-4 py-3 border-b border-gray-700">
+            <h2 class="text-lg font-semibold text-amber-300">Live Hypertuning State</h2>
+            <p class="text-xs text-gray-400">The recovery governor remains authoritative; this shows the reversible search running below it.</p>
+        </div>
+        <table id="hypertune-table">
+            <thead class="bg-gray-700 text-xs uppercase text-gray-300">
+                <tr>
+                    <th>Miner</th>
+                    <th>Phase / Role</th>
+                    <th>Champion</th>
+                    <th>Median Hash</th>
+                    <th>Search</th>
+                    <th>Environment</th>
+                    <th>Latest Decision</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr><td colspan="7" class="text-gray-400">Autotuner is stopped.</td></tr>
+            </tbody>
+        </table>
     </div>
 
     <!-- Log Output -->
@@ -187,10 +211,63 @@
         return null;
     }
 
+    function renderHypertuneStatus(payload) {
+        const tableBody = document.getElementById('hypertune-table').getElementsByTagName('tbody')[0];
+        const fragment = document.createDocumentFragment();
+        const entries = Object.entries(payload?.miners || {});
+
+        if (entries.length === 0) {
+            const row = document.createElement('tr');
+            const cell = document.createElement('td');
+            cell.colSpan = 7;
+            cell.className = 'text-gray-400';
+            cell.textContent = payload?.active
+                ? 'Autotuner is starting; waiting for qualified miner observations.'
+                : 'Autotuner is stopped.';
+            row.appendChild(cell);
+            fragment.appendChild(row);
+        } else {
+            entries.forEach(([host, state]) => {
+                const row = document.createElement('tr');
+                const champion = state.champion || {};
+                const stats = state.champion_stats || {};
+                const challenger = state.challenger;
+                const searchText = challenger
+                    ? `${state.challenger_kind || 'probe'} → ${challenger.frequency_mhz} MHz / ${challenger.voltage_mv} mV`
+                    : `${state.search_step_mhz ?? '-'} MHz step`;
+                const values = [
+                    host,
+                    `${state.phase || '-'} / ${state.role || '-'}`,
+                    `${champion.frequency_mhz ?? '-'} MHz / ${champion.voltage_mv ?? '-'} mV`,
+                    stats.robust_hashrate_ghs == null
+                        ? '-'
+                        : `${Number(stats.robust_hashrate_ghs).toFixed(1)} GH/s (${stats.visits ?? 0} windows)`,
+                    searchText,
+                    state.environment_bucket || '-',
+                    state.persistence_warning
+                        ? `${state.last_reason || '-'}; history warning: ${state.persistence_warning}`
+                        : (state.last_reason || '-'),
+                ];
+                values.forEach((value, index) => {
+                    const cell = document.createElement('td');
+                    cell.textContent = value;
+                    if ([0, 2, 3, 4].includes(index)) cell.className = 'mono';
+                    row.appendChild(cell);
+                });
+                fragment.appendChild(row);
+            });
+        }
+        tableBody.replaceChildren(fragment);
+    }
+
     // --- Miner Table & Data ---
     async function unifiedRefresh() {
         try {
-            const miners = await apiCall('/api/miners');
+            const [miners, hypertuneStatus] = await Promise.all([
+                apiCall('/api/miners'),
+                apiCall('/api/autotune/status').catch(() => ({ active: false, miners: {} })),
+            ]);
+            renderHypertuneStatus(hypertuneStatus);
             const tableBody = document.getElementById('miners-table').getElementsByTagName('tbody')[0];
             const existingRows = new Map([...tableBody.querySelectorAll('tr')].map(tr => [tr.dataset.id, tr]));
 
@@ -572,8 +649,20 @@
                     <p>Monitor Interval (sec): <input type="number" id="gs-monitor_interval" value="${escapeHtml(configData.monitor_interval ?? 5)}"></p>
                     <p>Default Target Temp (°C): <input type="number" id="gs-default_target_temp" value="${escapeHtml(configData.default_target_temp ?? 50)}"></p>
                     <p>Temp Tolerance (°C): <input type="number" id="gs-temp_tolerance" value="${escapeHtml(configData.temp_tolerance ?? 2)}"></p>
-                    <p>Auto Update Interval (sec): <input type="number" id="gs-refresh_interval" value="${escapeHtml(configData.refresh_interval ?? 60)}"></p>
+                    <p>Evidence Window (sec): <input type="number" id="gs-refresh_interval" value="${escapeHtml(configData.refresh_interval ?? 180)}"></p>
                     <p>Autotuner Settle Time (sec): <input type="number" id="gs-autotune_settle_time" value="${escapeHtml(configData.autotune_settle_time ?? 30)}"></p>
+                    <p>Hypertune Coarse Frequency Step (MHz): <input type="number" id="gs-hypertune_coarse_frequency_step_mhz" value="${escapeHtml(configData.hypertune_coarse_frequency_step_mhz ?? 25)}"></p>
+                    <p>Hypertune Voltage Step (mV): <input type="number" id="gs-hypertune_voltage_step_mv" value="${escapeHtml(configData.hypertune_voltage_step_mv ?? 5)}"></p>
+                    <p>Cooling Profile Label: <input type="text" maxlength="80" id="gs-hypertune_cooling_profile" value="${escapeHtml(configData.hypertune_cooling_profile ?? 'default')}"></p>
+                    <p>Challenger Confirmations: <input type="number" id="gs-hypertune_challenger_confirmations" value="${escapeHtml(configData.hypertune_challenger_confirmations ?? 2)}"></p>
+                    <p>Qualification Windows: <input type="number" id="gs-hypertune_qualification_windows" value="${escapeHtml(configData.hypertune_qualification_windows ?? 3)}"></p>
+                    <p>Hashrate Noise Floor (%): <input type="number" min="0" step="0.1" id="gs-hypertune_noise_floor_pct" value="${escapeHtml(configData.hypertune_noise_floor_pct ?? 0.5)}"></p>
+                    <p>Efficiency Hash Tolerance (%): <input type="number" min="0" step="0.1" id="gs-hypertune_efficiency_hashrate_tolerance_pct" value="${escapeHtml(configData.hypertune_efficiency_hashrate_tolerance_pct ?? 0)}"></p>
+                    <p>Leading Error Warning (%): <input type="number" min="0" step="0.01" id="gs-hypertune_error_warning_pct" value="${escapeHtml(configData.hypertune_error_warning_pct ?? 0.05)}"></p>
+                    <p>ASIC Temperature Guardband (°C): <input type="number" min="0" step="0.1" id="gs-hypertune_temperature_guardband_c" value="${escapeHtml(configData.hypertune_temperature_guardband_c ?? 2)}"></p>
+                    <p>VR Temperature Guardband (°C): <input type="number" min="0" step="0.1" id="gs-hypertune_vr_temperature_guardband_c" value="${escapeHtml(configData.hypertune_vr_temperature_guardband_c ?? 2)}"></p>
+                    <p>Max ASIC Temperature Slope (°C/min): <input type="number" min="0" step="0.01" id="gs-hypertune_max_temperature_slope_c_per_min" value="${escapeHtml(configData.hypertune_max_temperature_slope_c_per_min ?? 0.25)}"></p>
+                    <p>Max VR Temperature Slope (°C/min): <input type="number" min="0" step="0.01" id="gs-hypertune_max_vr_temperature_slope_c_per_min" value="${escapeHtml(configData.hypertune_max_vr_temperature_slope_c_per_min ?? 0.25)}"></p>
                     <p>Hash rate Drop Threshold (%): <input type="number" step="0.1" id="gs-hashrate_drop_threshold_pct" value="${escapeHtml(dropThreshold)}"></p>
                     <p>Hash rate Drop consecutive sample sets: <input type="number" id="gs-hashrate_drop_consecutive_sample_sets" value="${escapeHtml(dropSets)}"></p>
                     <p>Daily Reset Time (HH:MM): <input type="text" id="gs-daily_reset_time" value="${escapeHtml(configData.daily_reset_time ?? '03:00')}"></p>
@@ -597,6 +686,8 @@
                     <label class="flex items-center"><input type="checkbox" id="gs-flatline_detection_enabled" ${configData.flatline_detection_enabled ? 'checked' : ''}> Enable Flatline Detection</label>
                     <label class="flex items-center font-semibold"><input type="checkbox" id="gs-crash_recovery_enabled" ${configData.crash_recovery_enabled !== false ? 'checked' : ''}> Enable Fault-Aware Crash Recovery</label>
                     <label class="flex items-center"><input type="checkbox" id="gs-recovery_safe_start_enabled" ${configData.recovery_safe_start_enabled !== false ? 'checked' : ''}> Start at Recovery Profile, Then Ramp</label>
+                    <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hypertune_enabled" ${configData.hypertune_enabled !== false ? 'checked' : ''}> Enable Reversible Frontier Hypertuning</label>
+                    <label class="flex items-center"><input type="checkbox" id="gs-hypertune_efficiency_enabled" ${configData.hypertune_efficiency_enabled !== false ? 'checked' : ''}> Optimize Efficiency After Maximum TH/s</label>
                 </div>
             `;
 
@@ -614,6 +705,28 @@
         configData.temp_tolerance = parseInt(document.getElementById('gs-temp_tolerance').value);
         configData.refresh_interval = parseInt(document.getElementById('gs-refresh_interval').value);
         configData.autotune_settle_time = parseInt(document.getElementById('gs-autotune_settle_time').value);
+        configData.hypertune_cooling_profile = document.getElementById('gs-hypertune_cooling_profile').value.trim();
+        const hypertuneIntegerKeys = [
+            'hypertune_coarse_frequency_step_mhz',
+            'hypertune_voltage_step_mv',
+            'hypertune_challenger_confirmations',
+            'hypertune_qualification_windows'
+        ];
+        hypertuneIntegerKeys.forEach((key) => {
+            configData[key] = parseInt(document.getElementById(`gs-${key}`).value);
+        });
+        const hypertuneFloatKeys = [
+            'hypertune_noise_floor_pct',
+            'hypertune_efficiency_hashrate_tolerance_pct',
+            'hypertune_error_warning_pct',
+            'hypertune_temperature_guardband_c',
+            'hypertune_vr_temperature_guardband_c',
+            'hypertune_max_temperature_slope_c_per_min',
+            'hypertune_max_vr_temperature_slope_c_per_min'
+        ];
+        hypertuneFloatKeys.forEach((key) => {
+            configData[key] = parseFloat(document.getElementById(`gs-${key}`).value);
+        });
 
         const dt = parseFloat(document.getElementById('gs-hashrate_drop_threshold_pct').value);
         const ds = parseInt(document.getElementById('gs-hashrate_drop_consecutive_sample_sets').value);
@@ -646,6 +759,8 @@
         configData.flatline_detection_enabled = document.getElementById('gs-flatline_detection_enabled').checked;
         configData.crash_recovery_enabled = document.getElementById('gs-crash_recovery_enabled').checked;
         configData.recovery_safe_start_enabled = document.getElementById('gs-recovery_safe_start_enabled').checked;
+        configData.hypertune_enabled = document.getElementById('gs-hypertune_enabled').checked;
+        configData.hypertune_efficiency_enabled = document.getElementById('gs-hypertune_efficiency_enabled').checked;
 
         try {
             await apiCall('/api/settings', {
@@ -659,6 +774,18 @@
                     temp_tolerance: configData.temp_tolerance,
                     refresh_interval: configData.refresh_interval,
                     autotune_settle_time: configData.autotune_settle_time,
+                    hypertune_coarse_frequency_step_mhz: configData.hypertune_coarse_frequency_step_mhz,
+                    hypertune_voltage_step_mv: configData.hypertune_voltage_step_mv,
+                    hypertune_cooling_profile: configData.hypertune_cooling_profile,
+                    hypertune_challenger_confirmations: configData.hypertune_challenger_confirmations,
+                    hypertune_qualification_windows: configData.hypertune_qualification_windows,
+                    hypertune_noise_floor_pct: configData.hypertune_noise_floor_pct,
+                    hypertune_efficiency_hashrate_tolerance_pct: configData.hypertune_efficiency_hashrate_tolerance_pct,
+                    hypertune_error_warning_pct: configData.hypertune_error_warning_pct,
+                    hypertune_temperature_guardband_c: configData.hypertune_temperature_guardband_c,
+                    hypertune_vr_temperature_guardband_c: configData.hypertune_vr_temperature_guardband_c,
+                    hypertune_max_temperature_slope_c_per_min: configData.hypertune_max_temperature_slope_c_per_min,
+                    hypertune_max_vr_temperature_slope_c_per_min: configData.hypertune_max_vr_temperature_slope_c_per_min,
                     hashrate_drop_threshold_pct: configData.hashrate_drop_threshold_pct,
                     hashrate_drop_consecutive_sample_sets: configData.hashrate_drop_consecutive_sample_sets,
                     daily_reset_time: configData.daily_reset_time,
@@ -681,7 +808,9 @@
                     daily_reset_enabled: configData.daily_reset_enabled,
                     flatline_detection_enabled: configData.flatline_detection_enabled,
                     crash_recovery_enabled: configData.crash_recovery_enabled,
-                    recovery_safe_start_enabled: configData.recovery_safe_start_enabled
+                    recovery_safe_start_enabled: configData.recovery_safe_start_enabled,
+                    hypertune_enabled: configData.hypertune_enabled,
+                    hypertune_efficiency_enabled: configData.hypertune_efficiency_enabled
                 })
             });
             logMessage('Global settings saved.', 'success');
@@ -699,15 +828,15 @@
             const goal = configData.autotune_goal || 'best_hashrate';
             const goalLabel = {
                 'best_hashrate': 'Best Hashrate',
-                'sound': 'Sound (future)',
-                'efficiency': 'Efficiency (future)'
+                'sound': 'Sound (historical selector)',
+                'efficiency': 'Efficiency (historical selector)'
             };
 
             let headerHTML = `
                 <div class="flex flex-wrap items-center gap-3 mb-3">
-                    <div class="text-xs text-gray-400">Target Hashrate is in GH/s. Leave blank to use the tier target (if enabled) or computed expected hashrate.</div>
+                    <div class="text-xs text-gray-400">Hash Cap is optional and in GH/s. The live optimizer stops climbing when it reaches the cap, but can qualify the real local maximum below it. The goal selector only controls manual Apply Best selection from historical CSV data.</div>
                     <div class="ml-auto flex items-center gap-2">
-                        <span class="text-sm">Tuning goal:</span>
+                        <span class="text-sm">Apply Best goal:</span>
                         <select id="at-autotune_goal">
                             <option value="best_hashrate" ${goal === 'best_hashrate' ? 'selected' : ''}>Best Hashrate</option>
                             <option value="sound" ${goal === 'sound' ? 'selected' : ''}>Sound</option>
@@ -733,7 +862,7 @@
                         <th class="p-2">Max Watts</th>
                         <th class="p-2">Max VR Temp</th>
                         <th class="p-2">Max Err (%)</th>
-                        <th class="p-2">Target GH/s</th>
+                        <th class="p-2">Hash Cap GH/s</th>
                         <th class="p-2">Recovery Freq</th>
                         <th class="p-2">Recovery Volt</th>
                         <th class="p-2">Actions</th>
