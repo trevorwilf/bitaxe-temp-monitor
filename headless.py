@@ -16,6 +16,7 @@ from autotune import (
     restart_bitaxe,
 )
 from autotune import stop_autotuning as stop_autotune_logic
+from environment import configure_weather, get_weather_status
 from config import (
     add_miner,
     detect_miners,
@@ -26,15 +27,16 @@ from config import (
     validate_global_settings,
     validate_miners,
     validate_scan_range,
-    validate_tuning_settings,
+    normalize_device_mac_reference,
     _normalize_mac,
 )
+from capabilities import registered_capabilities
 
 
 def _find_miner_by_id(miner_id: str):
     """Miner ID can be MAC (preferred) or legacy IP."""
     cfg = load_config()
-    norm = _normalize_mac(miner_id)
+    norm = normalize_device_mac_reference(miner_id)
     for m in cfg.get("miners", []):
         if norm and _normalize_mac(m.get("mac")) == norm:
             return m
@@ -132,12 +134,18 @@ def autotune_status():
     return jsonify({
         "active": is_autotuning_active(),
         "miners": get_hypertune_status(),
+        "weather": get_weather_status(),
     })
 
 
 @app.route('/api/miners', methods=['GET'])
 def get_all_miners():
     return jsonify(get_miners())
+
+
+@app.route('/api/capabilities', methods=['GET'])
+def get_capabilities():
+    return jsonify({"capabilities": list(registered_capabilities())})
 
 
 @app.route('/api/miners', methods=['POST'])
@@ -287,6 +295,7 @@ def update_settings():
         mutate_config(update)
     except ValueError as exc:
         return jsonify({"message": str(exc)}), 400
+    configure_weather(load_config())
     log_message("Global and Autotuner settings updated.", "success")
     return jsonify({"message": "Settings updated."})
 
@@ -329,13 +338,13 @@ def start_autotuning():
         log_message("Start command received, but no miners are enabled for autotuning.", "warning")
         return jsonify({"message": "No miners enabled for autotuning."}), 404
 
-    normalized_miners = []
-    for miner in active_miners:
-        try:
-            normalized_miners.append(validate_tuning_settings(miner))
-        except ValueError as exc:
-            name = miner.get("nickname") or miner.get("ip") or "unknown miner"
-            return jsonify({"message": f"Invalid settings for {name}: {exc}"}), 400
+    try:
+        normalized_miners = [
+            miner for miner in validate_miners(config.get("miners", []))
+            if miner.get("enabled")
+        ]
+    except ValueError as exc:
+        return jsonify({"message": f"Invalid miner configuration: {exc}"}), 400
 
     with _autotune_lock:
         if is_apply_best_active() or _apply_best_lock.locked():

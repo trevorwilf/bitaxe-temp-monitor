@@ -3,22 +3,30 @@ import time
 import threading
 import math
 import os
+import json
 import csv
 import glob
 import re
 import statistics
+import tempfile
+import shutil
 from decimal import Decimal, ROUND_HALF_UP
-from datetime import datetime
+from datetime import datetime, timezone
 from collections import deque
 from config import (
     load_config,
     update_miner,
     _normalize_mac,
     _derive_type_from_info,
+    canonical_device_id,
+    device_identity_slug,
+    effective_config_for_miner,
     normalize_miner_host,
+    validate_miners,
     validate_tuning_settings,
     DEFAULT_MAX_ERROR_PCT,
 )
+from capabilities import assess_capability, capability_context
 from recovery import (
     CrashSignal,
     RecoveryPolicy,
@@ -30,15 +38,25 @@ from recovery import (
     safe_telemetry_snapshot,
 )
 from hypertune import (
+    CommissioningController,
     HypertuneController,
     OperatingPoint,
     OptimizerPolicy,
+    TunePhase,
     TrialRole,
     TuningObservation,
 )
+from timing_margin import (
+    TimingMarginController,
+    TimingMarginDecision,
+    TimingMarginPolicy,
+)
+from run_logging import RunLogger
+from environment import configure_weather, get_weather_snapshot, get_weather_status
 
 # Load global configuration
 config = load_config()
+configure_weather(config)
 VOLTAGE_STEP = config["voltage_step"]
 FREQUENCY_STEP = config["frequency_step"]
 MONITOR_INTERVAL = config["monitor_interval"]
@@ -54,7 +72,14 @@ _planned_restart_lock = threading.Lock()
 _active_recovery_trackers = {}
 _active_recovery_tracker_lock = threading.Lock()
 _active_hypertune_controllers = {}
+_active_timing_margin_controllers = {}
+_active_run_loggers = {}
+_active_device_hosts = {}
+_active_device_metadata = {}
 _active_hypertune_lock = threading.Lock()
+
+COMMISSION_RECEIPT_VERSION = 2
+SUPPORTED_COMMISSION_RECEIPT_VERSIONS = frozenset({1, 2})
 
 
 def _prune_inactive_workers_locked():
@@ -103,10 +128,32 @@ def is_apply_best_active():
 def get_hypertune_status():
     """Return privacy-limited optimizer state for active miners."""
     with _active_hypertune_lock:
-        return {
-            host: controller.status()
-            for host, controller in _active_hypertune_controllers.items()
-        }
+        controllers = dict(_active_hypertune_controllers)
+        timing_controllers = dict(_active_timing_margin_controllers)
+        loggers = dict(_active_run_loggers)
+        device_hosts = dict(_active_device_hosts)
+        device_metadata = dict(_active_device_metadata)
+    with _active_recovery_tracker_lock:
+        recovery_trackers = dict(_active_recovery_trackers)
+    weather = get_weather_status()
+    result = {}
+    for device_id, controller in controllers.items():
+        host = device_hosts.get(device_id, device_id)
+        status = controller.status()
+        status["device_id"] = device_id
+        status["host"] = host
+        status.update(device_metadata.get(device_id, {}))
+        timing_controller = timing_controllers.get(device_id)
+        status["timing_margin"] = (
+            timing_controller.status() if timing_controller else None
+        )
+        logger = loggers.get(device_id)
+        status["logger"] = logger.health() if logger else {"enabled": False}
+        tracker = recovery_trackers.get(device_id)
+        status["recovery"] = tracker.status_snapshot() if tracker else None
+        status["weather"] = weather
+        result[host] = status
+    return result
 
 
 def _begin_apply_best():
@@ -166,15 +213,6 @@ def _consume_planned_restart(bitaxe_ip):
 def clear_recovery_state(bitaxe_ip):
     """Clear a miner's crash lockout/quarantine after explicit operator review."""
     host = normalize_miner_host(bitaxe_ip)
-    with _active_recovery_tracker_lock:
-        tracker = _active_recovery_trackers.get(host)
-
-    if tracker is not None:
-        raise RuntimeError(
-            "Stop autotuning for this miner and wait for its worker to exit before "
-            "clearing recovery state."
-        )
-
     current_config = load_config()
     miner = next(
         (
@@ -186,6 +224,15 @@ def clear_recovery_state(bitaxe_ip):
     )
     if miner is None:
         raise ValueError(f"Miner {host} is not configured.")
+    device_id = canonical_device_id(miner.get("mac"), required=True)
+    with _active_recovery_tracker_lock:
+        tracker = _active_recovery_trackers.get(device_id)
+
+    if tracker is not None:
+        raise RuntimeError(
+            "Stop autotuning for this miner and wait for its worker to exit before "
+            "clearing recovery state."
+        )
     logs_dir = current_config.get("logs_dir", DEFAULT_LOGS_DIR) or DEFAULT_LOGS_DIR
     state_path, event_path = recovery_paths(
         logs_dir,
@@ -203,7 +250,9 @@ def clear_recovery_state(bitaxe_ip):
         or 1
     )
     tracker = RecoveryTracker(
-        RecoveryPolicy.from_config(current_config),
+        RecoveryPolicy.from_config(
+            effective_config_for_miner(current_config, miner)
+        ),
         configured_max_frequency=_coerce_int(miner.get("max_freq")) or safe_frequency,
         safe_frequency=safe_frequency,
         safe_voltage=safe_voltage,
@@ -219,6 +268,11 @@ def clear_recovery_state(bitaxe_ip):
 # Per-miner CSV file: logs/autotune_metrics-{name}-{mac}.csv (MAC sanitized for Windows)
 CSV_FIELDS = [
     "timestamp",
+    "timestamp_utc",
+    "session_id",
+    "window_id",
+    "trial_id",
+    "hypertune_mode",
     "name",
     "mac",
     "ip",
@@ -247,11 +301,29 @@ CSV_FIELDS = [
     "min_input_voltage_mv",
     "fan_rpm",
     "domain_spread_ratio",
+    "domain_min_max_ratio",
+    "domain_min_median_ratio",
+    "domain_hashrates_ghs",
+    "domain_p10_hashrates_ghs",
+    "domain_near_zero_ratios",
+    "collapsed_domain_indexes",
     "accepted_delta",
     "rejected_delta",
     "optimizer_phase",
     "optimizer_role",
+    "timing_margin_phase",
     "environment_bucket",
+    "weather_valid_ratio",
+    "outdoor_temperature_c",
+    "outdoor_humidity_pct",
+    "outdoor_dew_point_c",
+    "outdoor_apparent_temperature_c",
+    "outdoor_temperature_slope_c_per_hour",
+    "asic_outdoor_delta_c",
+    "vr_outdoor_delta_c",
+    "cloud_cover_pct",
+    "shortwave_radiation_w_m2",
+    "wind_speed_kmh",
 ]
 # ---- Outlier filtering for metrics CSV selection ----
 # These protect against bad telemetry rows (e.g., impossible PH/s readings).
@@ -303,26 +375,29 @@ def _migrate_metrics_csv(csv_path: str) -> None:
                 writer.writerow(out)
     os.replace(tmp_path, csv_path)
 
-def _append_metrics_to_csv(csv_path: str, row: dict) -> None:
-    """Append a single metrics row to CSV (thread-safe)."""
+def _append_metrics_to_csv(csv_path: str, row: dict) -> bool:
+    """Append a metrics row without allowing disk failure into the control loop."""
     if not csv_path:
-        return
+        return False
+    try:
+        _ensure_parent_dir(csv_path)
+        with _csv_lock:
+            file_exists = os.path.exists(csv_path)
 
-    _ensure_parent_dir(csv_path)
-    with _csv_lock:
-        file_exists = os.path.exists(csv_path)
+            # If we're appending to an older log, migrate it once so the header matches
+            # the current schema (keeps prior rows, adds new columns as blank).
+            if file_exists and csv_path not in _verified_csv_paths and not _csv_header_matches(csv_path):
+                _migrate_metrics_csv(csv_path)
 
-        # If we're appending to an older log, migrate it once so the header matches
-        # the current schema (keeps prior rows, adds new columns as blank).
-        if file_exists and csv_path not in _verified_csv_paths and not _csv_header_matches(csv_path):
-            _migrate_metrics_csv(csv_path)
-
-        with open(csv_path, "a", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
-            if not file_exists:
-                writer.writeheader()
-            writer.writerow(row)
-        _verified_csv_paths.add(csv_path)
+            with open(csv_path, "a", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+                if not file_exists:
+                    writer.writeheader()
+                writer.writerow({key: row.get(key, "") for key in CSV_FIELDS})
+            _verified_csv_paths.add(csv_path)
+        return True
+    except (OSError, csv.Error, TypeError, ValueError):
+        return False
 
 
 def _sanitize_name_for_filename(name: str) -> str:
@@ -349,28 +424,500 @@ def _round_half_up(value, ndigits: int = 0):
 
 
 def _metrics_csv_path(miner_name: str, miner_mac: str, logs_dir: str = DEFAULT_LOGS_DIR) -> str:
-    safe_name = _sanitize_name_for_filename(miner_name)
-    safe_mac = _sanitize_mac_for_filename(miner_mac) if miner_mac else "unknown-mac"
-    return os.path.join(logs_dir, f"autotune_metrics-{safe_name}-{safe_mac}.csv")
+    safe_mac = device_identity_slug(miner_mac, required=True)
+    return os.path.join(logs_dir, f"autotune_metrics-{safe_mac}.csv")
 
 
 def _hypertune_state_path(
     miner_name: str, miner_mac: str, logs_dir: str = DEFAULT_LOGS_DIR
 ) -> str:
-    safe_name = _sanitize_name_for_filename(miner_name)
-    safe_mac = _sanitize_mac_for_filename(miner_mac) if miner_mac else "unknown-mac"
-    return os.path.join(logs_dir, f"hypertune-state-{safe_name}-{safe_mac}.json")
+    safe_mac = device_identity_slug(miner_mac, required=True)
+    return os.path.join(logs_dir, f"hypertune-state-{safe_mac}.json")
+
+
+def _timing_margin_state_path(
+    miner_name: str, miner_mac: str, logs_dir: str = DEFAULT_LOGS_DIR
+) -> str:
+    safe_mac = device_identity_slug(miner_mac, required=True)
+    return os.path.join(logs_dir, f"timing-margin-state-{safe_mac}.json")
+
+
+def _commission_receipt_path(
+    miner_name: str, miner_mac: str, logs_dir: str = DEFAULT_LOGS_DIR
+) -> str:
+    safe_mac = device_identity_slug(miner_mac, required=True)
+    return os.path.join(logs_dir, f"commission-receipt-{safe_mac}.json")
+
+
+def _copy_state_atomically(source: str, destination: str) -> None:
+    parent = os.path.dirname(destination)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=parent or ".",
+            prefix=f".{os.path.basename(destination)}.",
+            suffix=".migration",
+            delete=False,
+        ) as handle:
+            temporary = handle.name
+            with open(source, "rb") as source_handle:
+                shutil.copyfileobj(source_handle, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, destination)
+        temporary = None
+    finally:
+        if temporary:
+            try:
+                os.remove(temporary)
+            except FileNotFoundError:
+                pass
+
+
+def _migrate_mac_identity_state(
+    logs_dir: str,
+    miner_mac: str,
+) -> list[dict]:
+    """Copy the newest nickname-keyed state into canonical MAC-only paths."""
+    safe_mac = device_identity_slug(miner_mac, required=True)
+    migrations = []
+    specifications = (
+        ("autotune_metrics", "csv"),
+        ("hypertune-state", "json"),
+        ("timing-margin-state", "json"),
+        ("commission-receipt", "json"),
+    )
+    for prefix, extension in specifications:
+        source = None
+        canonical = os.path.join(logs_dir, f"{prefix}-{safe_mac}.{extension}")
+        if os.path.exists(canonical):
+            continue
+        pattern = os.path.join(
+            logs_dir,
+            f"{prefix}-*-{safe_mac}.{extension}",
+        )
+        candidates = [
+            path
+            for path in glob.glob(pattern)
+            if os.path.abspath(path) != os.path.abspath(canonical)
+        ]
+        if not candidates:
+            continue
+        try:
+            source = max(candidates, key=os.path.getmtime)
+            _copy_state_atomically(source, canonical)
+            migrations.append(
+                {
+                    "kind": prefix,
+                    "source": os.path.basename(source),
+                    "destination": os.path.basename(canonical),
+                }
+            )
+        except OSError as exc:
+            migrations.append(
+                {
+                    "kind": prefix,
+                    "source": os.path.basename(source) if source else None,
+                    "destination": os.path.basename(canonical),
+                    "error": str(exc),
+                }
+            )
+    return migrations
+
+
+def _commission_bounds(tuning: dict) -> dict:
+    """Return the exact settings envelope bound to a commissioning receipt."""
+    return {
+        "min_frequency_mhz": int(tuning["min_freq"]),
+        "max_frequency_mhz": int(tuning["max_freq"]),
+        "start_frequency_mhz": int(tuning["start_freq"]),
+        "min_voltage_mv": int(tuning["min_volt"]),
+        "max_voltage_mv": int(tuning["max_volt"]),
+        "start_voltage_mv": int(tuning["start_volt"]),
+    }
+
+
+def _save_commission_receipt(path: str, payload: dict) -> tuple[bool, str]:
+    """Atomically persist a passed commissioning result used by Active startup."""
+    temp_path = None
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent or None,
+            prefix=f".{os.path.basename(path)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temp_path = handle.name
+            json.dump(payload, handle, indent=2, sort_keys=True, allow_nan=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+        temp_path = None
+        return True, path
+    except (OSError, TypeError, ValueError) as error:
+        return False, f"{type(error).__name__}: {error}"
+    finally:
+        if temp_path:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+
+def _load_commission_receipt(path: str) -> tuple[dict | None, str | None]:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        if not isinstance(payload, dict):
+            return None, "receipt is not a JSON object"
+        return payload, None
+    except FileNotFoundError:
+        return None, "no passed commissioning receipt exists"
+    except (OSError, ValueError, TypeError) as error:
+        return None, f"receipt could not be read: {type(error).__name__}: {error}"
+
+
+def _validate_commission_receipt(
+    receipt: dict | None,
+    *,
+    configured_bounds: dict,
+    recovery_point: OperatingPoint,
+    runtime_max_frequency: int,
+    system_info: dict,
+    max_age_hours: float,
+    latest_recovery_failure_epoch: float = 0.0,
+    device_id: str = "",
+    current_capability_context: dict | None = None,
+    now: float | None = None,
+) -> tuple[OperatingPoint | None, list[str]]:
+    """Validate that Active may start from a durable commissioned anchor."""
+    reasons = []
+    if not isinstance(receipt, dict):
+        return None, ["no valid commissioning receipt is available"]
+    receipt_version = _coerce_int(receipt.get("version"))
+    if receipt_version not in SUPPORTED_COMMISSION_RECEIPT_VERSIONS:
+        reasons.append("commissioning receipt schema is unsupported")
+    if receipt.get("outcome") != "passed":
+        reasons.append("commissioning receipt does not record a passed outcome")
+
+    completed = _coerce_int(receipt.get("completed_trials")) or 0
+    successful = _coerce_int(receipt.get("successful_trials")) or 0
+    required = _coerce_int(receipt.get("required_confirmations")) or 0
+    if required < 1 or completed < required or successful < required:
+        reasons.append("commissioning confirmations are incomplete")
+
+    saved_bounds = receipt.get("configured_bounds")
+    if saved_bounds != configured_bounds:
+        reasons.append("tuning bounds changed after commissioning")
+
+    now = time.time() if now is None else float(now)
+    issued_at = _coerce_float(receipt.get("issued_at_epoch"))
+    max_age_seconds = max(1.0, float(max_age_hours)) * 3600.0
+    if issued_at is None or issued_at > now + 60.0:
+        reasons.append("commissioning receipt timestamp is invalid")
+    elif now - issued_at > max_age_seconds:
+        reasons.append("commissioning receipt has expired")
+    if (
+        issued_at is not None
+        and float(latest_recovery_failure_epoch or 0.0) > issued_at
+    ):
+        reasons.append("a crash occurred after this commissioning receipt was issued")
+
+    saved_device_id = str(receipt.get("device_id") or "")
+    if saved_device_id and device_id and saved_device_id != device_id:
+        reasons.append("commissioning receipt belongs to a different device")
+
+    saved_context = receipt.get("device_context") or {}
+    current_context = dict(
+        current_capability_context or capability_context(system_info)
+    )
+    saved_fingerprint = saved_context.get("fingerprint")
+    current_fingerprint = current_context.get("fingerprint")
+    if saved_fingerprint and current_fingerprint:
+        if str(saved_fingerprint) != str(current_fingerprint):
+            reasons.append(
+                "device firmware/capability context changed after commissioning"
+            )
+    else:
+        # Version-one receipts predate capability fingerprints. Retain a
+        # backward-compatible, field-by-field check so existing commissioned
+        # devices are not unnecessarily stranded during the migration.
+        for key in ("asic_model", "board_version", "firmware_version"):
+            current_value = current_context.get(key)
+            saved_value = saved_context.get(key)
+            if saved_value not in (None, "") and current_value not in (None, ""):
+                if str(saved_value).upper() != str(current_value).upper():
+                    reasons.append(
+                        f"device {key.replace('_', ' ')} changed after commissioning"
+                    )
+
+    point = receipt.get("anchor_point") or {}
+    frequency = _coerce_int(point.get("frequency_mhz"))
+    voltage = _coerce_int(point.get("voltage_mv"))
+    if frequency is None or voltage is None:
+        reasons.append("commissioning receipt has no usable anchor point")
+        anchor = None
+    else:
+        anchor = OperatingPoint(frequency, voltage)
+        if frequency <= recovery_point.frequency_mhz:
+            reasons.append("commissioned anchor is not above the recovery floor")
+        if frequency > int(runtime_max_frequency):
+            reasons.append("commissioned anchor exceeds the recovery runtime cap")
+        if frequency > int(configured_bounds["max_frequency_mhz"]):
+            reasons.append("commissioned anchor exceeds configured maximum frequency")
+        if voltage > int(configured_bounds["max_voltage_mv"]):
+            reasons.append("commissioned anchor exceeds configured maximum voltage")
+        if voltage < recovery_point.voltage_mv:
+            reasons.append("commissioned anchor is below the recovery voltage")
+
+    return (anchor if not reasons else None), reasons
+
+
+def _auto_recommission_eligible(
+    receipt: dict | None,
+    *,
+    latest_recovery_failure_epoch: float,
+    tolerance_seconds: float = 300.0,
+) -> tuple[bool, str]:
+    """Allow unattended recommissioning only for this tracker's recorded crash.
+
+    A missing, expired, corrupt, manually invalidated, or capability-mismatched
+    receipt must continue to fail closed.  The automatic path is deliberately
+    narrow: it accepts only the invalidation record written by Active's crash
+    handler at approximately the same time as the persisted recovery failure.
+    """
+    if not isinstance(receipt, dict):
+        return False, "no crash-invalidated receipt is available"
+    if receipt.get("outcome") != "invalidated":
+        return False, "receipt was not invalidated by crash recovery"
+    if receipt.get("reason") != "Active authorization revoked after a crash":
+        return False, "receipt invalidation was not created by Active crash recovery"
+    if not str(receipt.get("crash_reason") or "").strip():
+        return False, "receipt does not identify the crash reason"
+
+    latest_crash = _coerce_float(latest_recovery_failure_epoch)
+    invalidated_at = _coerce_float(receipt.get("issued_at_epoch"))
+    if latest_crash is None or latest_crash <= 0:
+        return False, "recovery state does not contain a matching crash"
+    if invalidated_at is None:
+        return False, "receipt invalidation timestamp is unavailable"
+    if abs(invalidated_at - latest_crash) > max(1.0, float(tolerance_seconds)):
+        return False, "receipt invalidation does not match the latest recovery crash"
+    return True, "receipt matches the latest recorded Active crash"
+
+
+def _auto_recommission_retry_delay(
+    attempt: int,
+    *,
+    base_seconds: int,
+    maximum_seconds: int,
+) -> int:
+    """Return bounded exponential retry delay for failed safe requalification."""
+    base = max(60, int(base_seconds))
+    maximum = max(base, int(maximum_seconds))
+    exponent = max(0, min(20, int(attempt) - 1))
+    return min(maximum, base * (2**exponent))
+
+
+def _validate_live_active_bridge_point(
+    system_info: dict,
+    *,
+    commissioned_anchor: OperatingPoint,
+    configured_bounds: dict,
+    runtime_max_frequency: int,
+    recovery_policy: RecoveryPolicy,
+    max_temperature_c: float,
+    max_power_w: float,
+    max_vr_temperature_c=None,
+) -> tuple[OperatingPoint | None, list[str]]:
+    """Validate a live below-floor point that Active may safely reattach to.
+
+    This narrowly preserves verified bridge progress across a controller restart.
+    It cannot be used to bypass commissioning or enter the optimization range:
+    points at or above the configured minimum are deliberately rejected until a
+    durable frontier checkpoint exists.
+    """
+    if not isinstance(system_info, dict):
+        return None, ["live telemetry is unavailable"]
+
+    reasons = []
+    frequency = _coerce_int(system_info.get("frequency"))
+    voltage = _coerce_int(system_info.get("coreVoltage"))
+    if frequency is None or voltage is None:
+        return None, ["live requested frequency/voltage telemetry is unavailable"]
+
+    min_frequency = int(configured_bounds["min_frequency_mhz"])
+    max_frequency = int(configured_bounds["max_frequency_mhz"])
+    max_voltage = int(configured_bounds["max_voltage_mv"])
+    if frequency < commissioned_anchor.frequency_mhz:
+        reasons.append("live frequency is below the commissioned anchor")
+    if frequency >= min_frequency:
+        reasons.append("live point is already inside the optimization range")
+    if frequency > max_frequency:
+        reasons.append("live frequency exceeds the configured maximum")
+    if frequency > int(runtime_max_frequency):
+        reasons.append("live frequency exceeds the recovery runtime cap")
+    if voltage < commissioned_anchor.voltage_mv:
+        reasons.append("live voltage is below the commissioned anchor")
+    if voltage > max_voltage:
+        reasons.append("live voltage exceeds the configured maximum")
+
+    actual_frequency = _coerce_float(system_info.get("actualFrequency"))
+    if actual_frequency is None:
+        reasons.append("actual frequency telemetry is unavailable")
+
+    expected_hashrate = max(1.0, float(frequency) * 2.04)
+    healthy, health_reasons = evaluate_recovery_health(
+        system_info,
+        expected_hashrate=expected_hashrate,
+        recovery_frequency=frequency,
+        recovery_voltage=voltage,
+        policy=recovery_policy,
+    )
+    if not healthy:
+        reasons.extend(f"live health: {reason}" for reason in health_reasons)
+
+    temp = _coerce_float(system_info.get("temp"))
+    if temp is None:
+        reasons.append("ASIC temperature telemetry is unavailable")
+    elif temp >= float(max_temperature_c):
+        reasons.append("ASIC temperature is at or above the configured limit")
+
+    power = _coerce_float(system_info.get("power"))
+    if power is None:
+        reasons.append("power telemetry is unavailable")
+    elif power >= float(max_power_w):
+        reasons.append("power is at or above the configured limit")
+
+    vr_limit = _coerce_float(max_vr_temperature_c)
+    vr_temp = _coerce_float(system_info.get("vrTemp"))
+    if vr_limit is not None and math.isfinite(vr_limit):
+        if vr_temp is None:
+            reasons.append("voltage-regulator temperature telemetry is unavailable")
+        elif vr_temp >= vr_limit:
+            reasons.append(
+                "voltage-regulator temperature is at or above the configured limit"
+            )
+
+    # Preserve ordering while removing duplicate messages produced by layered
+    # envelope and health checks.
+    reasons = list(dict.fromkeys(reasons))
+    return (
+        OperatingPoint(int(frequency), int(voltage)) if not reasons else None,
+        reasons,
+    )
+
+
+def _next_bridge_frequency(
+    current_frequency: int,
+    minimum_frequency: int,
+    runtime_max_frequency: int,
+    step_mhz: int,
+) -> int:
+    """Return the next bounded bridge clock, including a possible no-op cap."""
+    return min(
+        int(minimum_frequency),
+        int(current_frequency) + max(1, int(step_mhz)),
+        int(runtime_max_frequency),
+    )
+
+
+def _bridge_cap_hold_note(
+    bitaxe_ip: str,
+    runtime_max_frequency: int,
+    minimum_frequency: int,
+) -> str:
+    return (
+        f"{bitaxe_ip} -> Safe-start bridge is holding at the recovery runtime "
+        f"cap ({int(runtime_max_frequency)}MHz). Progress toward the "
+        f"{int(minimum_frequency)}MHz optimization floor resumes when "
+        "failed-profile quarantine expires."
+    )
+
+
+def _build_commission_receipt(
+    controller_status: dict,
+    *,
+    configured_bounds: dict,
+    recovery_point: OperatingPoint,
+    system_info: dict,
+    session_id: str = "",
+    observation: TuningObservation | None = None,
+    device_id: str = "",
+    current_capability_context: dict | None = None,
+    now: float | None = None,
+) -> dict:
+    """Build the durable evidence summary consumed by Active startup."""
+    now = time.time() if now is None else float(now)
+    return {
+        "version": COMMISSION_RECEIPT_VERSION,
+        "issued_at_epoch": now,
+        "issued_at_utc": datetime.fromtimestamp(now, timezone.utc).isoformat(
+            timespec="milliseconds"
+        ),
+        "outcome": controller_status.get("outcome"),
+        "device_id": device_id,
+        "session_id": session_id,
+        "attached_point": controller_status.get("attached_point"),
+        "anchor_point": controller_status.get("anchor_point"),
+        "trial_direction": controller_status.get("trial_direction"),
+        "completed_trials": controller_status.get("completed_trials"),
+        "successful_trials": controller_status.get("successful_trials"),
+        "required_confirmations": controller_status.get("required_confirmations"),
+        "configured_bounds": dict(configured_bounds),
+        "recovery_point": recovery_point.as_dict(),
+        "device_context": dict(
+            current_capability_context or capability_context(system_info)
+        ),
+        "anchor_observation": observation.as_dict() if observation else None,
+    }
+
+
+def _failed_requested_point(
+    info: dict,
+    current_frequency: float,
+    current_voltage: float,
+) -> tuple[float, float, dict]:
+    """Attribute a live crash to requested settings, retaining collapsed actuals."""
+    requested_frequency = (
+        _coerce_float((info or {}).get("frequency"))
+        or _coerce_float(current_frequency)
+        or 0.0
+    )
+    requested_voltage = (
+        _coerce_float((info or {}).get("coreVoltage"))
+        or _coerce_float(current_voltage)
+        or 0.0
+    )
+    actual = {
+        "frequency_mhz": _coerce_float((info or {}).get("actualFrequency")),
+        "voltage_mv": _coerce_float((info or {}).get("coreVoltageActual")),
+    }
+    return requested_frequency, requested_voltage, actual
 
 
 def _find_metrics_csv_for_mac(miner_mac: str, logs_dir: str = DEFAULT_LOGS_DIR):
-    """Find the current metrics CSV for a miner by MAC (handles nickname changes).
-
-    Prefers the most recently written file so a nickname rename doesn't leave
-    recovery reading a stale, alphabetically-first log.
-    """
-    norm_mac = _sanitize_mac_for_filename(miner_mac)
-    if not norm_mac:
+    """Find canonical metrics for a miner, with read-only legacy fallback."""
+    try:
+        canonical = _metrics_csv_path("", miner_mac, logs_dir)
+    except ValueError:
         return None
+    if os.path.exists(canonical):
+        return canonical
+
+    # A deployment may call Apply Best before a tuner worker has had a chance to
+    # perform the one-time identity migration. Continue to read the newest
+    # nickname-keyed file, but never create new state under that nickname.
+    norm_mac = _sanitize_mac_for_filename(miner_mac)
     pattern = os.path.join(logs_dir, f"autotune_metrics-*-{norm_mac}.csv")
     matches = glob.glob(pattern)
     if not matches:
@@ -1017,6 +1564,10 @@ def _perform_crash_recovery(
     recovery_expected_hashrate,
     log_callback,
     stop_event,
+    apply_callback=None,
+    restart_callback=None,
+    event_callback=None,
+    environment=None,
 ):
     """Apply the safe pair, restart within budget, and verify sustained recovery."""
     tracker.record_crash(
@@ -1024,6 +1575,7 @@ def _perform_crash_recovery(
         failed_frequency=failed_frequency,
         failed_voltage=failed_voltage,
         telemetry=telemetry,
+        environment=environment,
     )
     log_callback(
         f"{bitaxe_ip} -> CRASH RECOVERY [{signal.reason}]: {signal.message} "
@@ -1031,13 +1583,37 @@ def _perform_crash_recovery(
         f"runtime frequency cap is now {tracker.runtime_max_frequency}MHz.",
         "error",
     )
+    if event_callback:
+        event_callback(
+            "crash_recovery_started",
+            {
+                "signal": signal.reason,
+                "message": signal.message,
+                "failed_frequency_mhz": failed_frequency,
+                "failed_voltage_mv": failed_voltage,
+                "manual_hold": signal.manual_hold,
+                "runtime_max_frequency_mhz": tracker.runtime_max_frequency,
+                "telemetry": safe_telemetry_snapshot(telemetry),
+                "environment": environment or {},
+            },
+        )
 
-    if signal.manual_hold:
-        applied_ok, applied_msg = apply_system_settings(
+    def apply_safe(reason):
+        if apply_callback:
+            return apply_callback(
+                tracker.safe_voltage,
+                tracker.safe_frequency,
+                "crash_recovery",
+                reason,
+            )
+        return apply_system_settings(
             bitaxe_ip,
             tracker.safe_voltage,
             tracker.safe_frequency,
         )
+
+    if signal.manual_hold:
+        applied_ok, applied_msg = apply_safe("manual recovery hold")
         log_callback(applied_msg, "warning" if applied_ok else "error")
         tracker.mark_manual_hold(signal.message, telemetry)
         return False, telemetry, signal.message
@@ -1048,7 +1624,7 @@ def _perform_crash_recovery(
     last_reason = "recovery was not attempted"
 
     while not stop_event.is_set() and tracker.restart_allowed():
-        applied_ok, applied_msg = apply_system_settings(bitaxe_ip, safe_volt, safe_freq)
+        applied_ok, applied_msg = apply_safe("apply safe profile before recovery restart")
         log_callback(applied_msg, "warning" if applied_ok else "error")
         if not applied_ok:
             last_reason = "safe recovery profile could not be applied"
@@ -1056,7 +1632,15 @@ def _perform_crash_recovery(
 
         # Recovery-triggered resets are already accounted for by the recovery
         # state machine; do not register them as external planned restarts.
-        restart_msg = restart_bitaxe(bitaxe_ip, planned=False)
+        restart_msg = (
+            restart_callback(
+                False,
+                "crash_recovery",
+                "restart after applying safe recovery profile",
+            )
+            if restart_callback
+            else restart_bitaxe(bitaxe_ip, planned=False)
+        )
         restart_ok = "Error" not in restart_msg
         log_callback(restart_msg, "warning" if restart_ok else "error")
         if not restart_ok:
@@ -1087,6 +1671,15 @@ def _perform_crash_recovery(
                 f"{hold_text}",
                 "warning",
             )
+            if event_callback:
+                event_callback(
+                    "crash_recovery_verified",
+                    {
+                        "frequency_mhz": safe_freq,
+                        "voltage_mv": safe_volt,
+                        "telemetry": safe_telemetry_snapshot(last_info),
+                    },
+                )
             return True, last_info, "recovery verified"
 
         last_reason = "; ".join(reasons) if reasons else "recovery verification timed out"
@@ -1117,6 +1710,14 @@ def _perform_crash_recovery(
             f"per {tracker.policy.restart_window_seconds}s)"
         )
     tracker.mark_failed(last_reason, last_info)
+    if event_callback:
+        event_callback(
+            "crash_recovery_failed",
+            {
+                "reason": last_reason,
+                "telemetry": safe_telemetry_snapshot(last_info),
+            },
+        )
     log_callback(
         f"{bitaxe_ip} -> Automatic recovery failed; holding the safe profile and "
         f"requiring review. Reason: {last_reason}",
@@ -1157,6 +1758,24 @@ def _coerce_int(value):
             return int(float(value))
         except (TypeError, ValueError):
             return None
+
+
+def _active_telemetry_flag(value) -> bool:
+    """Interpret firmware boolean/fault fields without treating 'false' as true."""
+    if value is None or value is False or value == 0:
+        return False
+    if isinstance(value, str) and value.strip().lower() in {
+        "",
+        "0",
+        "false",
+        "none",
+        "null",
+        "ok",
+        "clear",
+        "normal",
+    }:
+        return False
+    return True
 
 def _get_first(info, keys):
     if not isinstance(info, dict):
@@ -1285,6 +1904,28 @@ def _summarize_observation(samples):
         else None
     )
 
+    weather_valid_count = sum(1 for sample in samples if sample.get("weather_valid"))
+    weather_valid_ratio = weather_valid_count / n
+
+    def weather_average(key):
+        values = [
+            value
+            for value in (_coerce_float(sample.get(key)) for sample in samples)
+            if value is not None
+        ]
+        return sum(values) / len(values) if values else None
+
+    outdoor_temperature = weather_average("outdoor_temperature_c")
+    outdoor_humidity = weather_average("outdoor_humidity_pct")
+    outdoor_dew_point = weather_average("outdoor_dew_point_c")
+    outdoor_apparent = weather_average("outdoor_apparent_temperature_c")
+    cloud_cover = weather_average("cloud_cover_pct")
+    shortwave_radiation = weather_average("shortwave_radiation_w_m2")
+    wind_speed = weather_average("wind_speed_kmh")
+    outdoor_slope = _linear_slope_per_min(samples, "outdoor_temperature_c")
+    if outdoor_slope is not None:
+        outdoor_slope *= 60.0
+
     hash_vals = [
         s.get("hash_rate") for s in samples if s.get("hash_rate") is not None
     ]
@@ -1292,28 +1933,88 @@ def _summarize_observation(samples):
     p10_hash_rate = _percentile(hash_vals, 0.10)
     hashrate_mad = _mad(hash_vals) if hash_vals else 0.0
 
-    # Average per-domain hashrate (best-effort, from hashrateMonitor.asics[0].domains)
-    domains_lists = [s.get("domains") for s in samples if isinstance(s.get("domains"), list) and s.get("domains")]
+    # Per-domain hashrate health (best-effort, from
+    # hashrateMonitor.asics[0].domains).  Retain the actual domain vector and
+    # persistence of near-zero domains: a dead domain can make aggregate error
+    # percentage look deceptively healthy.
+    domains_lists = [
+        s.get("domains")
+        for s in samples
+        if isinstance(s.get("domains"), list) and s.get("domains")
+    ]
     avg_domains = None
+    p10_domains = None
+    domain_near_zero_ratios = None
     domain_spread_ratio = None
+    domain_min_max_ratio = None
+    domain_min_median_ratio = None
+    collapsed_domain_indexes = []
     if domains_lists:
         max_len = max(len(d) for d in domains_lists)
-        sums = [0.0] * max_len
-        counts = [0] * max_len
+        values_by_domain = [[] for _ in range(max_len)]
+        near_zero_counts = [0] * max_len
+        comparable_counts = [0] * max_len
         for d in domains_lists:
+            sample_values = []
             for i, v in enumerate(d):
                 try:
                     fv = float(v)
                 except (TypeError, ValueError):
                     continue
-                sums[i] += fv
-                counts[i] += 1
-        avg_domains = [(sums[i] / counts[i]) if counts[i] else None for i in range(max_len)]
+                if not math.isfinite(fv) or fv < 0:
+                    continue
+                values_by_domain[i].append(fv)
+                sample_values.append((i, fv))
+            positive_reference = [
+                value for _, value in sample_values if value > 0
+            ]
+            if positive_reference:
+                reference = statistics.median(positive_reference)
+                near_zero_threshold = reference * 0.20
+                for index, value in sample_values:
+                    comparable_counts[index] += 1
+                    if value <= near_zero_threshold:
+                        near_zero_counts[index] += 1
+        avg_domains = [
+            (sum(values) / len(values)) if values else None
+            for values in values_by_domain
+        ]
+        p10_domains = [
+            _percentile(values, 0.10) if values else None
+            for values in values_by_domain
+        ]
+        domain_near_zero_ratios = [
+            (
+                near_zero_counts[index] / comparable_counts[index]
+                if comparable_counts[index]
+                else None
+            )
+            for index in range(max_len)
+        ]
         valid_domains = [value for value in avg_domains if value is not None]
         if valid_domains and max(valid_domains) > 0:
+            domain_max = max(valid_domains)
+            domain_min = min(valid_domains)
+            domain_median = statistics.median(valid_domains)
             domain_spread_ratio = (
-                max(valid_domains) - min(valid_domains)
-            ) / max(valid_domains)
+                domain_max - domain_min
+            ) / domain_max
+            domain_min_max_ratio = domain_min / domain_max
+            if domain_median > 0:
+                domain_min_median_ratio = domain_min / domain_median
+            collapsed_domain_indexes = [
+                index
+                for index, ratio in enumerate(domain_near_zero_ratios)
+                if ratio is not None and ratio >= 0.50
+            ]
+            if domain_min_max_ratio < 0.20:
+                collapsed_domain_indexes.extend(
+                    index
+                    for index, value in enumerate(avg_domains)
+                    if value is not None
+                    and value / domain_max < 0.20
+                    and index not in collapsed_domain_indexes
+                )
 
     # Efficiency: Joules per TeraHash (J/TH)
     avg_j_per_th = None
@@ -1407,7 +2108,12 @@ def _summarize_observation(samples):
         "avg_fan_rpm": avg_fan_rpm,
         "fan_auto": fan_auto,
         "avg_domains": avg_domains,
+        "p10_domains": p10_domains,
+        "domain_near_zero_ratios": domain_near_zero_ratios,
         "domain_spread_ratio": domain_spread_ratio,
+        "domain_min_max_ratio": domain_min_max_ratio,
+        "domain_min_median_ratio": domain_min_median_ratio,
+        "collapsed_domain_indexes": collapsed_domain_indexes,
         "avg_j_per_th": avg_j_per_th,
         "err_rate": err_rate,
         "err_pct": err_pct,
@@ -1420,7 +2126,25 @@ def _summarize_observation(samples):
         "asic_temp_slope_c_per_min": _linear_slope_per_min(samples, "asic_temp"),
         "vr_temp_slope_c_per_min": _linear_slope_per_min(samples, "vr_temp"),
         "power_slope_w_per_min": _linear_slope_per_min(samples, "power"),
-
+        "weather_valid_ratio": weather_valid_ratio,
+        "avg_outdoor_temperature_c": outdoor_temperature,
+        "avg_outdoor_humidity_pct": outdoor_humidity,
+        "avg_outdoor_dew_point_c": outdoor_dew_point,
+        "avg_outdoor_apparent_temperature_c": outdoor_apparent,
+        "outdoor_temperature_slope_c_per_hour": outdoor_slope,
+        "asic_outdoor_delta_c": (
+            avg_asic_temp - outdoor_temperature
+            if outdoor_temperature is not None and avg_asic_temp is not None
+            else None
+        ),
+        "vr_outdoor_delta_c": (
+            avg_vr_temp - outdoor_temperature
+            if outdoor_temperature is not None and avg_vr_temp is not None
+            else None
+        ),
+        "avg_cloud_cover_pct": cloud_cover,
+        "avg_shortwave_radiation_w_m2": shortwave_radiation,
+        "avg_wind_speed_kmh": wind_speed,
     }
 
 
@@ -1469,9 +2193,59 @@ def _build_tuning_observation(stats, requested_frequency, requested_voltage):
         fan_rpm=_coerce_float(stats.get("avg_fan_rpm")),
         fan_auto=stats.get("fan_auto"),
         domain_spread_ratio=_coerce_float(stats.get("domain_spread_ratio")),
+        domain_hashrates_ghs=(
+            tuple(
+                float(value)
+                for value in stats.get("avg_domains", ())
+                if value is not None
+            )
+            if isinstance(stats.get("avg_domains"), list)
+            else None
+        ),
+        domain_p10_hashrates_ghs=(
+            tuple(
+                float(value)
+                for value in stats.get("p10_domains", ())
+                if value is not None
+            )
+            if isinstance(stats.get("p10_domains"), list)
+            else None
+        ),
+        domain_near_zero_ratios=(
+            tuple(
+                float(value) if value is not None else 0.0
+                for value in stats.get("domain_near_zero_ratios", ())
+            )
+            if isinstance(stats.get("domain_near_zero_ratios"), list)
+            else None
+        ),
+        domain_min_max_ratio=_coerce_float(
+            stats.get("domain_min_max_ratio")
+        ),
+        domain_min_median_ratio=_coerce_float(
+            stats.get("domain_min_median_ratio")
+        ),
+        collapsed_domain_indexes=tuple(
+            int(value)
+            for value in (stats.get("collapsed_domain_indexes") or ())
+        ),
         accepted_delta=_coerce_int(stats.get("accepted_delta")),
         rejected_delta=_coerce_int(stats.get("rejected_delta")),
         valid=valid,
+        outdoor_temperature_c=_coerce_float(
+            stats.get("avg_outdoor_temperature_c")
+        ),
+        outdoor_humidity_pct=_coerce_float(stats.get("avg_outdoor_humidity_pct")),
+        outdoor_dew_point_c=_coerce_float(stats.get("avg_outdoor_dew_point_c")),
+        outdoor_apparent_temperature_c=_coerce_float(
+            stats.get("avg_outdoor_apparent_temperature_c")
+        ),
+        outdoor_temperature_slope_c_per_hour=_coerce_float(
+            stats.get("outdoor_temperature_slope_c_per_hour")
+        ),
+        weather_valid_ratio=_coerce_float(stats.get("weather_valid_ratio")),
+        asic_outdoor_delta_c=_coerce_float(stats.get("asic_outdoor_delta_c")),
+        vr_outdoor_delta_c=_coerce_float(stats.get("vr_outdoor_delta_c")),
     )
 
 def _limiting_safety_measure(
@@ -1614,10 +2388,109 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         )
         return
 
-    # Load scaling table and config
+    # Resolve the durable device identity and its effective per-device policy
+    # before constructing any persistent state or issuing any settings request.
     scaling_table = load_scaling_table()
-    config = load_config()
-    enforce_tiers = config.get("enforce_safe_pairing", False)
+    global_config = load_config()
+    configure_weather(global_config)
+
+    configured_miner = None
+    normalized_mac = _normalize_mac(bitaxe_mac or "")
+    for candidate in global_config.get("miners", []):
+        if normalized_mac and _normalize_mac(candidate.get("mac")) == normalized_mac:
+            configured_miner = candidate
+            break
+        if not normalized_mac and candidate.get("ip") == bitaxe_ip:
+            configured_miner = candidate
+            break
+    configured_miner = configured_miner or {}
+    normalized_mac = _normalize_mac(
+        configured_miner.get("mac") or normalized_mac
+    )
+    try:
+        device_id = canonical_device_id(normalized_mac, required=True)
+        config = effective_config_for_miner(global_config, configured_miner)
+    except ValueError as exc:
+        log_callback(
+            f"{bitaxe_ip} -> Stable device identity/policy validation failed: {exc}",
+            "error",
+        )
+        _unregister_worker(stop_event)
+        return
+
+    hypertune_mode = str(
+        config.get("hypertune_mode", "observe") or "observe"
+    ).strip().lower()
+    if not bool(config.get("hypertune_enabled", True)):
+        hypertune_mode = "legacy"
+
+    startup_system_info = get_system_info(bitaxe_ip)
+    if not isinstance(startup_system_info, dict):
+        log_callback(
+            f"{bitaxe_ip} -> Cannot verify the physical device identity; "
+            "tuner start cancelled without a settings write.",
+            "error",
+        )
+        _unregister_worker(stop_event)
+        return
+    live_mac = _normalize_mac(
+        startup_system_info.get("macAddr")
+        or startup_system_info.get("mac")
+        or ""
+    )
+    if not live_mac or live_mac != normalized_mac:
+        log_callback(
+            f"{bitaxe_ip} -> Device identity mismatch: configured "
+            f"{normalized_mac or 'missing MAC'}, live "
+            f"{live_mac or 'missing MAC'}. Tuner start cancelled without "
+            "using another miner's state.",
+            "error",
+        )
+        _unregister_worker(stop_event)
+        return
+
+    asic_info = get_asic_info(bitaxe_ip)
+    capability_assessment = assess_capability(
+        startup_system_info,
+        asic_info,
+        hypertune_mode if hypertune_mode != "legacy" else "active",
+    )
+    passive_capability_assessment = assess_capability(
+        startup_system_info,
+        asic_info,
+        "active",
+    )
+    capability_control_authorized = bool(
+        passive_capability_assessment.allowed
+    )
+    if not capability_assessment.allowed:
+        log_callback(
+            f"{bitaxe_ip} -> {hypertune_mode.title()} mode blocked by firmware "
+            "capability registry: "
+            + "; ".join(capability_assessment.reasons),
+            "error",
+        )
+        _unregister_worker(stop_event)
+        return
+    for warning in capability_assessment.warnings:
+        log_callback(
+            f"{bitaxe_ip} -> Capability warning: {warning}",
+            "warning",
+        )
+
+    enforce_tiers = bool(config.get("enforce_safe_pairing", False))
+    capability = capability_assessment.capability
+    if enforce_tiers and (
+        capability is None
+        or capability.safe_pairing_profile != "gamma-bm1370"
+    ):
+        log_callback(
+            f"{bitaxe_ip} -> Safe-pairing table is not registered for "
+            f"{capability.capability_id if capability else 'unknown hardware'}; "
+            "table enforcement is disabled for this device.",
+            "warning",
+        )
+        enforce_tiers = False
     tier_list = scaling_table if enforce_tiers else []
 
     # Flatline detection remains a slow secondary signal. Fast zero-hash and fault
@@ -1631,20 +2504,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         flatline_repeat_count = 5
     flatline_enabled = bool(config.get("flatline_detection_enabled", True))
 
-    configured_miner = None
-    normalized_mac = _normalize_mac(bitaxe_mac or "")
-    for candidate in config.get("miners", []):
-        if normalized_mac and _normalize_mac(candidate.get("mac")) == normalized_mac:
-            configured_miner = candidate
-            break
-        if not normalized_mac and candidate.get("ip") == bitaxe_ip:
-            configured_miner = candidate
-            break
-    configured_miner = configured_miner or {}
-
     # A recovery profile is separate from the optimization floor. Explicit
     # per-miner values win; otherwise use the firmware-reported ASIC defaults.
-    asic_info = get_asic_info(bitaxe_ip)
     device_default_frequency = (
         _coerce_int(asic_info.get("defaultFrequency"))
         if isinstance(asic_info, dict)
@@ -1684,7 +2545,17 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         or device_default_voltage
         or min_volt
     )
-    logs_dir = config.get("logs_dir", DEFAULT_LOGS_DIR) or DEFAULT_LOGS_DIR
+    logs_dir = global_config.get("logs_dir", DEFAULT_LOGS_DIR) or DEFAULT_LOGS_DIR
+    identity_migrations = _migrate_mac_identity_state(
+        logs_dir,
+        normalized_mac,
+    )
+    configured_bounds = _commission_bounds(tuning)
+    commission_receipt_path = _commission_receipt_path(
+        bitaxe_name or configured_miner.get("nickname") or "miner",
+        normalized_mac,
+        logs_dir,
+    )
     state_path, event_path = recovery_paths(
         logs_dir,
         bitaxe_name or "miner",
@@ -1702,13 +2573,228 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     # an uptime transition and must not suppress a future genuine reset.
     _clear_planned_restart(bitaxe_ip)
     with _active_recovery_tracker_lock:
-        _active_recovery_trackers[bitaxe_ip] = recovery_tracker
+        _active_recovery_trackers[device_id] = recovery_tracker
     log_callback(
         f"{bitaxe_ip} -> Crash recovery profile: {recovery_frequency}MHz / "
         f"{recovery_voltage}mV "
         f"({'configured override' if configured_miner.get('recovery_freq') or configured_miner.get('recovery_volt') else 'device ASIC defaults'}).",
         "info",
     )
+
+    run_logger = None
+    if bool(config.get("hypertune_structured_logging_enabled", True)):
+        try:
+            run_logger = RunLogger(
+                logs_dir,
+                device_id,
+                hypertune_mode,
+                queue_size=config.get("hypertune_event_queue_size", 5000),
+                rotate_mb=config.get("hypertune_log_rotate_mb", 25.0),
+                retention_days=config.get("hypertune_log_retention_days", 30),
+                incident_buffer_seconds=config.get("hypertune_incident_buffer_seconds", 1200),
+                sample_interval_seconds=5.0,
+                capture_samples=config.get("hypertune_capture_active_samples", False),
+                base_dir=APP_DIR,
+                private_values=[bitaxe_ip, normalized_mac],
+                session_payload={
+                    "controller_mode": hypertune_mode,
+                    "device_id": device_id,
+                    "capability": capability_assessment.as_dict(),
+                    "identity_migrations": identity_migrations,
+                    "asic_type": bitaxe_type,
+                    "cooling_profile": config.get("hypertune_cooling_profile", "default"),
+                    "configured_bounds": {
+                        "min_frequency_mhz": min_freq,
+                        "max_frequency_mhz": max_freq,
+                        "min_voltage_mv": min_volt,
+                        "max_voltage_mv": max_volt,
+                        "max_asic_temperature_c": max_temp,
+                        "max_power_w": max_watts,
+                        "max_vr_temperature_c": max_vr_temp,
+                    },
+                    "recovery_profile": {
+                        "frequency_mhz": recovery_frequency,
+                        "voltage_mv": recovery_voltage,
+                    },
+                    "policy": {
+                        key: config.get(key)
+                        for key in (
+                            "refresh_interval",
+                            "autotune_settle_time",
+                            "enforce_safe_pairing",
+                            "hypertune_enabled",
+                            "hypertune_efficiency_enabled",
+                            "hypertune_coarse_frequency_step_mhz",
+                            "hypertune_voltage_step_mv",
+                            "hypertune_challenger_confirmations",
+                            "hypertune_qualification_windows",
+                            "hypertune_noise_floor_pct",
+                            "hypertune_efficiency_hashrate_tolerance_pct",
+                            "hypertune_error_warning_pct",
+                            "hypertune_temperature_guardband_c",
+                            "hypertune_vr_temperature_guardband_c",
+                            "hypertune_max_temperature_slope_c_per_min",
+                            "hypertune_max_vr_temperature_slope_c_per_min",
+                            "hypertune_commission_baseline_windows",
+                            "hypertune_commission_frequency_step_mhz",
+                            "hypertune_commission_confirmations",
+                            "hypertune_commission_max_duration_seconds",
+                            "hypertune_require_commission_for_active",
+                            "hypertune_auto_recommission_after_crash",
+                            "hypertune_auto_recommission_retry_seconds",
+                            "hypertune_auto_recommission_max_retry_seconds",
+                            "hypertune_commission_receipt_max_age_hours",
+                            "hypertune_bridge_frequency_step_mhz",
+                            "hypertune_timing_margin_enabled",
+                            "hypertune_timing_voltage_step_mv",
+                            "hypertune_timing_max_voltage_boost_mv",
+                            "hypertune_timing_max_no_improvement_steps",
+                            "hypertune_timing_confirmation_windows",
+                            "hypertune_timing_error_trigger_windows",
+                            "hypertune_timing_domain_trigger_windows",
+                            "hypertune_timing_yield_trigger_windows",
+                            "hypertune_timing_retry_cooldown_seconds",
+                            "hypertune_timing_evidence_ttl_seconds",
+                            "hypertune_timing_learned_floor_ttl_seconds",
+                            "hypertune_timing_min_domain_ratio",
+                            "hypertune_timing_collapse_domain_ratio",
+                            "hypertune_timing_collapse_window_fraction",
+                            "hypertune_timing_min_expected_yield_ratio",
+                            "hypertune_timing_material_error_improvement_pct",
+                            "hypertune_timing_material_domain_improvement",
+                            "hypertune_timing_material_hashrate_improvement_pct",
+                            "hypertune_timing_temperature_guardband_c",
+                            "hypertune_timing_vr_temperature_guardband_c",
+                            "hypertune_timing_max_power_fraction",
+                            "hypertune_timing_max_fan_pct",
+                            "hypertune_timing_min_actual_voltage_delta_mv",
+                            "hypertune_timing_environment_retry_delta_c",
+                            "crash_recovery_enabled",
+                            "recovery_safe_start_enabled",
+                            "recovery_startup_soak_seconds",
+                            "recovery_zero_hash_seconds",
+                            "recovery_api_failure_threshold",
+                            "recovery_verify_seconds",
+                            "recovery_cooldown_seconds",
+                            "recovery_max_restarts",
+                            "recovery_max_crashes",
+                            "recovery_derate_step_mhz",
+                            "recovery_min_input_voltage_mv",
+                            "recovery_min_hashrate_ratio",
+                            "recovery_policy_mode",
+                            "recovery_probation_healthy_windows",
+                            "recovery_probation_release_step_mhz",
+                            "recovery_regulator_alternate_voltage_delta_mv",
+                            "recovery_zero_hash_quarantine_seconds",
+                            "recovery_unexpected_reset_quarantine_seconds",
+                            "recovery_recurrence_window_seconds",
+                            "recovery_escalation_containment_seconds",
+                            "recovery_environment_cooler_margin_c",
+                            "weather_tracking_enabled",
+                            "weather_provider",
+                            "weather_poll_seconds",
+                            "weather_max_age_seconds",
+                        )
+                    },
+                },
+            )
+        except Exception as error:
+            # Constructor is already advisory, but retain a final isolation layer
+            # so no future logger regression can prevent the recovery loop.
+            log_callback(
+                f"{bitaxe_ip} -> Structured logging unavailable: {type(error).__name__}: {error}",
+                "warning",
+            )
+            run_logger = None
+
+    def _event(event_name, payload=None, **correlation):
+        if run_logger is not None:
+            run_logger.emit(event_name, payload or {}, **correlation)
+
+    _event(
+        "device_identity_bound",
+        {
+            "device_id": device_id,
+            "host": bitaxe_ip,
+            "configured_mac_verified": True,
+            "migrations": identity_migrations,
+        },
+    )
+    _event(
+        "firmware_capability_assessed",
+        capability_assessment.as_dict(),
+    )
+
+    def _drain_recovery_constraint_events():
+        for transition in recovery_tracker.consume_constraint_transitions():
+            event_name = str(
+                transition.get("event") or "recovery_constraint_transition"
+            )
+            _event(
+                event_name,
+                {
+                    key: value
+                    for key, value in transition.items()
+                    if key != "event"
+                },
+            )
+
+    _event(
+        "recovery_profile_selected",
+        {
+            "frequency_mhz": recovery_frequency,
+            "voltage_mv": recovery_voltage,
+            "source": (
+                "configured_override"
+                if configured_miner.get("recovery_freq") or configured_miner.get("recovery_volt")
+                else "device_asic_defaults"
+            ),
+            "runtime_max_frequency_mhz": recovery_tracker.runtime_max_frequency,
+        },
+    )
+
+    if hypertune_mode == "commission":
+        commission_started_at = time.time()
+        pending_receipt = {
+            "version": COMMISSION_RECEIPT_VERSION,
+            "issued_at_epoch": commission_started_at,
+            "issued_at_utc": datetime.fromtimestamp(
+                commission_started_at, timezone.utc
+            ).isoformat(timespec="milliseconds"),
+            "outcome": "pending",
+            "configured_bounds": configured_bounds,
+            "recovery_point": OperatingPoint(
+                int(recovery_frequency), int(recovery_voltage)
+            ).as_dict(),
+            "reason": "a new commissioning run must pass before Active mode",
+        }
+        pending_ok, pending_detail = _save_commission_receipt(
+            commission_receipt_path, pending_receipt
+        )
+        _event(
+            "commission_receipt_invalidated",
+            {
+                "success": pending_ok,
+                "detail": (
+                    os.path.basename(pending_detail)
+                    if pending_ok
+                    else pending_detail
+                ),
+            },
+        )
+        if not pending_ok:
+            log_callback(
+                f"{bitaxe_ip} -> Commissioning start blocked because the Active-mode "
+                f"receipt could not be invalidated ({pending_detail}).",
+                "error",
+            )
+            if run_logger is not None:
+                run_logger.close("commission_receipt_invalidation_failed")
+            with _active_recovery_tracker_lock:
+                if _active_recovery_trackers.get(device_id) is recovery_tracker:
+                    _active_recovery_trackers.pop(device_id, None)
+            _unregister_worker(stop_event)
+            return
 
     configured_start_frequency = start_freq if start_freq not in [None, ""] else min_freq
     configured_start_voltage = start_volt if start_volt not in [None, ""] else min_volt
@@ -1725,9 +2811,307 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         or recovery_tracker.runtime_max_frequency < max_freq
         or time.time() < recovery_tracker.cooldown_until
     )
-    if recent_recovery_state or safe_start_enabled:
+    active_anchor = None
+    active_receipt = None
+    active_system_info = None
+    auto_recommission_enabled = bool(
+        config.get("hypertune_auto_recommission_after_crash", True)
+    )
+    auto_recommission_pending = False
+    auto_recommission_reason = ""
+    auto_recommission_attempt = 0
+    auto_recommission_attempt_announced = 0
+    auto_recommission_retry_at = 0.0
+    active_commission_authorization_required = bool(
+        hypertune_mode == "active"
+        and config.get("hypertune_require_commission_for_active", True)
+    )
+    active_commission_authorized = not active_commission_authorization_required
+    if active_commission_authorization_required:
+        active_system_info = get_system_info(bitaxe_ip)
+        receipt, receipt_error = _load_commission_receipt(commission_receipt_path)
+        receipt_reasons = [receipt_error] if receipt_error else []
+        if not isinstance(active_system_info, dict):
+            receipt_reasons.append(
+                "live telemetry is unavailable for commissioning receipt validation"
+            )
+        else:
+            active_anchor, validation_reasons = _validate_commission_receipt(
+                receipt,
+                configured_bounds=configured_bounds,
+                recovery_point=OperatingPoint(
+                    int(recovery_frequency), int(recovery_voltage)
+                ),
+                runtime_max_frequency=recovery_tracker.runtime_max_frequency,
+                system_info=active_system_info,
+                device_id=device_id,
+                current_capability_context=capability_assessment.context,
+                max_age_hours=config.get(
+                    "hypertune_commission_receipt_max_age_hours", 168
+                ),
+                latest_recovery_failure_epoch=recovery_tracker.last_crash_at,
+            )
+            receipt_reasons.extend(validation_reasons)
+        receipt_reasons = [reason for reason in receipt_reasons if reason]
+        if active_anchor is None:
+            auto_eligible, auto_reason = _auto_recommission_eligible(
+                receipt,
+                latest_recovery_failure_epoch=recovery_tracker.last_crash_at,
+            )
+            auto_recommission_pending = bool(
+                auto_recommission_enabled
+                and recovery_policy.enabled
+                and isinstance(active_system_info, dict)
+                and auto_eligible
+            )
+            auto_recommission_reason = auto_reason
+            if auto_recommission_pending:
+                auto_recommission_retry_at = max(
+                    time.time(), recovery_tracker.cooldown_until
+                )
+                _event(
+                    "active_auto_recommission_queued",
+                    {
+                        "reason": auto_reason,
+                        "failed_receipt_gates": receipt_reasons,
+                        "receipt": os.path.basename(commission_receipt_path),
+                        "cooldown_until_epoch": recovery_tracker.cooldown_until,
+                        "runtime_max_frequency_mhz": (
+                            recovery_tracker.runtime_max_frequency
+                        ),
+                    },
+                )
+                log_callback(
+                    f"{bitaxe_ip} -> Active authorization was invalidated by the "
+                    "latest recorded crash. Automatic safe requalification is "
+                    "queued and will begin after recovery cooldown and healthy "
+                    "startup soak complete; no manual mode change is required.",
+                    "warning",
+                )
+            else:
+                _event(
+                    "active_start_blocked",
+                    {
+                        "reason": "commissioning receipt is required",
+                        "failed_gates": receipt_reasons,
+                        "automatic_recommission": {
+                            "enabled": auto_recommission_enabled,
+                            "eligible": auto_eligible,
+                            "reason": auto_reason,
+                        },
+                        "receipt": os.path.basename(commission_receipt_path),
+                        "runtime_max_frequency_mhz": (
+                            recovery_tracker.runtime_max_frequency
+                        ),
+                    },
+                )
+                log_callback(
+                    f"{bitaxe_ip} -> Active mode start blocked: "
+                    + "; ".join(
+                        receipt_reasons or ["commissioning receipt is invalid"]
+                    )
+                    + f". Automatic post-crash requalification is unavailable "
+                    f"({auto_reason}). Run Commission successfully before Active mode.",
+                    "error",
+                )
+                if run_logger is not None:
+                    run_logger.close(
+                        "active_start_blocked",
+                        {
+                            "failed_gates": receipt_reasons,
+                            "automatic_recommission_reason": auto_reason,
+                        },
+                    )
+                with _active_recovery_tracker_lock:
+                    if _active_recovery_trackers.get(device_id) is recovery_tracker:
+                        _active_recovery_trackers.pop(device_id, None)
+                _unregister_worker(stop_event)
+                return
+        else:
+            if _coerce_int(receipt.get("version")) == 1:
+                upgraded_receipt = {
+                    **receipt,
+                    "version": COMMISSION_RECEIPT_VERSION,
+                    "device_id": device_id,
+                    "device_context": dict(capability_assessment.context),
+                }
+                upgraded, upgrade_detail = _save_commission_receipt(
+                    commission_receipt_path,
+                    upgraded_receipt,
+                )
+                _event(
+                    "commission_receipt_schema_upgraded"
+                    if upgraded
+                    else "commission_receipt_schema_upgrade_failed",
+                    {
+                        "success": upgraded,
+                        "from_version": 1,
+                        "to_version": COMMISSION_RECEIPT_VERSION,
+                        "detail": (
+                            os.path.basename(upgrade_detail)
+                            if upgraded
+                            else upgrade_detail
+                        ),
+                    },
+                )
+                if upgraded:
+                    receipt = upgraded_receipt
+                else:
+                    log_callback(
+                        f"{bitaxe_ip} -> Existing Commission authorization is valid, "
+                        f"but its capability-binding upgrade could not be persisted: "
+                        f"{upgrade_detail}",
+                        "warning",
+                    )
+            active_receipt = receipt
+            active_commission_authorized = True
+            _event(
+                "commission_receipt_accepted",
+                {
+                    "anchor_point": active_anchor.as_dict(),
+                    "receipt": os.path.basename(commission_receipt_path),
+                    "runtime_max_frequency_mhz": (
+                        recovery_tracker.runtime_max_frequency
+                    ),
+                },
+            )
+
+    # Automatic post-crash requalification must always begin from the recovery
+    # profile, even when the failed-profile constraint has already expired or
+    # generic safe-start was disabled by the operator.
+    recent_recovery_state = recent_recovery_state or auto_recommission_pending
+
+    recovery_enforcement_required = False
+    attach_info = None
+    initial_write_source = None
+    active_resume_live = False
+    if hypertune_mode in {"observe", "commission"}:
+        attach_info = get_system_info(bitaxe_ip)
+        attached_frequency = (
+            _coerce_int((attach_info or {}).get("frequency"))
+            or _coerce_int((attach_info or {}).get("actualFrequency"))
+        )
+        attached_voltage = (
+            _coerce_int((attach_info or {}).get("coreVoltage"))
+            or _coerce_int((attach_info or {}).get("coreVoltageActual"))
+        )
+        if not isinstance(attach_info, dict) or not attached_frequency or not attached_voltage:
+            _event(
+                "attachment_failed",
+                {"reason": "requested frequency/voltage telemetry unavailable"},
+            )
+            if run_logger is not None:
+                run_logger.close("attachment_failed")
+            log_callback(
+                f"{bitaxe_ip} -> {hypertune_mode.title()} mode could not read the live "
+                "frequency and voltage. No settings were changed; tuner start cancelled.",
+                "error",
+            )
+            with _active_recovery_tracker_lock:
+                if _active_recovery_trackers.get(device_id) is recovery_tracker:
+                    _active_recovery_trackers.pop(device_id, None)
+            _unregister_worker(stop_event)
+            return
+        current_frequency = attached_frequency
+        current_voltage = attached_voltage
+        safe_start_enabled = False
+        _event(
+            "attached_to_live_point",
+            {
+                "point": {
+                    "frequency_mhz": current_frequency,
+                    "voltage_mv": current_voltage,
+                },
+                "no_initial_write": True,
+                "telemetry": safe_telemetry_snapshot(attach_info),
+            },
+        )
+        log_callback(
+            f"{bitaxe_ip} -> {hypertune_mode.title()} mode attached at "
+            f"{current_frequency}MHz/{current_voltage}mV without changing miner settings.",
+            "info",
+        )
+        if recent_recovery_state and recovery_policy.enabled:
+            recovery_enforcement_required = True
+            current_frequency = recovery_frequency
+            current_voltage = recovery_voltage
+            _event(
+                "persisted_recovery_state_requires_safe_profile",
+                {
+                    "attached_point": {
+                        "frequency_mhz": attached_frequency,
+                        "voltage_mv": attached_voltage,
+                    },
+                    "safe_point": {
+                        "frequency_mhz": recovery_frequency,
+                        "voltage_mv": recovery_voltage,
+                    },
+                    "hold": recovery_tracker.hold,
+                    "runtime_max_frequency_mhz": recovery_tracker.runtime_max_frequency,
+                    "cooldown_until_epoch": recovery_tracker.cooldown_until,
+                },
+            )
+            log_callback(
+                f"{bitaxe_ip} -> Persisted crash recovery state is active; the "
+                f"recovery governor will enforce {recovery_frequency}MHz/"
+                f"{recovery_voltage}mV before {hypertune_mode} monitoring begins.",
+                "warning",
+            )
+    elif hypertune_mode == "active" and active_anchor is not None:
+        live_bridge_point, live_bridge_reasons = _validate_live_active_bridge_point(
+            active_system_info,
+            commissioned_anchor=active_anchor,
+            configured_bounds=configured_bounds,
+            runtime_max_frequency=recovery_tracker.runtime_max_frequency,
+            recovery_policy=recovery_tracker.policy,
+            max_temperature_c=max_temp,
+            max_power_w=max_watts,
+            max_vr_temperature_c=max_vr_temp,
+        )
+        if live_bridge_point is not None:
+            current_frequency = live_bridge_point.frequency_mhz
+            current_voltage = live_bridge_point.voltage_mv
+            active_resume_live = True
+            initial_write_source = "live_bridge_resume"
+            _event(
+                "active_live_bridge_resumed",
+                {
+                    "point": live_bridge_point.as_dict(),
+                    "commissioned_anchor": active_anchor.as_dict(),
+                    "runtime_max_frequency_mhz": recovery_tracker.runtime_max_frequency,
+                    "no_initial_write": True,
+                    "telemetry": safe_telemetry_snapshot(active_system_info),
+                },
+            )
+            log_callback(
+                f"{bitaxe_ip} -> Active mode safely reattached to the live bridge "
+                f"point {current_frequency}MHz/{current_voltage}mV without changing "
+                "miner settings. A healthy soak is required before bridge progress "
+                "continues.",
+                "info",
+            )
+        else:
+            current_frequency = active_anchor.frequency_mhz
+            current_voltage = active_anchor.voltage_mv
+            initial_write_source = "commissioned_anchor"
+            _event(
+                "active_live_bridge_resume_rejected",
+                {
+                    "failed_gates": live_bridge_reasons,
+                    "commissioned_anchor": active_anchor.as_dict(),
+                    "telemetry": safe_telemetry_snapshot(active_system_info),
+                },
+            )
+            log_callback(
+                f"{bitaxe_ip} -> Active mode accepted commissioned anchor "
+                f"{current_frequency}MHz/{current_voltage}mV. A healthy soak and "
+                "bounded bridge are required before frontier optimization.",
+                "info",
+            )
+    elif recent_recovery_state or safe_start_enabled:
         current_frequency = recovery_frequency
         current_voltage = recovery_voltage
+        initial_write_source = "startup_recovery_profile"
         if recent_recovery_state:
             log_callback(
                 f"{bitaxe_ip} -> Recent crash quarantine is active; starting from the "
@@ -1745,10 +3129,15 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     else:
         current_frequency = configured_start_frequency
         current_voltage = configured_start_voltage
+        initial_write_source = "startup"
 
     # Remember original start settings for recovery bounds / defaults
-    original_start_frequency = configured_start_frequency
-    original_start_voltage = configured_start_voltage
+    original_start_frequency = (
+        current_frequency if hypertune_mode in {"observe", "commission"} else configured_start_frequency
+    )
+    original_start_voltage = (
+        current_voltage if hypertune_mode in {"observe", "commission"} else configured_start_voltage
+    )
     safety_min_frequency = min(min_freq, recovery_frequency)
     safety_min_voltage = min(min_volt, recovery_voltage)
 
@@ -1791,33 +3180,402 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             if "frequency_(mhz)" in tier and "voltage" in tier
         ],
         context={
+            **capability_assessment.context,
+            "device_id": device_id,
             "cooling_profile": config.get("hypertune_cooling_profile", "default"),
             "asic_type": bitaxe_type,
         },
     )
+    timing_margin = TimingMarginController(
+        TimingMarginPolicy.from_config(config),
+        min_frequency=safety_min_frequency,
+        max_frequency=max_freq,
+        min_voltage=safety_min_voltage,
+        max_voltage=max_volt,
+        frequency_step_mhz=max(
+            1, _coerce_int(config.get("frequency_step")) or FREQUENCY_STEP
+        ),
+        max_temperature_c=max_temp,
+        max_power_w=max_watts,
+        max_vr_temperature_c=(
+            None if max_vr_temp == float("inf") else max_vr_temp
+        ),
+        max_error_pct=configured_max_error_pct,
+        initial_point=OperatingPoint(
+            int(current_frequency), int(current_voltage)
+        ),
+        store_path=_timing_margin_state_path(
+            bitaxe_name or configured_miner.get("nickname") or "miner",
+            normalized_mac,
+            logs_dir,
+        ),
+        device_context={
+            **capability_assessment.context,
+            "device_id": device_id,
+        },
+    )
+
+    def _new_commissioner(point: OperatingPoint) -> CommissioningController:
+        return CommissioningController(
+            optimizer,
+            point,
+            minimum_frequency=safety_min_frequency,
+            maximum_frequency=min(
+                int(max_freq), int(recovery_tracker.runtime_max_frequency)
+            ),
+            frequency_step_mhz=config.get("hypertune_commission_frequency_step_mhz", 5),
+            baseline_windows=config.get("hypertune_commission_baseline_windows", 2),
+            confirmations=config.get("hypertune_commission_confirmations", 2),
+            max_duration_seconds=config.get("hypertune_commission_max_duration_seconds", 7200),
+        )
+
+    commissioner = None
+    commission_receipt_saved = False
+    controller = optimizer
+    if hypertune_mode == "commission":
+        commissioner = _new_commissioner(
+            OperatingPoint(int(current_frequency), int(current_voltage))
+        )
+        controller = commissioner
+    elif auto_recommission_pending:
+        auto_recommission_attempt = 1
+        commissioner = _new_commissioner(
+            OperatingPoint(int(current_frequency), int(current_voltage))
+        )
+        controller = commissioner
+
+    pending_setting_verification = None
+    setting_verify_timeout = max(
+        5.0,
+        float(config.get("hypertune_setting_verify_timeout_seconds", 30) or 30),
+    )
+
+    def _apply_settings_logged(core_voltage, frequency, source, reason=""):
+        """Correlate request, HTTP acknowledgement, and later telemetry readback."""
+        nonlocal pending_setting_verification
+        if not capability_control_authorized:
+            message = (
+                f"{bitaxe_ip} -> Firmware capability registry denied a settings "
+                f"write for {device_id}: "
+                + "; ".join(passive_capability_assessment.reasons)
+            )
+            _event(
+                "capability_setting_denied",
+                {
+                    "source": source,
+                    "candidate": {
+                        "frequency_mhz": int(frequency),
+                        "voltage_mv": int(core_voltage),
+                    },
+                    "assessment": passive_capability_assessment.as_dict(),
+                },
+            )
+            log_callback(message, "error")
+            return False, message
+        authorization = recovery_tracker.authorize_candidate(
+            int(frequency),
+            int(core_voltage),
+            current_frequency_mhz=int(current_frequency),
+            current_voltage_mv=int(current_voltage),
+            source=str(source),
+        )
+        authorization_payload = {
+            "candidate": {
+                "frequency_mhz": int(frequency),
+                "voltage_mv": int(core_voltage),
+            },
+            "current": {
+                "frequency_mhz": int(current_frequency),
+                "voltage_mv": int(current_voltage),
+            },
+            "source": source,
+            "authorization": authorization.as_dict(),
+        }
+        _event(
+            "recovery_candidate_authorized"
+            if authorization.allowed
+            else "recovery_candidate_denied",
+            authorization_payload,
+        )
+        if authorization.mode == "shadow" and (
+            authorization.shadow_allowed is not None
+            and authorization.shadow_allowed != authorization.allowed
+        ):
+            _event("recovery_shadow_policy_disagreement", authorization_payload)
+        if not authorization.allowed:
+            message = (
+                f"{bitaxe_ip} -> Recovery policy denied {int(frequency)}MHz/"
+                f"{int(core_voltage)}mV ({source}): {authorization.reason}."
+            )
+            log_callback(message, "warning")
+            return False, message
+        if pending_setting_verification is not None:
+            previous = pending_setting_verification
+            _event(
+                "setting_verification_superseded",
+                {
+                    "source": previous["source"],
+                    "requested": {
+                        "frequency_mhz": previous["frequency_mhz"],
+                        "voltage_mv": previous["voltage_mv"],
+                    },
+                    "superseded_by_source": source,
+                },
+                request_id=previous["request_id"],
+            )
+            pending_setting_verification = None
+        request_id = (
+            run_logger.new_id("setting-request") if run_logger is not None else None
+        )
+        requested = {
+            "frequency_mhz": int(frequency),
+            "voltage_mv": int(core_voltage),
+            "source": source,
+            "reason": reason,
+        }
+        _event("setting_requested", requested, request_id=request_id)
+        request_started = time.monotonic()
+        applied_ok, applied_msg = apply_system_settings(
+            bitaxe_ip, int(core_voltage), int(frequency)
+        )
+        latency_ms = round((time.monotonic() - request_started) * 1000.0, 3)
+        _event(
+            "setting_acknowledged" if applied_ok else "setting_failed",
+            {
+                **requested,
+                "success": applied_ok,
+                "latency_ms": latency_ms,
+                "detail": str(applied_msg).replace(bitaxe_ip, "<miner>"),
+            },
+            request_id=request_id,
+        )
+        if applied_ok:
+            pending_setting_verification = {
+                "request_id": request_id,
+                "frequency_mhz": int(frequency),
+                "voltage_mv": int(core_voltage),
+                "source": source,
+                "requested_monotonic": time.monotonic(),
+            }
+        return applied_ok, applied_msg
+
+    def _verify_pending_setting(info):
+        nonlocal pending_setting_verification
+        pending = pending_setting_verification
+        if not pending or not isinstance(info, dict):
+            return
+        reported_frequency = _coerce_float(info.get("frequency"))
+        reported_voltage = _coerce_float(info.get("coreVoltage"))
+        actual_frequency = _coerce_float(info.get("actualFrequency"))
+        actual_voltage = _coerce_float(info.get("coreVoltageActual"))
+        configured_matches = (
+            reported_frequency is not None
+            and reported_voltage is not None
+            and abs(reported_frequency - pending["frequency_mhz"]) < 0.5
+            and abs(reported_voltage - pending["voltage_mv"]) < 1.0
+        )
+        elapsed = time.monotonic() - pending["requested_monotonic"]
+        if configured_matches:
+            _event(
+                "setting_verified",
+                {
+                    "source": pending["source"],
+                    "verification_latency_seconds": round(elapsed, 6),
+                    "requested": {
+                        "frequency_mhz": pending["frequency_mhz"],
+                        "voltage_mv": pending["voltage_mv"],
+                    },
+                    "reported": {
+                        "frequency_mhz": reported_frequency,
+                        "voltage_mv": reported_voltage,
+                        "actual_frequency_mhz": actual_frequency,
+                        "actual_voltage_mv": actual_voltage,
+                    },
+                },
+                request_id=pending["request_id"],
+            )
+            pending_setting_verification = None
+
+        elif elapsed >= setting_verify_timeout:
+            _event(
+                "setting_verification_mismatch",
+                {
+                    "source": pending["source"],
+                    "verification_latency_seconds": round(elapsed, 6),
+                    "requested": {
+                        "frequency_mhz": pending["frequency_mhz"],
+                        "voltage_mv": pending["voltage_mv"],
+                    },
+                    "reported": {
+                        "frequency_mhz": reported_frequency,
+                        "voltage_mv": reported_voltage,
+                        "actual_frequency_mhz": actual_frequency,
+                        "actual_voltage_mv": actual_voltage,
+                    },
+                },
+                request_id=pending["request_id"],
+            )
+            pending_setting_verification = None
+
+    def _restart_logged(planned, source, reason=""):
+        if not capability_control_authorized:
+            message = (
+                f"Error: {bitaxe_ip} -> Firmware capability registry denied restart "
+                f"actuation for {device_id}."
+            )
+            _event(
+                "capability_restart_denied",
+                {
+                    "planned": bool(planned),
+                    "source": source,
+                    "reason": reason,
+                    "assessment": passive_capability_assessment.as_dict(),
+                },
+            )
+            return message
+        request_id = (
+            run_logger.new_id("restart-request") if run_logger is not None else None
+        )
+        payload = {"planned": bool(planned), "source": source, "reason": reason}
+        _event("restart_requested", payload, request_id=request_id)
+        request_started = time.monotonic()
+        message = restart_bitaxe(bitaxe_ip, planned=bool(planned))
+        success = "Error" not in message
+        _event(
+            "restart_acknowledged" if success else "restart_failed",
+            {
+                **payload,
+                "success": success,
+                "latency_ms": round((time.monotonic() - request_started) * 1000.0, 3),
+                "detail": str(message).replace(bitaxe_ip, "<miner>"),
+            },
+            request_id=request_id,
+        )
+        return message
 
     voltage_range = max_volt - min_volt
 
-    applied_ok, applied_settings = apply_system_settings(bitaxe_ip, current_voltage, current_frequency)
-    log_callback(applied_settings, "info" if applied_ok else "error")
+    applied_ok = True
+    initial_write_required = bool(
+        (
+            hypertune_mode not in {"observe", "commission"}
+            and not active_resume_live
+        )
+        or recovery_enforcement_required
+    )
+    if initial_write_required:
+        write_source = (
+            "persisted_recovery_state"
+            if recovery_enforcement_required
+            else (initial_write_source or "startup")
+        )
+        applied_ok, applied_settings = _apply_settings_logged(
+            current_voltage,
+            current_frequency,
+            write_source,
+            (
+                "enforce persisted safe recovery profile"
+                if recovery_enforcement_required
+                else (
+                    "initialize Active mode at the commissioned anchor"
+                    if write_source == "commissioned_anchor"
+                    else "initialize tuner operating point"
+                )
+            ),
+        )
+        log_callback(applied_settings, "info" if applied_ok else "error")
     if not applied_ok:
         log_callback(
             f"{bitaxe_ip} -> Initial settings could not be applied; stopping this tuner.",
             "error",
         )
         with _active_recovery_tracker_lock:
-            if _active_recovery_trackers.get(bitaxe_ip) is recovery_tracker:
-                _active_recovery_trackers.pop(bitaxe_ip, None)
+            if _active_recovery_trackers.get(device_id) is recovery_tracker:
+                _active_recovery_trackers.pop(device_id, None)
+        if run_logger is not None:
+            run_logger.close("initial_setting_write_failed")
         _unregister_worker(stop_event)
         return
     with _active_hypertune_lock:
-        _active_hypertune_controllers[bitaxe_ip] = optimizer
+        _active_hypertune_controllers[device_id] = controller
+        _active_timing_margin_controllers[device_id] = timing_margin
+        _active_device_hosts[device_id] = bitaxe_ip
+        _active_device_metadata[device_id] = {
+            "mode": hypertune_mode,
+            "policy_overrides": dict(
+                config.get("device_policy_overrides") or {}
+            ),
+            "capability": capability_assessment.as_dict(),
+            "active_authorization": {
+                "required": active_commission_authorization_required,
+                "authorized": active_commission_authorized,
+                "auto_recommission_enabled": auto_recommission_enabled,
+                "auto_recommission_pending": auto_recommission_pending,
+                "auto_recommission_attempt": auto_recommission_attempt,
+                "auto_recommission_retry_at_epoch": auto_recommission_retry_at,
+                "reason": auto_recommission_reason,
+            },
+        }
+        if run_logger is not None:
+            _active_run_loggers[device_id] = run_logger
+
+    def _publish_controller_state():
+        """Keep the live API aligned when Active enters/leaves requalification."""
+        with _active_hypertune_lock:
+            _active_hypertune_controllers[device_id] = controller
+            metadata = _active_device_metadata.get(device_id)
+            if metadata is not None:
+                metadata["active_authorization"] = {
+                    "required": active_commission_authorization_required,
+                    "authorized": active_commission_authorized,
+                    "auto_recommission_enabled": auto_recommission_enabled,
+                    "auto_recommission_pending": auto_recommission_pending,
+                    "auto_recommission_attempt": auto_recommission_attempt,
+                    "auto_recommission_retry_at_epoch": auto_recommission_retry_at,
+                    "reason": auto_recommission_reason,
+                }
+
+    _event(
+        "controller_ready",
+        {
+            "mode": hypertune_mode,
+            "initial_point": OperatingPoint(int(current_frequency), int(current_voltage)).as_dict(),
+            "initial_write_performed": initial_write_required,
+            "initial_write_source": (
+                "persisted_recovery_state"
+                if recovery_enforcement_required
+                else (
+                    None
+                    if active_resume_live
+                    else initial_write_source or "startup"
+                    if hypertune_mode not in {"observe", "commission"}
+                    else None
+                )
+            ),
+            "controller": controller.status(),
+            "timing_margin": timing_margin.status(),
+        },
+    )
 
     # ---- Settling + observation window ----
     last_setting_change_time = time.time()
-    startup_soak_required = safe_start_enabled and not recent_recovery_state
+    startup_soak_required = (
+        safe_start_enabled
+        and hypertune_mode not in {"observe", "commission"}
+        and (
+            hypertune_mode == "active"
+            or not recent_recovery_state
+        )
+    )
     startup_soak_complete = not startup_soak_required
     startup_healthy_since = None
+    # Active mode is authorized to begin at its freshly commissioned anchor.
+    # The startup soak must qualify that exact point; otherwise the generic
+    # governor branch below would silently pull the miner back to the recovery
+    # floor before any bridge evidence could be collected.  A later recovery
+    # cooldown still uses the recovery profile as its hold point.
+    startup_hold_frequency = int(current_frequency)
+    startup_hold_voltage = int(current_voltage)
     observation_samples = deque()
 
     # ---- Undervoltage tracking / recovery state ----
@@ -1840,7 +3598,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     last_startup_health_log_time = 0.0
 
     last_config_refresh = 0
-    config = load_config()
+    last_deferred_mode = None
+    global_config = load_config()
+    config = effective_config_for_miner(global_config, configured_miner)
 
     # Fixed auto-tuner sample interval (seconds)
     SAMPLE_INTERVAL = 5.0
@@ -1854,14 +3614,77 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
 
             # Periodically reload config so UI changes take effect without restart
             if now - last_config_refresh > 5:
-                config = load_config()
+                global_config = load_config()
+                refreshed_miner = next(
+                    (
+                        item
+                        for item in global_config.get("miners", [])
+                        if canonical_device_id(item.get("mac")) == device_id
+                    ),
+                    configured_miner,
+                )
+                config = effective_config_for_miner(
+                    global_config,
+                    refreshed_miner,
+                )
+                configured_miner = refreshed_miner
+                refreshed_host = normalize_miner_host(
+                    configured_miner.get("ip") or bitaxe_ip
+                )
+                if refreshed_host != bitaxe_ip:
+                    _event(
+                        "device_host_change_requires_restart",
+                        {
+                            "old_host": bitaxe_ip,
+                            "new_host": refreshed_host,
+                            "device_id": device_id,
+                        },
+                    )
+                    log_callback(
+                        f"{bitaxe_ip} -> Configured host for {device_id} changed "
+                        f"to {refreshed_host}; stopping this worker so a new "
+                        "session can verify the MAC at the new address.",
+                        "warning",
+                    )
+                    break
                 last_config_refresh = now
                 recovery_tracker.update_policy(RecoveryPolicy.from_config(config))
                 optimizer.update_policy(OptimizerPolicy.from_config(config))
+                timing_margin.update_policy(TimingMarginPolicy.from_config(config))
+                configure_weather(global_config)
+                with _active_hypertune_lock:
+                    metadata = _active_device_metadata.get(device_id)
+                    if metadata is not None:
+                        metadata["policy_overrides"] = dict(
+                            config.get("device_policy_overrides") or {}
+                        )
+                requested_mode = str(
+                    config.get("hypertune_mode", hypertune_mode) or hypertune_mode
+                ).strip().lower()
+                if requested_mode != hypertune_mode and requested_mode != last_deferred_mode:
+                    _event(
+                        "mode_change_deferred",
+                        {
+                            "running_mode": hypertune_mode,
+                            "requested_mode": requested_mode,
+                            "reason": "controller mode changes require a tuner restart",
+                        },
+                    )
+                    log_callback(
+                        f"{bitaxe_ip} -> Hypertune mode changed to {requested_mode}; "
+                        "restart this tuner session to apply it.",
+                        "warning",
+                    )
+                    last_deferred_mode = requested_mode
+                elif requested_mode == hypertune_mode:
+                    last_deferred_mode = None
             recovery_tracker.refresh(now)
+            _drain_recovery_constraint_events()
+            current_environment = get_weather_snapshot(now)
             can_optimize_now = (
                 recovery_tracker.can_optimize(now)
                 and startup_soak_complete
+                and active_commission_authorized
             )
 
             effective_max_frequency = min(
@@ -1907,6 +3730,17 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
 
             if isinstance(info, str):
                 log_callback(info, "error")
+                if run_logger is not None:
+                    run_logger.record_sample(
+                        {
+                            "api_success": False,
+                            "api_failure_count": recovery_tracker.api_failure_count + 1,
+                            "requested_frequency_mhz": current_frequency,
+                            "requested_voltage_mv": current_voltage,
+                            "environment": current_environment,
+                        },
+                        pending_request_id=(pending_setting_verification or {}).get("request_id"),
+                    )
                 # A healthy soak must be continuous even when the outage is too
                 # short to qualify as a crash-level API failure.
                 startup_healthy_since = None
@@ -1931,6 +3765,18 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                             "consecutive_failures": recovery_tracker.api_failure_count,
                         },
                     )
+                    _event(
+                        "api_outage",
+                        {
+                            "consecutive_failures": recovery_tracker.api_failure_count,
+                            "controller_state_invalidated": True,
+                        },
+                    )
+                    if run_logger is not None:
+                        run_logger.dump_incident(
+                            "api_outage",
+                            {"consecutive_failures": recovery_tracker.api_failure_count},
+                        )
                     log_callback(
                         f"{bitaxe_ip} -> Crash recovery: API has failed "
                         f"{recovery_tracker.api_failure_count} consecutive polls. "
@@ -1944,8 +3790,42 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             if not isinstance(info, dict):
                 log_callback(f"{bitaxe_ip} -> Unexpected system info format: {info}", "error")
                 recovery_tracker.note_api_failure(now)
+                _event("invalid_telemetry_response", {"response_type": type(info).__name__})
                 stop_event.wait(SAMPLE_INTERVAL)
                 continue
+
+            observed_mac = _normalize_mac(
+                info.get("macAddr") or info.get("mac") or ""
+            )
+            observed_context = capability_context(info)
+            expected_fingerprint = capability_assessment.context.get("fingerprint")
+            observed_fingerprint = observed_context.get("fingerprint")
+            if (
+                observed_mac != normalized_mac
+                or observed_fingerprint != expected_fingerprint
+            ):
+                identity_reason = (
+                    "live MAC changed or became unavailable"
+                    if observed_mac != normalized_mac
+                    else "firmware/capability context changed"
+                )
+                payload = {
+                    "reason": identity_reason,
+                    "device_id": device_id,
+                    "configured_mac_verified": False,
+                    "expected_capability_fingerprint": expected_fingerprint,
+                    "observed_capability_fingerprint": observed_fingerprint,
+                }
+                _event("device_identity_lost", payload)
+                if run_logger is not None:
+                    run_logger.dump_incident("device_identity_lost", payload)
+                log_callback(
+                    f"{bitaxe_ip} -> Stable device binding lost ({identity_reason}); "
+                    "stopping this worker without another settings write. Restart "
+                    "the session after verifying the configured device.",
+                    "error",
+                )
+                break
 
             pre_reconnect_frequency = current_frequency
             pre_reconnect_voltage = current_voltage
@@ -1954,6 +3834,22 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 board_version=info.get("boardVersion"),
                 asic_model=info.get("ASICModel") or info.get("asicModel"),
             )
+            _verify_pending_setting(info)
+            if run_logger is not None:
+                run_logger.record_sample(
+                    {
+                        **safe_telemetry_snapshot(info),
+                        "api_success": True,
+                        "requested_frequency_mhz": current_frequency,
+                        "requested_voltage_mv": current_voltage,
+                        "recovery_runtime_max_frequency_mhz": recovery_tracker.runtime_max_frequency,
+                        "recovery_hold": recovery_tracker.hold,
+                        "controller_phase": controller.status().get("phase"),
+                        "controller_role": controller.status().get("role"),
+                        "environment": current_environment,
+                    },
+                    pending_request_id=(pending_setting_verification or {}).get("request_id"),
+                )
             reconnect_status = recovery_tracker.note_api_success(info, now)
             planned_reboot = (
                 reconnect_status.rebooted
@@ -1981,12 +3877,26 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 if reported_frequency and reported_voltage:
                     current_frequency = reported_frequency
                     current_voltage = reported_voltage
+                if commissioner is not None:
+                    commissioner.note_external_action(
+                        "API reconnect invalidated commissioning; holding reconciled point",
+                        OperatingPoint(int(current_frequency), int(current_voltage)),
+                    )
                 append_recovery_event(
                     recovery_tracker.event_path,
                     {
                         "event": "api_reconnected",
                         "outage_seconds": reconnect_status.outage_seconds,
                         "rebooted": reconnect_status.rebooted,
+                        "telemetry": safe_telemetry_snapshot(info),
+                    },
+                )
+                _event(
+                    "api_reconnected",
+                    {
+                        "outage_seconds": reconnect_status.outage_seconds,
+                        "rebooted": reconnect_status.rebooted,
+                        "planned_reboot": planned_reboot,
                         "telemetry": safe_telemetry_snapshot(info),
                     },
                 )
@@ -2003,6 +3913,54 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         "and failed-profile quarantine were not changed.",
                         "info",
                     )
+
+            # Reconcile writes made by firmware or another operator/tool. This is
+            # especially important in observe mode: evidence must describe the
+            # live requested point, not the point seen only at initial attachment.
+            reported_frequency = _coerce_int(info.get("frequency"))
+            reported_voltage = _coerce_int(info.get("coreVoltage"))
+            if (
+                pending_setting_verification is None
+                and reported_frequency
+                and reported_voltage
+                and (
+                    reported_frequency != int(current_frequency)
+                    or reported_voltage != int(current_voltage)
+                )
+            ):
+                previous_point = OperatingPoint(
+                    int(current_frequency), int(current_voltage)
+                )
+                current_frequency = reported_frequency
+                current_voltage = reported_voltage
+                reconciled_point = OperatingPoint(
+                    int(current_frequency), int(current_voltage)
+                )
+                _event(
+                    "external_setting_change_detected",
+                    {
+                        "previous_point": previous_point.as_dict(),
+                        "reported_point": reconciled_point.as_dict(),
+                    },
+                )
+                log_callback(
+                    f"{bitaxe_ip} -> External settings change detected; reconciled "
+                    f"monitoring to {current_frequency}MHz/{current_voltage}mV.",
+                    "warning",
+                )
+                optimizer.reset(
+                    reconciled_point,
+                    "external settings change invalidated optimizer evidence",
+                )
+                if commissioner is not None:
+                    commissioner.note_external_action(
+                        "external settings change ended commissioning",
+                        reconciled_point,
+                    )
+                _reset_observation()
+                window_hashrate_history.clear()
+                last_setting_change_time = now
+                settle_until = last_setting_change_time + settle_time
 
             # Target hashrate priority:
             #  1) miners[].target_hashrate in config.json (if set)
@@ -2081,8 +4039,15 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 or _coerce_float(info.get("frequency"))
                 or float(current_frequency)
             )
+            startup_expected_hashrate = (
+                float(expected_hashrate)
+                * (float(startup_hold_frequency) / expected_reference_frequency)
+                if expected_hashrate and expected_reference_frequency > 0
+                else max(1.0, float(startup_hold_frequency) * 2.04)
+            )
             recovery_expected_hashrate = (
-                float(expected_hashrate) * (float(recovery_frequency) / expected_reference_frequency)
+                float(expected_hashrate)
+                * (float(recovery_frequency) / expected_reference_frequency)
                 if expected_hashrate and expected_reference_frequency > 0
                 else max(1.0, float(recovery_frequency) * 2.04)
             )
@@ -2090,9 +4055,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             if not startup_soak_complete:
                 startup_healthy, startup_reasons = evaluate_recovery_health(
                     info,
-                    expected_hashrate=recovery_expected_hashrate,
-                    recovery_frequency=recovery_frequency,
-                    recovery_voltage=recovery_voltage,
+                    expected_hashrate=startup_expected_hashrate,
+                    recovery_frequency=startup_hold_frequency,
+                    recovery_voltage=startup_hold_voltage,
                     policy=recovery_tracker.policy,
                 )
                 if startup_healthy:
@@ -2111,13 +4076,15 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     if now - last_startup_health_log_time >= 60.0:
                         log_callback(
                             f"{bitaxe_ip} -> Safe startup is not yet healthy; "
-                            f"holding the recovery profile ({'; '.join(startup_reasons)}).",
+                            f"holding {startup_hold_frequency}MHz/"
+                            f"{startup_hold_voltage}mV ({'; '.join(startup_reasons)}).",
                             "warning",
                         )
                         last_startup_health_log_time = now
                 can_optimize_now = (
                     recovery_tracker.can_optimize(now)
                     and startup_soak_complete
+                    and active_commission_authorized
                 )
 
             detection_grace_until = last_setting_change_time + max(settle_time, 60.0)
@@ -2128,6 +4095,44 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 detection_allowed=now >= detection_grace_until,
                 now=now,
             )
+            for transition in recovery_tracker.consume_zero_hash_transitions():
+                transition_name = transition.get("transition")
+                if transition_name == "started":
+                    starts_last_hour = int(transition.get("starts_last_hour") or 1)
+                    _event("transient_zero_hash_started", transition)
+                    repeat_text = (
+                        f" This is occurrence {starts_last_hour} in the last hour."
+                        if starts_last_hour > 1
+                        else ""
+                    )
+                    log_callback(
+                        f"{bitaxe_ip} -> Instantaneous hashrate reported zero; "
+                        "tuning evidence is paused while mining liveness is "
+                        f"corroborated for up to "
+                        f"{recovery_tracker.policy.zero_hash_seconds}s. The miner "
+                        f"is not classified as crashed.{repeat_text}",
+                        "warning" if starts_last_hour >= 3 else "info",
+                    )
+                    last_zero_hash_log_time = now
+                elif transition_name == "cleared":
+                    _event("transient_zero_hash_cleared", transition)
+                    reason = str(transition.get("reason") or "telemetry recovered")
+                    duration = float(transition.get("duration_seconds") or 0.0)
+                    accepted_delta = transition.get("accepted_share_delta")
+                    liveness_text = (
+                        f"; accepted shares advanced by {accepted_delta:g}"
+                        if isinstance(accepted_delta, (int, float))
+                        and accepted_delta > 0
+                        else ""
+                    )
+                    log_callback(
+                        f"{bitaxe_ip} -> Transient zero-hash reading cleared after "
+                        f"{duration:.1f}s ({reason.replace('_', ' ')}"
+                        f"{liveness_text}); no crash recovery or settings change "
+                        "was performed.",
+                        "info",
+                    )
+                    last_zero_hash_log_time = 0.0
             if unexpected_reboot and crash_signal is None and recovery_tracker.policy.enabled:
                 crash_signal = CrashSignal(
                     "unexpected_reset",
@@ -2155,15 +4160,94 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     # outage, which is the profile that plausibly caused it.
                     failed_frequency = pre_reconnect_frequency
                     failed_voltage = pre_reconnect_voltage
+                    failed_actual = {
+                        "frequency_mhz": _coerce_float(info.get("actualFrequency")),
+                        "voltage_mv": _coerce_float(info.get("coreVoltageActual")),
+                    }
                 else:
-                    failed_frequency = (
-                        _coerce_float(info.get("actualFrequency"))
-                        or _coerce_float(info.get("frequency"))
-                        or current_frequency
+                    # A regulator-off/zero-hash collapse often reports an actual
+                    # PLL value near 50 MHz.  Quarantining that collapsed symptom
+                    # incorrectly caps the miner at its factory floor.  Attribute
+                    # the failure to the requested point that was operating when
+                    # the collapse began, and retain actual telemetry separately.
+                    (
+                        failed_frequency,
+                        failed_voltage,
+                        failed_actual,
+                    ) = _failed_requested_point(
+                        info,
+                        current_frequency,
+                        current_voltage,
                     )
-                    failed_voltage = (
-                        _coerce_float(info.get("coreVoltage"))
-                        or current_voltage
+                if active_commission_authorization_required:
+                    # A crash revokes the current worker's authorization too;
+                    # gating only the next process start would let this same
+                    # Active session resume exploration after its cooldown.
+                    active_commission_authorized = False
+                    invalidated_at = time.time()
+                    invalidation_payload = {
+                        "version": COMMISSION_RECEIPT_VERSION,
+                        "issued_at_epoch": invalidated_at,
+                        "issued_at_utc": datetime.fromtimestamp(
+                            invalidated_at, timezone.utc
+                        ).isoformat(timespec="milliseconds"),
+                        "outcome": "invalidated",
+                        "reason": "Active authorization revoked after a crash",
+                        "crash_reason": crash_signal.reason,
+                        "device_id": device_id,
+                        "device_context": dict(capability_assessment.context),
+                        "automatic_recommission_eligible": (
+                            auto_recommission_enabled
+                        ),
+                        "failed_point": {
+                            "frequency_mhz": failed_frequency,
+                            "voltage_mv": failed_voltage,
+                        },
+                        "configured_bounds": configured_bounds,
+                    }
+                    invalidated_ok, invalidated_detail = _save_commission_receipt(
+                        commission_receipt_path, invalidation_payload
+                    )
+                    _event(
+                        "commission_receipt_invalidated_after_crash",
+                        {
+                            "success": invalidated_ok,
+                            "detail": (
+                                os.path.basename(invalidated_detail)
+                                if invalidated_ok
+                                else invalidated_detail
+                            ),
+                            "failed_point": invalidation_payload["failed_point"],
+                            "automatic_recommission_enabled": (
+                                auto_recommission_enabled
+                            ),
+                        },
+                    )
+                    if auto_recommission_enabled:
+                        log_callback(
+                            f"{bitaxe_ip} -> Active authorization revoked after "
+                            f"{crash_signal.reason}. After recovery verifies and the "
+                            "cooldown ends, Active will automatically run bounded "
+                            "safe requalification before tuning resumes.",
+                            "warning",
+                        )
+                    else:
+                        log_callback(
+                            f"{bitaxe_ip} -> Active authorization revoked after "
+                            f"{crash_signal.reason}; recovery remains enabled, but no "
+                            "further tuning is allowed until Commission passes again.",
+                            "warning",
+                        )
+                if run_logger is not None:
+                    run_logger.dump_incident(
+                        crash_signal.reason,
+                        {
+                            "message": crash_signal.message,
+                            "failed_frequency_mhz": failed_frequency,
+                            "failed_voltage_mv": failed_voltage,
+                            "collapsed_actual_point": failed_actual,
+                            "environment": current_environment,
+                        },
                     )
                 recovered, recovered_info, _ = _perform_crash_recovery(
                     bitaxe_ip,
@@ -2175,6 +4259,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     recovery_expected_hashrate,
                     log_callback,
                     stop_event,
+                    apply_callback=_apply_settings_logged,
+                    restart_callback=_restart_logged,
+                    event_callback=_event,
+                    environment=current_environment,
                 )
                 current_frequency = recovery_frequency
                 current_voltage = recovery_voltage
@@ -2193,6 +4281,58 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     "crash recovery returned the miner to its safe profile",
                     preserve_profiles=False,
                 )
+                if commissioner is not None:
+                    commissioner.note_external_action(
+                        "crash recovery superseded commissioning",
+                        OperatingPoint(int(current_frequency), int(current_voltage)),
+                    )
+                if (
+                    recovered
+                    and active_commission_authorization_required
+                    and auto_recommission_enabled
+                    and not recovery_tracker.hold
+                ):
+                    auto_recommission_pending = True
+                    auto_recommission_reason = (
+                        f"automatic requalification queued after "
+                        f"{crash_signal.reason}"
+                    )
+                    auto_recommission_attempt = 1
+                    auto_recommission_attempt_announced = 0
+                    auto_recommission_retry_at = max(
+                        time.time(), recovery_tracker.cooldown_until
+                    )
+                    commission_receipt_saved = False
+                    commissioner = _new_commissioner(
+                        OperatingPoint(
+                            int(recovery_frequency), int(recovery_voltage)
+                        )
+                    )
+                    controller = commissioner
+                    _event(
+                        "active_auto_recommission_queued",
+                        {
+                            "reason": auto_recommission_reason,
+                            "attempt": auto_recommission_attempt,
+                            "cooldown_until_epoch": (
+                                recovery_tracker.cooldown_until
+                            ),
+                            "runtime_max_frequency_mhz": (
+                                recovery_tracker.runtime_max_frequency
+                            ),
+                        },
+                    )
+                    log_callback(
+                        f"{bitaxe_ip} -> Recovery verified. Automatic safe "
+                        "requalification is queued for the end of the cooldown; "
+                        "Active will resume without an operator mode change.",
+                        "warning",
+                    )
+                elif hypertune_mode == "active":
+                    auto_recommission_pending = False
+                    commissioner = None
+                    controller = optimizer
+                _publish_controller_state()
                 if recovered_info:
                     recovery_tracker.note_api_success(recovered_info)
                 stop_event.wait(SAMPLE_INTERVAL)
@@ -2208,20 +4348,32 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 # The persistence timer is part of crash classification, not
                 # tuning evidence. In particular, zero hash must never be read as
                 # spare headroom during the grace period before recovery fires.
-                if now - last_zero_hash_log_time >= 15.0:
-                    elapsed = (
-                        max(0, int(now - recovery_tracker.zero_hash_since))
-                        if recovery_tracker.zero_hash_since is not None
-                        else 0
+                if (
+                    recovery_tracker.zero_hash_since is not None
+                    and now - last_zero_hash_log_time >= 15.0
+                ):
+                    elapsed = max(
+                        0,
+                        int(now - recovery_tracker.zero_hash_since),
                     )
                     remaining = max(
                         0,
                         recovery_tracker.policy.zero_hash_seconds - elapsed,
                     )
+                    pending_payload = {
+                        "elapsed_seconds": elapsed,
+                        "remaining_seconds": remaining,
+                        "baseline_accepted_shares": (
+                            recovery_tracker.zero_hash_started_accepted
+                        ),
+                        "telemetry": safe_telemetry_snapshot(info),
+                    }
+                    _event("transient_zero_hash_pending", pending_payload)
                     log_callback(
-                        f"{bitaxe_ip} -> Zero hashrate observed; holding all "
-                        f"adjustments while crash detection confirms persistence "
-                        f"({remaining}s remaining).",
+                        f"{bitaxe_ip} -> Instantaneous zero-hash telemetry has "
+                        f"persisted for {elapsed}s without accepted-share progress. "
+                        f"Adjustments remain paused; it will be classified as a "
+                        f"crash in {remaining}s if liveness does not return.",
                         "warning",
                     )
                     last_zero_hash_log_time = now
@@ -2432,7 +4584,27 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     )
 
                 if new_voltage != current_voltage or new_frequency != current_frequency:
-                    applied_ok, applied_settings = apply_system_settings(bitaxe_ip, new_voltage, new_frequency)
+                    if run_logger is not None:
+                        run_logger.dump_incident(
+                            "instantaneous_safety_derate",
+                            {
+                                "reason": reason_text,
+                                "from": {
+                                    "frequency_mhz": current_frequency,
+                                    "voltage_mv": current_voltage,
+                                },
+                                "to": {
+                                    "frequency_mhz": new_frequency,
+                                    "voltage_mv": new_voltage,
+                                },
+                            },
+                        )
+                    applied_ok, applied_settings = _apply_settings_logged(
+                        new_voltage,
+                        new_frequency,
+                        "instantaneous_safety",
+                        reason_text,
+                    )
                     log_callback(applied_settings, "info" if applied_ok else "error")
                     if applied_ok:
                         current_voltage, current_frequency = new_voltage, new_frequency
@@ -2442,6 +4614,11 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                             ),
                             "instantaneous safety governor changed the operating point",
                         )
+                        if commissioner is not None:
+                            commissioner.note_external_action(
+                                "instantaneous safety governor superseded commissioning",
+                                OperatingPoint(int(current_frequency), int(current_voltage)),
+                            )
                     # Reset settle/observation only when something actually changed;
                     # holding at the minimum must not starve the observation window.
                     last_setting_change_time = time.time()
@@ -2480,6 +4657,42 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 "error_pct": float(error_pct) if error_pct is not None else None,
                 "expected_hashrate": _coerce_float(info.get("expectedHashrate")),
                 "input_voltage_mv": input_voltage_read,
+                "weather_valid": bool(current_environment.get("valid")),
+                "outdoor_temperature_c": (
+                    current_environment.get("temperature_c")
+                    if current_environment.get("valid")
+                    else None
+                ),
+                "outdoor_humidity_pct": (
+                    current_environment.get("relative_humidity_pct")
+                    if current_environment.get("valid")
+                    else None
+                ),
+                "outdoor_dew_point_c": (
+                    current_environment.get("dew_point_c")
+                    if current_environment.get("valid")
+                    else None
+                ),
+                "outdoor_apparent_temperature_c": (
+                    current_environment.get("apparent_temperature_c")
+                    if current_environment.get("valid")
+                    else None
+                ),
+                "cloud_cover_pct": (
+                    current_environment.get("cloud_cover_pct")
+                    if current_environment.get("valid")
+                    else None
+                ),
+                "shortwave_radiation_w_m2": (
+                    current_environment.get("shortwave_radiation_w_m2")
+                    if current_environment.get("valid")
+                    else None
+                ),
+                "wind_speed_kmh": (
+                    current_environment.get("wind_speed_kmh")
+                    if current_environment.get("valid")
+                    else None
+                ),
             })
 
             if len(observation_samples) < required_samples:
@@ -2505,12 +4718,80 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             tuning_observation = _build_tuning_observation(
                 stats, current_frequency, current_voltage
             )
+            tuning_observation.mining_paused = _active_telemetry_flag(
+                info.get("miningPaused")
+            )
+            tuning_observation.fault_active = any(
+                _active_telemetry_flag(info.get(key))
+                for key in ("power_fault", "hardware_fault")
+            )
+            window_id = (
+                run_logger.new_id("window") if run_logger is not None else ""
+            )
             if (
                 int(current_frequency) == int(recovery_frequency)
                 and int(current_voltage) == int(recovery_voltage)
             ):
                 optimizer.note_environment_baseline(tuning_observation)
-            optimizer_status = optimizer.status()
+            controller_status = controller.status()
+            active_trial_id = controller_status.get("active_trial_id")
+            preflight = optimizer.preflight(tuning_observation)
+            qualified_environment = {
+                "valid": bool(
+                    tuning_observation.weather_valid_ratio is not None
+                    and tuning_observation.weather_valid_ratio >= 0.5
+                    and tuning_observation.outdoor_temperature_c is not None
+                ),
+                "temperature_c": tuning_observation.outdoor_temperature_c,
+                "relative_humidity_pct": tuning_observation.outdoor_humidity_pct,
+                "dew_point_c": tuning_observation.outdoor_dew_point_c,
+                "apparent_temperature_c": (
+                    tuning_observation.outdoor_apparent_temperature_c
+                ),
+                "weather_valid_ratio": tuning_observation.weather_valid_ratio,
+            }
+            recovery_tracker.note_qualified_window(
+                int(current_frequency),
+                int(current_voltage),
+                eligible=bool(preflight.get("eligible")),
+                environment=qualified_environment,
+                now=now,
+            )
+            _drain_recovery_constraint_events()
+            effective_max_frequency = min(
+                max_freq,
+                recovery_tracker.runtime_max_frequency,
+            )
+            can_optimize_now = (
+                recovery_tracker.can_optimize(now)
+                and startup_soak_complete
+                and active_commission_authorized
+            )
+            _event(
+                "preflight_completed",
+                {
+                    "result": preflight,
+                    "point": tuning_observation.point.as_dict(),
+                },
+                window_id=window_id or None,
+                trial_id=active_trial_id,
+            )
+            _event(
+                "window_completed",
+                {
+                    "sample_count": len(samples_list),
+                    "requested_duration_seconds": refresh_interval,
+                    "observation": tuning_observation.as_dict(),
+                    "recovery": {
+                        "can_optimize": can_optimize_now,
+                        "hold": recovery_tracker.hold,
+                        "runtime_max_frequency_mhz": recovery_tracker.runtime_max_frequency,
+                    },
+                    "controller_before": controller_status,
+                },
+                window_id=window_id or None,
+                trial_id=active_trial_id,
+            )
 
             # Track peak hashrate seen so far (window averages)
             if avg_hash_rate > peak_hash_rate:
@@ -2519,10 +4800,13 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             # CSV logging (observation-window averages) -> per-miner file keyed by MAC
             logs_dir = config.get("logs_dir", DEFAULT_LOGS_DIR) or DEFAULT_LOGS_DIR
             csv_path = _metrics_csv_path(runtime_name, runtime_mac or "", logs_dir=logs_dir)
-            _append_metrics_to_csv(
-                csv_path,
-                {
+            metrics_row = {
                     "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                    "session_id": run_logger.session_id if run_logger is not None else "",
+                    "window_id": window_id,
+                    "trial_id": active_trial_id or "",
+                    "hypertune_mode": hypertune_mode,
                     "name": runtime_name,
                     "mac": runtime_mac,
                     "ip": bitaxe_ip,
@@ -2551,24 +4835,73 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     "min_input_voltage_mv": round(tuning_observation.min_input_voltage_mv, 3) if tuning_observation.min_input_voltage_mv is not None else "",
                     "fan_rpm": round(tuning_observation.fan_rpm, 3) if tuning_observation.fan_rpm is not None else "",
                     "domain_spread_ratio": round(tuning_observation.domain_spread_ratio, 6) if tuning_observation.domain_spread_ratio is not None else "",
+                    "domain_min_max_ratio": round(tuning_observation.domain_min_max_ratio, 6) if tuning_observation.domain_min_max_ratio is not None else "",
+                    "domain_min_median_ratio": round(tuning_observation.domain_min_median_ratio, 6) if tuning_observation.domain_min_median_ratio is not None else "",
+                    "domain_hashrates_ghs": json.dumps(
+                        list(tuning_observation.domain_hashrates_ghs),
+                        separators=(",", ":"),
+                    ) if tuning_observation.domain_hashrates_ghs is not None else "",
+                    "domain_p10_hashrates_ghs": json.dumps(
+                        list(tuning_observation.domain_p10_hashrates_ghs),
+                        separators=(",", ":"),
+                    ) if tuning_observation.domain_p10_hashrates_ghs is not None else "",
+                    "domain_near_zero_ratios": json.dumps(
+                        list(tuning_observation.domain_near_zero_ratios),
+                        separators=(",", ":"),
+                    ) if tuning_observation.domain_near_zero_ratios is not None else "",
+                    "collapsed_domain_indexes": json.dumps(
+                        list(tuning_observation.collapsed_domain_indexes),
+                        separators=(",", ":"),
+                    ),
                     "accepted_delta": tuning_observation.accepted_delta if tuning_observation.accepted_delta is not None else "",
                     "rejected_delta": tuning_observation.rejected_delta if tuning_observation.rejected_delta is not None else "",
-                    "optimizer_phase": optimizer_status["phase"],
-                    "optimizer_role": optimizer_status["role"],
-                    "environment_bucket": optimizer_status["environment_bucket"],
-                },
+                    "optimizer_phase": controller_status["phase"],
+                    "optimizer_role": controller_status["role"],
+                    "timing_margin_phase": timing_margin.status()["phase"],
+                    "environment_bucket": controller_status["environment_bucket"],
+                    "weather_valid_ratio": round(tuning_observation.weather_valid_ratio, 6) if tuning_observation.weather_valid_ratio is not None else "",
+                    "outdoor_temperature_c": round(tuning_observation.outdoor_temperature_c, 3) if tuning_observation.outdoor_temperature_c is not None else "",
+                    "outdoor_humidity_pct": round(tuning_observation.outdoor_humidity_pct, 3) if tuning_observation.outdoor_humidity_pct is not None else "",
+                    "outdoor_dew_point_c": round(tuning_observation.outdoor_dew_point_c, 3) if tuning_observation.outdoor_dew_point_c is not None else "",
+                    "outdoor_apparent_temperature_c": round(tuning_observation.outdoor_apparent_temperature_c, 3) if tuning_observation.outdoor_apparent_temperature_c is not None else "",
+                    "outdoor_temperature_slope_c_per_hour": round(tuning_observation.outdoor_temperature_slope_c_per_hour, 6) if tuning_observation.outdoor_temperature_slope_c_per_hour is not None else "",
+                    "asic_outdoor_delta_c": round(tuning_observation.asic_outdoor_delta_c, 3) if tuning_observation.asic_outdoor_delta_c is not None else "",
+                    "vr_outdoor_delta_c": round(tuning_observation.vr_outdoor_delta_c, 3) if tuning_observation.vr_outdoor_delta_c is not None else "",
+                    "cloud_cover_pct": round(float(stats["avg_cloud_cover_pct"]), 3) if stats.get("avg_cloud_cover_pct") is not None else "",
+                    "shortwave_radiation_w_m2": round(float(stats["avg_shortwave_radiation_w_m2"]), 3) if stats.get("avg_shortwave_radiation_w_m2") is not None else "",
+                    "wind_speed_kmh": round(float(stats["avg_wind_speed_kmh"]), 3) if stats.get("avg_wind_speed_kmh") is not None else "",
+                }
+            metrics_written = (
+                run_logger.record_csv(csv_path, CSV_FIELDS, metrics_row)
+                if run_logger is not None
+                else _append_metrics_to_csv(csv_path, metrics_row)
             )
+            if not metrics_written:
+                _event(
+                    "legacy_metrics_write_failed",
+                    {"file": os.path.basename(csv_path)},
+                    window_id=window_id or None,
+                    trial_id=active_trial_id,
+                )
 
             # Log ONLY the averaged observation (one line per observation window)
             jth_text = f"{avg_j_per_th:.2f} J/TH" if isinstance(avg_j_per_th, (int, float)) and avg_j_per_th is not None else "N/A"
             err_text = f"{err_pct_win:.3f}%" if isinstance(err_pct_win, (int, float)) and err_pct_win is not None else "N/A"
+            outdoor_text = (
+                f"{tuning_observation.outdoor_temperature_c:.1f}°C/"
+                f"{tuning_observation.outdoor_humidity_pct:.0f}%RH"
+                if tuning_observation.outdoor_temperature_c is not None
+                and tuning_observation.outdoor_humidity_pct is not None
+                else "N/A"
+            )
 
             log_callback(
                 f"{bitaxe_ip} -> Observation ({int(refresh_interval)}s, {required_samples} samples): "
                 f"AvgFreq {avg_frequency:.0f}MHz | AvgVolt {avg_voltage:.0f}mV | "
                 f"AvgTemp {avg_temp:.2f}°C | AvgVR {avg_vr_temp:.2f}°C | "
                 f"AvgHash {avg_hash_rate:.0f}/{target_hashrate:.0f} GH/s | "
-                f"AvgPower {avg_power:.2f}W | AvgEff {jth_text} | AvgErr {err_text}",
+                f"AvgPower {avg_power:.2f}W | AvgEff {jth_text} | AvgErr {err_text} | "
+                f"Outdoor {outdoor_text}",
                 "info"
             )
 
@@ -2611,7 +4944,12 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                     f"{bitaxe_ip} -> {label}: applying {freq_mhz} MHz / {volt_mv} mV and rebooting.",
                                     "error",
                                 )
-                                applied_ok, applied_msg = apply_system_settings(bitaxe_ip, int(volt_mv), int(freq_mhz))
+                                applied_ok, applied_msg = _apply_settings_logged(
+                                    int(volt_mv),
+                                    int(freq_mhz),
+                                    "legacy_flatline_recovery",
+                                    label,
+                                )
                                 log_callback(applied_msg, "info" if applied_ok else "error")
                                 if not applied_ok:
                                     return False
@@ -2633,7 +4971,11 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                     "legacy flatline recovery changed the operating profile",
                                     preserve_profiles=False,
                                 )
-                                restart_msg = restart_bitaxe(bitaxe_ip)
+                                restart_msg = _restart_logged(
+                                    True,
+                                    "legacy_flatline_recovery",
+                                    label,
+                                )
                                 restart_ok = "Error" not in restart_msg
                                 log_callback(restart_msg, "warning" if restart_ok else "error")
                                 return restart_ok
@@ -2786,7 +5128,27 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                             stop_event.wait(SAMPLE_INTERVAL)
                             continue
 
-            # ---- Error-rate based recovery (stability) ----
+            # Domain-aware timing-margin diagnosis owns error/domain/yield
+            # recovery in Active mode.  It is deliberately evaluated before the
+            # legacy frequency-first ladder so a domain which disappears and
+            # stops contributing errors cannot masquerade as a healthy recovery.
+            timing_policy_active = bool(
+                timing_margin.policy.enabled and hypertune_mode == "active"
+            )
+            timing_decision = timing_margin.observe(
+                tuning_observation,
+                active_mode=(hypertune_mode == "active"),
+                can_adjust=can_optimize_now,
+                now=now,
+            )
+            _event(
+                "timing_margin_decision",
+                timing_decision.as_dict(),
+                window_id=window_id or None,
+                trial_id=timing_decision.details.get("trial_id"),
+            )
+
+            # ---- Error-rate based recovery (legacy fallback) ----
             try:
                 max_error_pct = float(miner_cfg.get("max_error_pct", DEFAULT_MAX_ERROR_PCT))
             except (TypeError, ValueError):
@@ -2795,7 +5157,12 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 max_error_pct = DEFAULT_MAX_ERROR_PCT
 
             # Enter error-recovery mode if average error exceeds the configured maximum.
-            if err_pct_win is not None and (not error_recovery_mode) and err_pct_win > max_error_pct:
+            if (
+                not timing_policy_active
+                and err_pct_win is not None
+                and (not error_recovery_mode)
+                and err_pct_win > max_error_pct
+            ):
                 error_recovery_mode = True
                 error_recovery_target = max_error_pct / 2.0
                 error_recovery_frequency_steps = 0
@@ -2809,7 +5176,12 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 )
 
             # Exit error-recovery mode once average error is at/below the target.
-            if error_recovery_mode and err_pct_win is not None and error_recovery_target is not None and err_pct_win <= error_recovery_target:
+            if (
+                error_recovery_mode
+                and err_pct_win is not None
+                and error_recovery_target is not None
+                and err_pct_win <= error_recovery_target
+            ):
                 log_callback(
                     f"{bitaxe_ip} -> AvgErr {err_pct_win:.3f}% <= target {error_recovery_target:.3f}%. Exiting error-recovery mode.",
                     "info",
@@ -2873,14 +5245,36 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             new_voltage, new_frequency = current_voltage, current_frequency
             decision_note = None
             optimizer_managed_change = False
+            timing_managed_change = False
+            optimizer_decision = None
             # True when the undervolt-recovery ladder itself lowers frequency, so
             # the "reduced frequency -> exit undervolt mode" rule below doesn't
             # cancel the ladder after its first step.
             undervolt_freq_step = False
 
-            # 1) Hashrate/domain recovery is frequency-first. A drop is not unique
-            # evidence of undervoltage, so voltage is never added blindly here.
-            if undervolt_mode and undervolt_target_hash is not None:
+            # 1) Active-mode timing-margin diagnosis has already separated
+            # instability evidence from hard voltage safety.  Its hold/change
+            # decision supersedes legacy error and domain recovery for this
+            # evidence window.
+            if timing_decision.handled:
+                decision_note = (
+                    f"{bitaxe_ip} -> Timing margin "
+                    f"[{timing_margin.phase.value}/{timing_decision.action}]: "
+                    f"{timing_decision.reason}"
+                )
+                if timing_decision.point is not None:
+                    new_frequency = timing_decision.point.frequency_mhz
+                    new_voltage = timing_decision.point.voltage_mv
+                    timing_managed_change = True
+                error_recovery_mode = False
+                error_recovery_target = None
+                error_recovery_frequency_steps = 0
+                undervolt_mode = False
+                undervolt_target_hash = None
+
+            # 2) Legacy fallback for configurations which explicitly disable the
+            # domain-aware timing-margin controller.
+            elif undervolt_mode and undervolt_target_hash is not None:
                 if avg_hash_rate >= undervolt_target_hash:
                     undervolt_mode = False
                     undervolt_target_hash = None
@@ -2906,8 +5300,13 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         undervolt_mode = False
                         undervolt_target_hash = None
 
-            # 2) Normal tuning logic (only if not in undervoltage mode)
-            if not stop_event.is_set() and (not undervolt_mode):
+            # 3) Normal tuning logic (only if no stability controller handled
+            # the window).
+            if (
+                not stop_event.is_set()
+                and (not undervolt_mode)
+                and not timing_decision.handled
+            ):
                 if avg_power > max_watts or avg_temp > max_temp or avg_vr_temp > max_vr_temp:
                     # Average limits exceeded -> step down
                     reason_text = _format_exceeded_safety(avg_power, avg_temp, avg_vr_temp, max_watts, max_temp, max_vr_temp)
@@ -2955,6 +5354,209 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                             "(frequency-first derating)."
                         )
 
+                elif hypertune_mode == "observe" and not error_recovery_mode:
+                    optimizer_decision = optimizer.observe_only(tuning_observation)
+                    decision_note = (
+                        f"{bitaxe_ip} -> Hypertune [observe/champion]: "
+                        f"{optimizer_decision.reason}. No optimizer setting write is permitted."
+                    )
+
+                elif (
+                    hypertune_mode == "commission"
+                    and can_optimize_now
+                    and not error_recovery_mode
+                ):
+                    optimizer_decision = commissioner.observe(
+                        tuning_observation,
+                        can_optimize=True,
+                    )
+                    decision_note = (
+                        f"{bitaxe_ip} -> Hypertune commissioning "
+                        f"[{optimizer_decision.phase.value}/"
+                        f"{optimizer_decision.role.value}]: "
+                        f"{optimizer_decision.reason}"
+                    )
+                    if optimizer_decision.point is not None:
+                        new_frequency = optimizer_decision.point.frequency_mhz
+                        new_voltage = optimizer_decision.point.voltage_mv
+                        optimizer_managed_change = True
+
+                elif (
+                    hypertune_mode == "active"
+                    and auto_recommission_pending
+                    and not error_recovery_mode
+                ):
+                    requalification_wait_reason = None
+                    requalification_remaining = 0
+                    if not startup_soak_complete:
+                        healthy_elapsed = (
+                            now - startup_healthy_since
+                            if startup_healthy_since is not None
+                            else 0.0
+                        )
+                        requalification_remaining = max(
+                            0,
+                            int(
+                                math.ceil(
+                                    startup_soak_seconds - healthy_elapsed
+                                )
+                            ),
+                        )
+                        requalification_wait_reason = "healthy startup soak"
+                    elif not recovery_tracker.can_optimize(now):
+                        requalification_remaining = max(
+                            0,
+                            int(
+                                math.ceil(
+                                    recovery_tracker.cooldown_until - now
+                                )
+                            ),
+                        )
+                        requalification_wait_reason = "recovery cooldown"
+                    elif now < auto_recommission_retry_at:
+                        requalification_remaining = max(
+                            0,
+                            int(math.ceil(auto_recommission_retry_at - now)),
+                        )
+                        requalification_wait_reason = "retry backoff"
+                    elif pending_setting_verification is not None:
+                        requalification_wait_reason = (
+                            "previous settings verification"
+                        )
+
+                    if requalification_wait_reason is not None:
+                        decision_note = (
+                            f"{bitaxe_ip} -> Automatic post-crash requalification "
+                            f"is waiting for {requalification_wait_reason}"
+                            + (
+                                f" ({requalification_remaining}s remaining)."
+                                if requalification_remaining > 0
+                                else "."
+                            )
+                            + " Holding the verified safe recovery profile."
+                        )
+                    else:
+                        safe_point = OperatingPoint(
+                            int(recovery_frequency), int(recovery_voltage)
+                        )
+                        if (
+                            int(current_frequency) != safe_point.frequency_mhz
+                            or int(current_voltage) != safe_point.voltage_mv
+                        ) and commissioner is None:
+                            new_frequency = safe_point.frequency_mhz
+                            new_voltage = safe_point.voltage_mv
+                            decision_note = (
+                                f"{bitaxe_ip} -> Automatic post-crash "
+                                "requalification is returning to the exact safe "
+                                f"origin {new_frequency}MHz/{new_voltage}mV before "
+                                "starting a bounded reversible check."
+                            )
+                        else:
+                            if commissioner is None:
+                                auto_recommission_attempt += 1
+                                commissioner = _new_commissioner(safe_point)
+                                controller = commissioner
+                                commission_receipt_saved = False
+                                _publish_controller_state()
+                            if (
+                                auto_recommission_attempt_announced
+                                != auto_recommission_attempt
+                            ):
+                                auto_recommission_attempt_announced = (
+                                    auto_recommission_attempt
+                                )
+                                _event(
+                                    "active_auto_recommission_started",
+                                    {
+                                        "attempt": auto_recommission_attempt,
+                                        "origin": safe_point.as_dict(),
+                                        "runtime_max_frequency_mhz": (
+                                            recovery_tracker.runtime_max_frequency
+                                        ),
+                                    },
+                                    window_id=window_id or None,
+                                )
+                                log_callback(
+                                    f"{bitaxe_ip} -> Automatic post-crash safe "
+                                    f"requalification attempt "
+                                    f"{auto_recommission_attempt} started.",
+                                    "warning",
+                                )
+                            optimizer_decision = commissioner.observe(
+                                tuning_observation,
+                                can_optimize=True,
+                            )
+                            decision_note = (
+                                f"{bitaxe_ip} -> Automatic post-crash "
+                                f"requalification "
+                                f"[{optimizer_decision.phase.value}/"
+                                f"{optimizer_decision.role.value}]: "
+                                f"{optimizer_decision.reason}"
+                            )
+                            if optimizer_decision.point is not None:
+                                new_frequency = (
+                                    optimizer_decision.point.frequency_mhz
+                                )
+                                new_voltage = optimizer_decision.point.voltage_mv
+                                optimizer_managed_change = True
+
+                            automatic_status = commissioner.status()
+                            if automatic_status.get("outcome") in {
+                                "failed",
+                                "inconclusive",
+                            }:
+                                retry_base = _coerce_int(
+                                    config.get(
+                                        "hypertune_auto_recommission_retry_seconds",
+                                        1800,
+                                    )
+                                ) or 1800
+                                retry_maximum = _coerce_int(
+                                    config.get(
+                                        "hypertune_auto_recommission_max_retry_seconds",
+                                        21600,
+                                    )
+                                ) or 21600
+                                retry_delay = _auto_recommission_retry_delay(
+                                    auto_recommission_attempt,
+                                    base_seconds=retry_base,
+                                    maximum_seconds=retry_maximum,
+                                )
+                                auto_recommission_retry_at = now + retry_delay
+                                auto_recommission_reason = str(
+                                    automatic_status.get("last_reason")
+                                    or "automatic requalification did not pass"
+                                )
+                                _event(
+                                    "active_auto_recommission_retry_scheduled",
+                                    {
+                                        "attempt": auto_recommission_attempt,
+                                        "outcome": automatic_status.get(
+                                            "outcome"
+                                        ),
+                                        "reason": auto_recommission_reason,
+                                        "retry_delay_seconds": retry_delay,
+                                        "retry_at_epoch": (
+                                            auto_recommission_retry_at
+                                        ),
+                                    },
+                                    window_id=window_id or None,
+                                )
+                                decision_note += (
+                                    f" Automatic retry scheduled in "
+                                    f"{retry_delay}s; the safe profile remains "
+                                    "authoritative."
+                                )
+                                commissioner = None
+                                controller = optimizer
+                                optimizer.reset(
+                                    safe_point,
+                                    "automatic post-crash requalification "
+                                    "scheduled a bounded retry",
+                                    preserve_profiles=False,
+                                )
+                                _publish_controller_state()
+
                 elif not can_optimize_now:
                     if not startup_soak_complete:
                         healthy_elapsed = (
@@ -2967,6 +5569,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                             int(math.ceil(startup_soak_seconds - healthy_elapsed)),
                         )
                         lock_name = "safe startup soak"
+                    elif not active_commission_authorized:
+                        remaining = 0
+                        lock_name = "manual Commission authorization"
                     else:
                         remaining = max(
                             0,
@@ -2977,20 +5582,50 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     # soak.  Do not immediately climb back toward the profile
                     # which just failed.
                     if (
-                        current_frequency != recovery_frequency
-                        or current_voltage != recovery_voltage
+                        current_frequency
+                        != (
+                            startup_hold_frequency
+                            if not startup_soak_complete
+                            else recovery_frequency
+                        )
+                        or current_voltage
+                        != (
+                            startup_hold_voltage
+                            if not startup_soak_complete
+                            else recovery_voltage
+                        )
                     ):
-                        new_frequency = recovery_frequency
-                        new_voltage = recovery_voltage
+                        if not startup_soak_complete:
+                            new_frequency = startup_hold_frequency
+                            new_voltage = startup_hold_voltage
+                            hold_description = "commissioned startup anchor"
+                        else:
+                            new_frequency = recovery_frequency
+                            new_voltage = recovery_voltage
+                            hold_description = "safe recovery profile"
                         decision_note = (
+                            f"{bitaxe_ip} -> {lock_name.capitalize()} is required. "
+                            f"Returning to the {hold_description} "
+                            f"{new_frequency}MHz/{new_voltage}mV."
+                            if not active_commission_authorized
+                            else
                             f"{bitaxe_ip} -> {lock_name.capitalize()} active for another "
-                            f"{remaining}s. Returning to the safe profile "
+                            f"{remaining}s. Returning to the {hold_description} "
                             f"{new_frequency}MHz/{new_voltage}mV."
                         )
                     else:
+                        hold_description = (
+                            "commissioned startup anchor"
+                            if not startup_soak_complete
+                            else "verified safe recovery profile"
+                        )
                         decision_note = (
+                            f"{bitaxe_ip} -> {lock_name.capitalize()} is required. "
+                            f"Holding the {hold_description}."
+                            if not active_commission_authorized
+                            else
                             f"{bitaxe_ip} -> {lock_name.capitalize()} active for another "
-                            f"{remaining}s. Holding the verified safe profile."
+                            f"{remaining}s. Holding the {hold_description}."
                         )
 
                 elif (
@@ -3061,7 +5696,12 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                             f"{new_frequency}MHz while holding {new_voltage}mV "
                             f"(target <= {target_err:.3f}%)."
                         )
-                    elif error_recovery_frequency_steps > 0 and electrical_headroom and current_voltage < max_volt:
+                    elif (
+                        error_recovery_frequency_steps > 0
+                        and electrical_headroom
+                        and current_voltage < max_volt
+                        and hypertune_mode not in {"observe", "commission"}
+                    ):
                         new_voltage = min(current_voltage + voltage_step, max_volt)
                         decision_note = (
                             f"{bitaxe_ip} -> Error rate remains high after frequency "
@@ -3163,13 +5803,23 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         # below the optimization floor. Re-enter that range in
                         # bounded steps while maintaining an appropriate voltage.
                         ramp_step = max(
-                            frequency_step,
-                            recovery_tracker.policy.derate_step_mhz,
+                            1,
+                            min(
+                                frequency_step,
+                                _coerce_int(
+                                    config.get(
+                                        "hypertune_bridge_frequency_step_mhz",
+                                        frequency_step,
+                                    )
+                                )
+                                or frequency_step,
+                            ),
                         )
-                        candidate_frequency = min(
+                        candidate_frequency = _next_bridge_frequency(
+                            current_frequency,
                             min_freq,
-                            current_frequency + ramp_step,
                             effective_max_frequency,
+                            ramp_step,
                         )
                         if tier_list:
                             candidate_voltage = get_tier_voltage_for_freq(
@@ -3198,10 +5848,20 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                 else:
                                     new_frequency = candidate_frequency
                                     new_voltage = candidate_voltage
-                                    decision_note = (
-                                        f"{bitaxe_ip} -> Safe-start ramp: stepping to "
-                                        f"{new_frequency}MHz/{new_voltage}mV."
-                                    )
+                                    if (
+                                        new_frequency == current_frequency
+                                        and new_voltage == current_voltage
+                                    ):
+                                        decision_note = _bridge_cap_hold_note(
+                                            bitaxe_ip,
+                                            effective_max_frequency,
+                                            min_freq,
+                                        )
+                                    else:
+                                        decision_note = (
+                                            f"{bitaxe_ip} -> Safe-start ramp: stepping to "
+                                            f"{new_frequency}MHz/{new_voltage}mV."
+                                        )
                         elif current_voltage < min_volt:
                             if can_increase_volt:
                                 new_voltage = min(
@@ -3220,10 +5880,17 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                 )
                         else:
                             new_frequency = candidate_frequency
-                            decision_note = (
-                                f"{bitaxe_ip} -> Safe-start ramp: increasing frequency "
-                                f"to {new_frequency}MHz."
-                            )
+                            if new_frequency == current_frequency:
+                                decision_note = _bridge_cap_hold_note(
+                                    bitaxe_ip,
+                                    effective_max_frequency,
+                                    min_freq,
+                                )
+                            else:
+                                decision_note = (
+                                    f"{bitaxe_ip} -> Safe-start ramp: increasing frequency "
+                                    f"to {new_frequency}MHz."
+                                )
 
                     elif tier_list:
                         # With safe pairing enforced, step up along the tier table so
@@ -3301,36 +5968,444 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     limit = _limiting_safety_measure(avg_temp, avg_power, avg_vr_temp, avg_hash_rate, target_hashrate, max_temp, max_watts, max_vr_temp, temp_tolerance, current_frequency, current_voltage, max_freq, max_volt)
                     decision_note = f"{bitaxe_ip} -> No adjustment needed based on observation averages. Limiting: {limit}."
 
+            # Apply learned timing floors and exact-pair cooldowns to every
+            # non-diagnostic candidate, including safe-start and optimizer
+            # requests.  A required floor is prepared at the current frequency
+            # first so frequency and VCORE are not changed simultaneously.
+            timing_candidate_review = None
+            proposed_change = (
+                int(new_voltage) != int(current_voltage)
+                or int(new_frequency) != int(current_frequency)
+            )
+            if (
+                proposed_change
+                and timing_policy_active
+                and not timing_managed_change
+            ):
+                timing_candidate_review = timing_margin.review_candidate(
+                    tuning_observation,
+                    OperatingPoint(int(new_frequency), int(new_voltage)),
+                    now=now,
+                )
+                if not timing_candidate_review["allowed"]:
+                    optimizer_was_managing = optimizer_managed_change
+                    new_frequency = current_frequency
+                    new_voltage = current_voltage
+                    optimizer_managed_change = False
+                    decision_note = (
+                        f"{bitaxe_ip} -> Timing-margin candidate guard: "
+                        f"{timing_candidate_review['reason']} Holding current point."
+                    )
+                    if optimizer_was_managing:
+                        optimizer.reset(
+                            OperatingPoint(
+                                int(current_frequency), int(current_voltage)
+                            ),
+                            "timing-margin evidence rejected the proposed candidate",
+                        )
+                elif timing_candidate_review.get("redirected"):
+                    redirected = timing_candidate_review["point"]
+                    new_frequency = redirected.frequency_mhz
+                    new_voltage = redirected.voltage_mv
+                    optimizer_managed_change = False
+                    timing_managed_change = True
+                    decision_note = (
+                        f"{bitaxe_ip} -> Timing-margin candidate guard: "
+                        f"{timing_candidate_review['reason']}"
+                    )
+
             # Apply changes (if any)
             old_freq = current_frequency
             changed = (int(new_voltage) != int(current_voltage)) or (int(new_frequency) != int(current_frequency))
+
+            if commissioner is not None and not commission_receipt_saved:
+                receipt_status = commissioner.status()
+                if (
+                    receipt_status.get("phase") == TunePhase.COMMISSION_COMPLETE.value
+                    and receipt_status.get("outcome") == "passed"
+                    and pending_setting_verification is None
+                ):
+                    receipt_payload = _build_commission_receipt(
+                        receipt_status,
+                        configured_bounds=configured_bounds,
+                        recovery_point=OperatingPoint(
+                            int(recovery_frequency), int(recovery_voltage)
+                        ),
+                        system_info=info,
+                        device_id=device_id,
+                        current_capability_context=capability_assessment.context,
+                        session_id=(
+                            run_logger.session_id if run_logger is not None else ""
+                        ),
+                        observation=tuning_observation,
+                    )
+                    receipt_ok, receipt_detail = _save_commission_receipt(
+                        commission_receipt_path, receipt_payload
+                    )
+                    _event(
+                        "commission_receipt_saved"
+                        if receipt_ok
+                        else "commission_receipt_failed",
+                        {
+                            "success": receipt_ok,
+                            "detail": (
+                                os.path.basename(receipt_detail)
+                                if receipt_ok
+                                else receipt_detail
+                            ),
+                            "anchor_point": receipt_status.get("anchor_point"),
+                        },
+                        window_id=window_id or None,
+                    )
+                    if receipt_ok:
+                        commission_receipt_saved = True
+                        if hypertune_mode == "active" and auto_recommission_pending:
+                            completed_attempt = auto_recommission_attempt
+                            anchor_payload = receipt_status.get("anchor_point") or {}
+                            active_anchor = OperatingPoint(
+                                int(anchor_payload["frequency_mhz"]),
+                                int(anchor_payload["voltage_mv"]),
+                            )
+                            active_receipt = receipt_payload
+                            active_commission_authorized = True
+                            auto_recommission_pending = False
+                            auto_recommission_reason = (
+                                "automatic post-crash requalification passed"
+                            )
+                            auto_recommission_retry_at = 0.0
+                            optimizer.reset(
+                                active_anchor,
+                                auto_recommission_reason,
+                                preserve_profiles=False,
+                            )
+                            commissioner = None
+                            controller = optimizer
+                            _publish_controller_state()
+                            _event(
+                                "active_auto_recommission_completed",
+                                {
+                                    "attempt": completed_attempt,
+                                    "anchor_point": active_anchor.as_dict(),
+                                    "receipt": os.path.basename(
+                                        commission_receipt_path
+                                    ),
+                                    "runtime_max_frequency_mhz": (
+                                        recovery_tracker.runtime_max_frequency
+                                    ),
+                                },
+                                window_id=window_id or None,
+                            )
+                            decision_note = (
+                                f"{bitaxe_ip} -> Automatic post-crash safe "
+                                f"requalification passed at "
+                                f"{active_anchor.frequency_mhz}MHz/"
+                                f"{active_anchor.voltage_mv}mV. Active authorization "
+                                "was restored; the guarded recovery bridge will "
+                                "resume on the next qualified window."
+                            )
+                        else:
+                            log_callback(
+                                f"{bitaxe_ip} -> Commissioning receipt saved for "
+                                f"{receipt_status.get('anchor_point')}.",
+                                "success",
+                            )
+                    else:
+                        commissioner.note_external_action(
+                            "commissioning evidence passed but its Active-mode "
+                            "receipt could not be persisted",
+                            OperatingPoint(
+                                int(current_frequency), int(current_voltage)
+                            ),
+                        )
+                        decision_note = (
+                            f"{bitaxe_ip} -> Commissioning receipt persistence "
+                            f"failed ({receipt_detail}); Active mode remains blocked."
+                        )
+                        if hypertune_mode == "active" and auto_recommission_pending:
+                            retry_base = _coerce_int(
+                                config.get(
+                                    "hypertune_auto_recommission_retry_seconds",
+                                    1800,
+                                )
+                            ) or 1800
+                            retry_maximum = _coerce_int(
+                                config.get(
+                                    "hypertune_auto_recommission_max_retry_seconds",
+                                    21600,
+                                )
+                            ) or 21600
+                            retry_delay = _auto_recommission_retry_delay(
+                                auto_recommission_attempt,
+                                base_seconds=retry_base,
+                                maximum_seconds=retry_maximum,
+                            )
+                            auto_recommission_retry_at = now + retry_delay
+                            auto_recommission_reason = (
+                                "passed evidence could not be persisted: "
+                                f"{receipt_detail}"
+                            )
+                            _event(
+                                "active_auto_recommission_retry_scheduled",
+                                {
+                                    "attempt": auto_recommission_attempt,
+                                    "reason": auto_recommission_reason,
+                                    "retry_delay_seconds": retry_delay,
+                                    "retry_at_epoch": auto_recommission_retry_at,
+                                },
+                                window_id=window_id or None,
+                            )
+                            commissioner = None
+                            controller = optimizer
+                            optimizer.reset(
+                                OperatingPoint(
+                                    int(recovery_frequency),
+                                    int(recovery_voltage),
+                                ),
+                                "automatic requalification receipt persistence "
+                                "failed; retry scheduled",
+                                preserve_profiles=False,
+                            )
+                            _publish_controller_state()
+
+            controller_after = controller.status()
+            decision_details = (
+                dict(optimizer_decision.details) if optimizer_decision is not None else {}
+            )
+            decision_trial_id = (
+                decision_details.get("trial_id")
+                or decision_details.get("completed_trial_id")
+                or controller_after.get("active_trial_id")
+                or active_trial_id
+            )
+            _event(
+                "decision",
+                {
+                    "reason": decision_note or "no decision note",
+                    "changed": changed,
+                    "from": {
+                        "frequency_mhz": current_frequency,
+                        "voltage_mv": current_voltage,
+                    },
+                    "to": {
+                        "frequency_mhz": int(new_frequency),
+                        "voltage_mv": int(new_voltage),
+                    },
+                    "optimizer_decision": (
+                        optimizer_decision.as_dict() if optimizer_decision is not None else None
+                    ),
+                    "timing_margin_decision": timing_decision.as_dict(),
+                    "timing_candidate_review": timing_candidate_review,
+                    "controller_after": controller_after,
+                    "timing_margin_after": timing_margin.status(),
+                },
+                window_id=window_id or None,
+                trial_id=decision_trial_id,
+            )
+            if optimizer_decision is not None and decision_details.get("trial_id"):
+                _event(
+                    "trial_started",
+                    decision_details,
+                    window_id=window_id or None,
+                    trial_id=decision_details["trial_id"],
+                )
+            if optimizer_decision is not None and decision_details.get("comparison"):
+                _event(
+                    "trial_completed",
+                    decision_details,
+                    window_id=window_id or None,
+                    trial_id=(
+                        decision_details.get("completed_trial_id")
+                        or decision_details.get("trial_id")
+                    ),
+                )
+            if decision_details.get("promoted"):
+                _event(
+                    "champion_promoted",
+                    decision_details,
+                    window_id=window_id or None,
+                    trial_id=decision_trial_id,
+                )
+            if timing_decision.action == "voltage_probe":
+                _event(
+                    "timing_margin_probe_requested",
+                    timing_decision.as_dict(),
+                    window_id=window_id or None,
+                    trial_id=timing_decision.details.get("trial_id"),
+                )
+            elif timing_decision.action == "qualified":
+                _event(
+                    "timing_margin_floor_qualified",
+                    timing_decision.as_dict(),
+                    window_id=window_id or None,
+                    trial_id=timing_decision.details.get("trial_id"),
+                )
+            elif timing_decision.action in {
+                "frequency_derate",
+                "rollback_derate",
+            }:
+                _event(
+                    "timing_margin_derate",
+                    timing_decision.as_dict(),
+                    window_id=window_id or None,
+                    trial_id=timing_decision.details.get("trial_id"),
+                )
+            if controller_status.get("phase") != controller_after.get("phase"):
+                _event(
+                    "phase_changed",
+                    {
+                        "from": controller_status.get("phase"),
+                        "to": controller_after.get("phase"),
+                        "reason": decision_note,
+                    },
+                    window_id=window_id or None,
+                    trial_id=decision_trial_id,
+                )
 
             if decision_note:
                 # Log the decision note (once per window)
                 log_callback(decision_note, "info" if "Holding" in decision_note or "No adjustment" in decision_note else "warning" if "Dropping" in decision_note or "Stepping down" in decision_note else "info")
 
             if changed:
-                applied_ok, applied_settings = apply_system_settings(bitaxe_ip, int(new_voltage), int(new_frequency))
+                if (
+                    run_logger is not None
+                    and not optimizer_managed_change
+                    and (
+                        "safety limit" in (decision_note or "").lower()
+                        or error_recovery_mode
+                        or timing_managed_change
+                    )
+                ):
+                    run_logger.dump_incident(
+                        (
+                            "timing_margin_adjustment"
+                            if timing_managed_change
+                            else "averaged_safety_derate"
+                            if not error_recovery_mode
+                            else "error_recovery_adjustment"
+                        ),
+                        {
+                            "reason": decision_note,
+                            "window_id": window_id,
+                            "from": {
+                                "frequency_mhz": current_frequency,
+                                "voltage_mv": current_voltage,
+                            },
+                            "to": {
+                                "frequency_mhz": new_frequency,
+                                "voltage_mv": new_voltage,
+                            },
+                        },
+                    )
+                apply_source = (
+                    "timing_margin"
+                    if timing_managed_change
+                    else hypertune_mode
+                    if optimizer_managed_change
+                    else "safety_recovery_or_legacy"
+                )
+                candidate_authorization = recovery_tracker.authorize_candidate(
+                    int(new_frequency),
+                    int(new_voltage),
+                    current_frequency_mhz=int(current_frequency),
+                    current_voltage_mv=int(current_voltage),
+                    source=apply_source,
+                )
+                required_alternate_voltage = (
+                    candidate_authorization.required_min_voltage_mv
+                )
+                if (
+                    not candidate_authorization.allowed
+                    and optimizer_managed_change
+                    and required_alternate_voltage is not None
+                    and int(new_voltage) < int(required_alternate_voltage) <= int(max_volt)
+                ):
+                    alternate_authorization = recovery_tracker.authorize_candidate(
+                        int(new_frequency),
+                        int(required_alternate_voltage),
+                        current_frequency_mhz=int(current_frequency),
+                        current_voltage_mv=int(current_voltage),
+                        source=apply_source,
+                    )
+                    if alternate_authorization.allowed:
+                        _event(
+                            "recovery_candidate_redirected",
+                            {
+                                "from": {
+                                    "frequency_mhz": int(new_frequency),
+                                    "voltage_mv": int(new_voltage),
+                                },
+                                "to": {
+                                    "frequency_mhz": int(new_frequency),
+                                    "voltage_mv": int(required_alternate_voltage),
+                                },
+                                "reason": candidate_authorization.reason,
+                                "constraint_ids": list(
+                                    candidate_authorization.constraint_ids
+                                ),
+                            },
+                        )
+                        new_voltage = int(required_alternate_voltage)
+                        decision_note = (
+                            f"{decision_note} Recovery policy substituted an "
+                            f"alternate {new_voltage}mV pairing for the quarantined "
+                            "failed voltage."
+                        ).strip()
+                        # The controller proposed a different point; after the
+                        # successful write it must restart evidence collection at
+                        # the actual recovery-directed point.
+                        optimizer_managed_change = False
+                applied_ok, applied_settings = _apply_settings_logged(
+                    int(new_voltage),
+                    int(new_frequency),
+                    apply_source,
+                    decision_note,
+                )
                 log_callback(applied_settings, "info" if applied_ok else "error")
                 if applied_ok:
                     current_voltage, current_frequency = int(new_voltage), int(new_frequency)
                     last_setting_change_time = time.time()
+                    applied_point = OperatingPoint(
+                        int(current_frequency), int(current_voltage)
+                    )
+                    if timing_managed_change:
+                        timing_margin.note_timing_action_applied(applied_point)
+                    else:
+                        timing_margin.note_external_action(
+                            applied_point,
+                            "non-timing controller changed the operating point",
+                        )
                     if not optimizer_managed_change:
+                        optimizer.reset(
+                            applied_point,
+                            "safety/recovery/startup logic changed the operating point",
+                        )
+                        if commissioner is not None:
+                            commissioner.note_external_action(
+                                "safety/recovery logic superseded commissioning",
+                                OperatingPoint(int(current_frequency), int(current_voltage)),
+                            )
+                    if error_recovery_mode and current_frequency < old_freq:
+                        error_recovery_frequency_steps += 1
+                else:
+                    failed_point = OperatingPoint(
+                        int(new_frequency), int(new_voltage)
+                    )
+                    if timing_managed_change:
+                        timing_margin.note_write_failed(
+                            failed_point, str(applied_settings)
+                        )
+                    if optimizer_managed_change:
                         optimizer.reset(
                             OperatingPoint(
                                 int(current_frequency), int(current_voltage)
                             ),
-                            "safety/recovery/startup logic changed the operating point",
+                            "optimizer setting write failed; trial evidence discarded",
                         )
-                    if error_recovery_mode and current_frequency < old_freq:
-                        error_recovery_frequency_steps += 1
-                elif optimizer_managed_change:
-                    optimizer.reset(
-                        OperatingPoint(
-                            int(current_frequency), int(current_voltage)
-                        ),
-                        "optimizer setting write failed; trial evidence discarded",
-                    )
+                        if commissioner is not None:
+                            commissioner.note_external_action(
+                                "commissioning setting write failed; holding current point",
+                                OperatingPoint(int(current_frequency), int(current_voltage)),
+                            )
 
                 # Track consecutive frequency increases for hashrate-drop detection
                 if current_frequency > old_freq:
@@ -3356,14 +6431,45 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
 
         except Exception as e:
             log_callback(f"{bitaxe_ip} -> UNCAUGHT ERROR: {str(e)}", "error")
+            _event(
+                "control_loop_exception",
+                {"exception_type": type(e).__name__, "message": str(e)},
+            )
+            if run_logger is not None:
+                run_logger.dump_incident(
+                    "control_loop_exception",
+                    {"exception_type": type(e).__name__, "message": str(e)},
+                )
             stop_event.wait(SAMPLE_INTERVAL)
 
     with _active_recovery_tracker_lock:
-        if _active_recovery_trackers.get(bitaxe_ip) is recovery_tracker:
-            _active_recovery_trackers.pop(bitaxe_ip, None)
+        if _active_recovery_trackers.get(device_id) is recovery_tracker:
+            _active_recovery_trackers.pop(device_id, None)
     with _active_hypertune_lock:
-        if _active_hypertune_controllers.get(bitaxe_ip) is optimizer:
-            _active_hypertune_controllers.pop(bitaxe_ip, None)
+        if _active_hypertune_controllers.get(device_id) is controller:
+            _active_hypertune_controllers.pop(device_id, None)
+        if _active_timing_margin_controllers.get(device_id) is timing_margin:
+            _active_timing_margin_controllers.pop(device_id, None)
+        if _active_run_loggers.get(device_id) is run_logger:
+            _active_run_loggers.pop(device_id, None)
+        _active_device_hosts.pop(device_id, None)
+        _active_device_metadata.pop(device_id, None)
+    if run_logger is not None:
+        run_logger.close(
+            "operator_stop" if stop_event.is_set() else "control_loop_exit",
+            {
+                "final_requested_point": OperatingPoint(
+                    int(current_frequency), int(current_voltage)
+                ).as_dict(),
+                "controller": controller.status(),
+                "device_context": dict(optimizer.context),
+                "recovery": {
+                    "hold": recovery_tracker.hold,
+                    "hold_reason": recovery_tracker.hold_reason,
+                    "runtime_max_frequency_mhz": recovery_tracker.runtime_max_frequency,
+                },
+            },
+        )
     _unregister_worker(stop_event)
     log_callback(f"{bitaxe_ip} -> Autotuning stopped.", "warning")
 
@@ -3401,6 +6507,28 @@ def _apply_best_settings_for_all(log_callback=None):
         if not ip:
             skipped.append({"name": name, "mac": mac, "ip": ip, "reason": "missing ip"})
             continue
+        if not mac:
+            skipped.append(
+                {
+                    "name": name,
+                    "mac": mac,
+                    "ip": ip,
+                    "reason": "stable MAC identity is required",
+                }
+            )
+            continue
+        try:
+            device_cfg = effective_config_for_miner(cfg, m)
+        except ValueError as exc:
+            skipped.append(
+                {
+                    "name": name,
+                    "mac": mac,
+                    "ip": ip,
+                    "reason": f"invalid per-device policy: {exc}",
+                }
+            )
+            continue
 
         csv_path = _find_metrics_csv_for_mac(mac, logs_dir=logs_dir)
         if not csv_path or not os.path.exists(csv_path):
@@ -3418,14 +6546,121 @@ def _apply_best_settings_for_all(log_callback=None):
             max_watts=m.get("max_watts"),
             max_vr_temp=m.get("max_vr_temp"),
             max_error_pct=m.get("max_error_pct", DEFAULT_MAX_ERROR_PCT),
-            efficiency_hashrate_tolerance_pct=cfg.get(
+            efficiency_hashrate_tolerance_pct=device_cfg.get(
                 "hypertune_efficiency_hashrate_tolerance_pct", 0.0
             ),
-            min_profile_visits=cfg.get("hypertune_challenger_confirmations", 2),
+            min_profile_visits=device_cfg.get(
+                "hypertune_challenger_confirmations", 2
+            ),
         )
 
         if not best:
             skipped.append({"name": name, "mac": mac, "ip": ip, "reason": "no usable rows"})
+            continue
+
+        recovery_state_path, recovery_event_path = recovery_paths(
+            logs_dir,
+            name,
+            mac,
+        )
+        persisted_safe_frequency = None
+        persisted_safe_voltage = None
+        try:
+            with open(recovery_state_path, "r", encoding="utf-8") as handle:
+                persisted_recovery = json.load(handle)
+            if isinstance(persisted_recovery, dict):
+                persisted_safe_frequency = _coerce_int(
+                    persisted_recovery.get("safe_frequency_mhz")
+                )
+                persisted_safe_voltage = _coerce_int(
+                    persisted_recovery.get("safe_voltage_mv")
+                )
+        except (OSError, ValueError, TypeError):
+            pass
+        safe_frequency = (
+            _coerce_int(m.get("recovery_freq"))
+            or persisted_safe_frequency
+            or _coerce_int(m.get("min_freq"))
+            or 1
+        )
+        safe_voltage = (
+            _coerce_int(m.get("recovery_volt"))
+            or persisted_safe_voltage
+            or _coerce_int(m.get("min_volt"))
+            or 1
+        )
+        recovery_tracker = RecoveryTracker(
+            RecoveryPolicy.from_config(device_cfg),
+            configured_max_frequency=(
+                _coerce_int(m.get("max_freq")) or safe_frequency
+            ),
+            safe_frequency=safe_frequency,
+            safe_voltage=safe_voltage,
+            state_path=recovery_state_path,
+            event_path=recovery_event_path,
+        )
+        authorization = recovery_tracker.authorize_candidate(
+            int(best["frequency_mhz"]),
+            int(best["voltage_mv"]),
+            source="apply_best",
+        )
+        if not authorization.allowed:
+            append_recovery_event(
+                recovery_event_path,
+                {
+                    "event": "apply_best_candidate_denied",
+                    "candidate": {
+                        "frequency_mhz": int(best["frequency_mhz"]),
+                        "voltage_mv": int(best["voltage_mv"]),
+                    },
+                    "authorization": authorization.as_dict(),
+                },
+            )
+            skipped.append(
+                {
+                    "name": name,
+                    "mac": mac,
+                    "ip": ip,
+                    "reason": f"recovery policy: {authorization.reason}",
+                }
+            )
+            continue
+
+        live_info = get_system_info(ip)
+        live_mac = (
+            _normalize_mac(
+                live_info.get("macAddr") or live_info.get("mac") or ""
+            )
+            if isinstance(live_info, dict)
+            else ""
+        )
+        if not isinstance(live_info, dict) or live_mac != mac:
+            skipped.append(
+                {
+                    "name": name,
+                    "mac": mac,
+                    "ip": ip,
+                    "reason": (
+                        "live MAC identity could not be verified"
+                        if not isinstance(live_info, dict)
+                        else "live MAC does not match the configured device"
+                    ),
+                }
+            )
+            continue
+        capability = assess_capability(live_info, get_asic_info(ip), "active")
+        if not capability.allowed:
+            skipped.append(
+                {
+                    "name": name,
+                    "mac": mac,
+                    "ip": ip,
+                    "reason": (
+                        "firmware capability registry: "
+                        + "; ".join(capability.reasons)
+                    ),
+                }
+            )
             continue
 
         # Apply
@@ -3509,13 +6744,15 @@ def start_autotuning_all(log_callback):
         log_callback("No miners are enabled for autotuning.", "error")
         return []
 
-    normalized_miners = []
-    for miner in miners:
-        try:
-            normalized_miners.append(validate_tuning_settings(miner))
-        except ValueError as exc:
-            name = miner.get("nickname") or miner.get("ip") or "unknown miner"
-            log_callback(f"Invalid settings for {name}: {exc}", "error")
+    try:
+        normalized_miners = [
+            miner
+            for miner in validate_miners(current_config.get("miners", []))
+            if miner.get("enabled")
+        ]
+    except ValueError as exc:
+        log_callback(f"Invalid miner configuration: {exc}", "error")
+        return []
 
     threads = []
     stop_event = threading.Event()

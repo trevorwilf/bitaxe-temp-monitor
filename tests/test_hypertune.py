@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from hypertune import (
+    CommissioningController,
     HypertuneController,
     OperatingPoint,
     OptimizerPolicy,
@@ -286,6 +287,22 @@ class FrontierSearchTests(unittest.TestCase):
 
 
 class VoltageAndEfficiencyTests(unittest.TestCase):
+    def test_domain_and_error_instability_are_evidence_not_voltage_safety_gates(self):
+        tune = controller(coarse=5, qualification=1)
+        point = OperatingPoint(1000, 1200)
+        unstable = observation(point, 1500, error=4.0)
+        unstable.domain_spread_ratio = 1.0
+        unstable.domain_min_max_ratio = 0.0
+        unstable.collapsed_domain_indexes = (3,)
+
+        ordinary = tune.preflight(unstable)
+        voltage_diagnostic = tune.preflight(unstable, for_voltage=True)
+
+        self.assertFalse(ordinary["eligible"])
+        self.assertIn("error_limit", ordinary["failed_gates"])
+        self.assertIn("domain_balance", ordinary["failed_gates"])
+        self.assertTrue(voltage_diagnostic["eligible"])
+
     def _bracket_frequency(
         self,
         tune,
@@ -472,6 +489,189 @@ class PersistenceTests(unittest.TestCase):
 
             self.assertFalse(saved)
             self.assertIn("disk full", store.last_error)
+
+
+class CommissioningTests(unittest.TestCase):
+    def test_commissioning_is_bounded_lower_only_and_returns_to_origin(self):
+        gates = controller()
+        origin = OperatingPoint(1000, 1200)
+        commission = CommissioningController(
+            gates,
+            origin,
+            minimum_frequency=900,
+            frequency_step_mhz=5,
+            baseline_windows=2,
+            confirmations=2,
+        )
+
+        decisions = [
+            commission.observe(observation(origin, 2000), can_optimize=True),
+            commission.observe(observation(origin, 2001), can_optimize=True),
+        ]
+        lower = OperatingPoint(995, 1200)
+        self.assertEqual(decisions[-1].point, lower)
+
+        decisions.append(
+            commission.observe(observation(lower, 1990), can_optimize=True)
+        )
+        self.assertEqual(decisions[-1].point, origin)
+        decisions.append(
+            commission.observe(observation(origin, 2000), can_optimize=True)
+        )
+        self.assertEqual(decisions[-1].point, lower)
+        self.assertTrue(decisions[-1].details["comparison"]["passed"])
+
+        decisions.append(
+            commission.observe(observation(lower, 1989), can_optimize=True)
+        )
+        self.assertEqual(decisions[-1].point, origin)
+        decisions.append(
+            commission.observe(observation(origin, 2000), can_optimize=True)
+        )
+
+        self.assertEqual(commission.phase, TunePhase.COMMISSION_COMPLETE)
+        self.assertIsNone(decisions[-1].point)
+        requested = [decision.point for decision in decisions if decision.point]
+        self.assertTrue(requested)
+        self.assertTrue(all(point.frequency_mhz <= origin.frequency_mhz for point in requested))
+        self.assertTrue(all(point.voltage_mv == origin.voltage_mv for point in requested))
+
+    def test_commissioning_preflight_reports_all_failed_gates_without_writing(self):
+        gates = controller()
+        origin = OperatingPoint(1000, 1200)
+        commission = CommissioningController(
+            gates,
+            origin,
+            minimum_frequency=900,
+            baseline_windows=1,
+            confirmations=1,
+        )
+        bad = observation(
+            origin, 0, power=55, efficiency=100, fan=100, temp_slope=1.0
+        )
+        bad.valid = False
+        bad.asic_temp_c = None
+        bad.min_input_voltage_mv = None
+
+        decision = commission.observe(bad, can_optimize=True)
+
+        self.assertIsNone(decision.point)
+        self.assertGreaterEqual(len(commission.last_preflight["failed_gates"]), 5)
+        self.assertEqual(commission.phase, TunePhase.COMMISSION_PREFLIGHT)
+
+    def test_safety_action_ends_commissioning_at_the_new_safe_point(self):
+        gates = controller()
+        origin = OperatingPoint(1000, 1200)
+        safe = OperatingPoint(900, 1150)
+        commission = CommissioningController(
+            gates,
+            origin,
+            minimum_frequency=900,
+            baseline_windows=1,
+            confirmations=1,
+        )
+
+        commission.note_external_action("safety governor", safe)
+        decision = commission.observe(observation(safe, 1800), can_optimize=True)
+
+        self.assertEqual(commission.phase, TunePhase.COMMISSION_FAILED)
+        self.assertIsNone(decision.point)
+        self.assertEqual(commission.original_point, safe)
+
+    def test_floor_commission_uses_reversible_upward_trials_and_anchors(self):
+        gates = controller()
+        floor = OperatingPoint(525, 1150)
+        upper = OperatingPoint(530, 1150)
+        commission = CommissioningController(
+            gates,
+            floor,
+            minimum_frequency=525,
+            maximum_frequency=575,
+            frequency_step_mhz=5,
+            baseline_windows=1,
+            confirmations=2,
+        )
+
+        first = commission.observe(observation(floor, 1070), can_optimize=True)
+        self.assertEqual(first.point, upper)
+        self.assertEqual(commission.direction, "up")
+
+        self.assertEqual(
+            commission.observe(observation(upper, 1080), can_optimize=True).point,
+            floor,
+        )
+        self.assertEqual(
+            commission.observe(observation(floor, 1071), can_optimize=True).point,
+            upper,
+        )
+        self.assertEqual(
+            commission.observe(observation(upper, 1081), can_optimize=True).point,
+            floor,
+        )
+        establish = commission.observe(
+            observation(floor, 1072), can_optimize=True
+        )
+        self.assertEqual(establish.point, upper)
+        self.assertEqual(commission.phase, TunePhase.COMMISSION_ANCHOR)
+
+        complete = commission.observe(
+            observation(upper, 1082), can_optimize=True
+        )
+        self.assertIsNone(complete.point)
+        self.assertEqual(commission.phase, TunePhase.COMMISSION_COMPLETE)
+        self.assertEqual(commission.outcome, "passed")
+        self.assertEqual(commission.anchor_point, upper)
+        self.assertEqual(commission.original_point, upper)
+        self.assertEqual(commission.completed_trials, 2)
+        self.assertEqual(commission.successful_trials, 2)
+
+    def test_floor_without_runtime_headroom_is_inconclusive_not_complete(self):
+        gates = controller()
+        floor = OperatingPoint(525, 1150)
+        commission = CommissioningController(
+            gates,
+            floor,
+            minimum_frequency=525,
+            maximum_frequency=525,
+            baseline_windows=1,
+            confirmations=2,
+        )
+
+        decision = commission.observe(
+            observation(floor, 1070), can_optimize=True
+        )
+
+        self.assertIsNone(decision.point)
+        self.assertEqual(commission.phase, TunePhase.COMMISSION_INCONCLUSIVE)
+        self.assertEqual(commission.outcome, "inconclusive")
+        self.assertEqual(commission.completed_trials, 0)
+        self.assertNotEqual(commission.phase, TunePhase.COMMISSION_COMPLETE)
+
+    def test_floor_upward_trial_requires_actual_frequency_transition(self):
+        gates = controller()
+        floor = OperatingPoint(525, 1150)
+        upper = OperatingPoint(530, 1150)
+        commission = CommissioningController(
+            gates,
+            floor,
+            minimum_frequency=525,
+            maximum_frequency=575,
+            baseline_windows=1,
+            confirmations=1,
+        )
+        commission.observe(observation(floor, 1070), can_optimize=True)
+        commission.observe(
+            observation(upper, 1080, actual_frequency=525),
+            can_optimize=True,
+        )
+        decision = commission.observe(
+            observation(floor, 1071), can_optimize=True
+        )
+
+        self.assertIsNone(decision.point)
+        self.assertEqual(commission.phase, TunePhase.COMMISSION_FAILED)
+        self.assertEqual(commission.outcome, "failed")
+        self.assertFalse(commission.last_comparison["actual_transitioned"])
 
 
 if __name__ == "__main__":

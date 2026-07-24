@@ -7,6 +7,7 @@ import unittest
 from unittest import mock
 
 import autotune
+from hypertune import OperatingPoint
 from recovery import (
     CrashSignal,
     RecoveryPolicy,
@@ -20,6 +21,10 @@ from recovery import (
 
 def healthy_info(**updates):
     info = {
+        "macAddr": "AA:BB:CC:DD:EE:FF",
+        "ASICModel": "BM1370",
+        "boardVersion": "601",
+        "version": "v2.14.2",
         "frequency": 525,
         "actualFrequency": 525,
         "coreVoltage": 1150,
@@ -35,6 +40,8 @@ def healthy_info(**updates):
         "fanrpm": 4700,
         "miningPaused": False,
         "uptimeSeconds": 1000,
+        "sharesAccepted": 10,
+        "sharesRejected": 0,
     }
     info.update(updates)
     return info
@@ -108,6 +115,42 @@ class RecoveryDetectionTests(unittest.TestCase):
         self.assertEqual(signal.reason, "input_undervoltage")
         self.assertEqual(signal.details["input_voltage_mv"], 4600)
 
+    def test_transient_zero_hash_emits_started_and_cleared_lifecycle(self):
+        tracker = self.make_tracker(zero_hash_seconds=30)
+        zero = healthy_info(hashRate=0, sharesAccepted=10)
+
+        self.assertIsNone(tracker.inspect(zero, 1070, 1150, True, now=100))
+        started = tracker.consume_zero_hash_transitions()
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0]["transition"], "started")
+        self.assertEqual(started[0]["baseline_accepted_shares"], 10)
+        self.assertEqual(started[0]["starts_last_hour"], 1)
+
+        self.assertIsNone(
+            tracker.inspect(healthy_info(hashRate=1100), 1070, 1150, True, now=105)
+        )
+        cleared = tracker.consume_zero_hash_transitions()
+        self.assertEqual(len(cleared), 1)
+        self.assertEqual(cleared[0]["transition"], "cleared")
+        self.assertEqual(cleared[0]["reason"], "instantaneous_hash_recovered")
+        self.assertEqual(cleared[0]["duration_seconds"], 5)
+
+    def test_accepted_share_progress_corroborates_liveness_during_raw_zero(self):
+        tracker = self.make_tracker(zero_hash_seconds=30)
+        first = healthy_info(hashRate=0, hashRate_1m=1080, sharesAccepted=10)
+        progressed = healthy_info(hashRate=0, hashRate_1m=1080, sharesAccepted=11)
+
+        self.assertIsNone(tracker.inspect(first, 1070, 1150, True, now=100))
+        tracker.consume_zero_hash_transitions()
+        self.assertIsNone(tracker.inspect(progressed, 1070, 1150, True, now=131))
+
+        self.assertIsNone(tracker.zero_hash_since)
+        transitions = tracker.consume_zero_hash_transitions()
+        self.assertEqual(len(transitions), 1)
+        self.assertEqual(transitions[0]["transition"], "cleared")
+        self.assertEqual(transitions[0]["reason"], "accepted_share_progress")
+        self.assertEqual(transitions[0]["accepted_share_delta"], 1)
+
     def test_fan_stall_and_manual_pause_do_not_recommend_restart(self):
         tracker = self.make_tracker(zero_hash_seconds=5)
         paused = tracker.inspect(
@@ -134,6 +177,22 @@ class RecoveryDetectionTests(unittest.TestCase):
         self.assertTrue(status.had_outage)
         self.assertTrue(status.rebooted)
         self.assertEqual(status.previous_failures, 3)
+
+    def test_router_only_outage_does_not_become_a_miner_reboot(self):
+        tracker = self.make_tracker(api_failure_threshold=3)
+        tracker.note_api_success(healthy_info(uptimeSeconds=1000), now=100)
+        tracker.note_api_failure(now=101)
+        tracker.note_api_failure(now=102)
+        tracker.note_api_failure(now=103)
+
+        status = tracker.note_api_success(
+            healthy_info(uptimeSeconds=1130), now=230
+        )
+
+        self.assertTrue(status.had_outage)
+        self.assertFalse(status.rebooted)
+        self.assertEqual(status.previous_failures, 3)
+        self.assertEqual(tracker.crash_count, 0)
 
 
 class RecoveryVerificationTests(unittest.TestCase):
@@ -259,13 +318,13 @@ class RecoveryStateTests(unittest.TestCase):
             telemetry=healthy_info(hashRate=0),
             now=self.now,
         )
-        self.assertEqual(tracker.runtime_max_frequency, 850)
+        self.assertEqual(tracker.runtime_max_frequency, 875)
         self.assertFalse(tracker.can_optimize(self.now + 59))
         self.assertTrue(tracker.can_optimize(self.now + 61))
         self.assertEqual(tracker.failed_profiles[0]["profile"], "900MHz/1250mV")
 
         restored = self.tracker()
-        self.assertEqual(restored.runtime_max_frequency, 850)
+        self.assertEqual(restored.runtime_max_frequency, 875)
         self.assertEqual(restored.crash_count, 1)
         self.assertEqual(len(restored.failed_profiles), 1)
 
@@ -283,7 +342,7 @@ class RecoveryStateTests(unittest.TestCase):
             telemetry=healthy_info(hashRate=0),
             now=self.now,
         )
-        self.assertEqual(tracker.runtime_max_frequency, 850)
+        self.assertEqual(tracker.runtime_max_frequency, 875)
 
         changed = tracker.refresh(self.now + self.policy.quarantine_seconds + 1)
 
@@ -291,6 +350,30 @@ class RecoveryStateTests(unittest.TestCase):
         self.assertEqual(tracker.runtime_max_frequency, 1000)
         self.assertEqual(tracker.crash_count, 0)
         self.assertEqual(tracker.failed_profiles, [])
+
+    def test_last_crash_marker_survives_expired_quarantine_and_process_restart(self):
+        tracker = self.tracker()
+        tracker.record_crash(
+            CrashSignal("zero_hash", "test collapse"),
+            failed_frequency=900,
+            failed_voltage=1250,
+            telemetry={},
+            now=self.now,
+        )
+
+        restored = RecoveryTracker(
+            self.policy,
+            configured_max_frequency=1200,
+            safe_frequency=525,
+            safe_voltage=1150,
+            state_path=self.state_path,
+            event_path=self.event_path,
+            now=self.now + self.policy.quarantine_seconds + 1,
+        )
+
+        self.assertEqual(restored.failed_profiles, [])
+        self.assertEqual(restored.runtime_max_frequency, 1200)
+        self.assertEqual(restored.last_crash_at, self.now)
 
     def test_restart_budget_is_sliding_window(self):
         tracker = self.tracker()
@@ -336,6 +419,7 @@ class RecoveryStateTests(unittest.TestCase):
         self.assertEqual(tracker.crash_count, 0)
         self.assertEqual(tracker.runtime_max_frequency, 1000)
         self.assertEqual(tracker.failed_profiles, [])
+        self.assertEqual(tracker.last_crash_at, 0.0)
         self.assertTrue(tracker.restart_allowed(self.now + 1))
 
     def test_crash_budget_holds_after_verified_recovery(self):
@@ -363,6 +447,24 @@ class RecoveryStateTests(unittest.TestCase):
         )
         for key in ("macAddr", "ssid", "stratumURL", "stratumPassword"):
             self.assertNotIn(key, snapshot)
+
+    def test_safe_snapshot_retains_only_sanitized_domain_diagnostics(self):
+        snapshot = safe_telemetry_snapshot(
+            healthy_info(
+                hashrateMonitor={
+                    "asics": [
+                        {
+                            "domains": [450, 445.5, 0, 452],
+                            "errorCount": 123,
+                            "poolSpecific": "must-not-leak",
+                        }
+                    ]
+                }
+            )
+        )
+        self.assertEqual(snapshot["domainHashrates"], [450.0, 445.5, 0.0, 452.0])
+        self.assertEqual(snapshot["asicDomainErrorCount"], 123)
+        self.assertNotIn("hashrateMonitor", snapshot)
 
     def test_nonfinite_diagnostic_value_is_sanitized(self):
         path = os.path.join(self.temp_dir.name, "events.jsonl")
@@ -393,9 +495,169 @@ class RecoveryStateTests(unittest.TestCase):
             now=self.now,
         )
 
-        self.assertEqual(tracker.runtime_max_frequency, 850)
+        self.assertEqual(tracker.runtime_max_frequency, 875)
         self.assertEqual(tracker.crash_count, 1)
         self.assertFalse(tracker.clear(now=self.now + 1))
+
+
+class AdaptiveRecoveryPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.state_path, self.event_path = recovery_paths(
+            self.temp_dir.name, "Gamma", "AA:BB:CC:DD:EE:FF"
+        )
+        self.now = time.time()
+        self.policy = RecoveryPolicy(
+            cooldown_seconds=60,
+            max_crashes=5,
+            derate_step_mhz=50,
+            quarantine_seconds=600,
+            policy_mode="adaptive",
+            probation_healthy_windows=3,
+            probation_release_step_mhz=5,
+            regulator_alternate_voltage_delta_mv=25,
+            escalation_containment_seconds=360,
+        )
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def tracker(self):
+        return RecoveryTracker(
+            self.policy,
+            configured_max_frequency=1000,
+            safe_frequency=525,
+            safe_voltage=1150,
+            state_path=self.state_path,
+            event_path=self.event_path,
+            now=self.now,
+        )
+
+    def test_regulator_constraint_releases_in_evidence_gated_steps(self):
+        tracker = self.tracker()
+        tracker.record_crash(
+            CrashSignal("regulator_off", "vcore collapsed"),
+            900,
+            1200,
+            healthy_info(hashRate=0, coreVoltageActual=0),
+            environment={"temperature_c": 30.0},
+            now=self.now,
+        )
+
+        self.assertEqual(tracker.runtime_max_frequency, 850)
+        tracker.refresh(self.now + self.policy.cooldown_seconds + 1)
+        for offset in range(3):
+            tracker.note_qualified_window(
+                850,
+                1200,
+                eligible=True,
+                environment={"temperature_c": 31.0},
+                now=self.now + self.policy.cooldown_seconds + 2 + offset,
+            )
+
+        self.assertEqual(tracker.runtime_max_frequency, 855)
+        self.assertEqual(tracker.failed_profiles[0]["stage"], "probation")
+        self.assertEqual(tracker.failed_profiles[0]["healthy_windows"], 0)
+
+    def test_regulator_constraint_quarantines_failed_voltage_pairing(self):
+        tracker = self.tracker()
+        tracker.record_crash(
+            CrashSignal("regulator_off", "vcore collapsed"),
+            900,
+            1200,
+            {},
+            now=self.now,
+        )
+        profile = tracker.failed_profiles[0]
+        profile["containment_until"] = self.now
+        profile["probation_max_frequency_mhz"] = 1000
+        tracker.cooldown_until = self.now
+        tracker.runtime_max_frequency = tracker._recompute_runtime_cap(self.now + 1)
+
+        failed_pair = tracker.authorize_candidate(900, 1200, now=self.now + 1)
+        alternate_pair = tracker.authorize_candidate(900, 1225, now=self.now + 1)
+
+        self.assertFalse(failed_pair.allowed)
+        self.assertEqual(failed_pair.required_min_voltage_mv, 1225)
+        self.assertTrue(alternate_pair.allowed)
+
+    def test_cooler_weather_requires_twice_as_many_probation_windows(self):
+        tracker = self.tracker()
+        tracker.record_crash(
+            CrashSignal("regulator_off", "vcore collapsed"),
+            900,
+            1200,
+            {},
+            environment={"temperature_c": 30.0},
+            now=self.now,
+        )
+        tracker.refresh(self.now + self.policy.cooldown_seconds + 1)
+        for offset in range(3):
+            tracker.note_qualified_window(
+                850,
+                1200,
+                eligible=True,
+                environment={"temperature_c": 20.0},
+                now=self.now + self.policy.cooldown_seconds + 2 + offset,
+            )
+
+        self.assertEqual(tracker.runtime_max_frequency, 850)
+        self.assertEqual(tracker.failed_profiles[0]["healthy_windows"], 3)
+        self.assertEqual(tracker.failed_profiles[0]["required_healthy_windows"], 6)
+
+    def test_recurrent_fault_escalates_containment(self):
+        tracker = self.tracker()
+        tracker.record_crash(
+            CrashSignal("regulator_off", "first"), 900, 1200, {}, now=self.now
+        )
+        tracker.record_crash(
+            CrashSignal("regulator_off", "second"),
+            905,
+            1225,
+            {},
+            now=self.now + 100,
+        )
+
+        second = tracker.failed_profiles[-1]
+        self.assertEqual(second["recurrence_count"], 2)
+        self.assertEqual(
+            second["containment_until"],
+            self.now + 100 + self.policy.escalation_containment_seconds,
+        )
+
+    def test_version_one_state_migrates_without_releasing_legacy_cap(self):
+        payload = {
+            "version": 1,
+            "updated_at": self.now,
+            "runtime_max_frequency_mhz": 575,
+            "cooldown_until": self.now - 1,
+            "crash_count": 1,
+            "last_crash_at": self.now - 100,
+            "failed_profiles": [
+                {
+                    "timestamp": self.now - 100,
+                    "frequency_mhz": 625,
+                    "voltage_mv": 1150,
+                    "reason": "regulator_off",
+                    "expires_at": self.now + 500,
+                }
+            ],
+            "restart_timestamps": [],
+            "last_state": "normal",
+            "hold_reason": "",
+        }
+        with open(self.state_path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+
+        tracker = self.tracker()
+
+        self.assertEqual(tracker.runtime_max_frequency, 575)
+        self.assertTrue(tracker.failed_profiles[0]["legacy"])
+        tracker.note_qualified_window(575, 1175, eligible=True, now=self.now + 1)
+        self.assertEqual(tracker.runtime_max_frequency, 575)
+        with open(self.state_path, "r", encoding="utf-8") as handle:
+            migrated = json.load(handle)
+        self.assertEqual(migrated["version"], 2)
 
 
 class RecoveryOrchestrationTests(unittest.TestCase):
@@ -421,6 +683,550 @@ class RecoveryOrchestrationTests(unittest.TestCase):
         self.temp_dir.cleanup()
         with autotune._planned_restart_lock:
             autotune._planned_restart_deadlines.clear()
+
+    @mock.patch("autotune.get_system_info")
+    @mock.patch("autotune.get_asic_info")
+    @mock.patch("autotune.apply_system_settings")
+    def test_active_mode_without_passed_commission_receipt_performs_no_write(
+        self, apply_settings, get_asic, get_info
+    ):
+        miner = {
+            "nickname": "Gamma",
+            "type": "Gamma",
+            "ip": "192.168.1.10",
+            "mac": "AA:BB:CC:DD:EE:FF",
+            "min_freq": 1000,
+            "max_freq": 1200,
+            "start_freq": 1070,
+            "min_volt": 1175,
+            "max_volt": 1340,
+            "start_volt": 1300,
+            "max_temp": 70,
+            "max_watts": 50,
+            "max_vr_temp": 90,
+            "max_error_pct": 1.25,
+            "target_hashrate": 2400,
+            "recovery_freq": 525,
+            "recovery_volt": 1150,
+            "enabled": True,
+        }
+        runtime_config = {
+            "miners": [miner],
+            "logs_dir": self.temp_dir.name,
+            "hypertune_mode": "active",
+            "hypertune_enabled": True,
+            "hypertune_require_commission_for_active": True,
+            "hypertune_commission_receipt_max_age_hours": 168,
+            "hypertune_structured_logging_enabled": True,
+            "crash_recovery_enabled": True,
+            "recovery_safe_start_enabled": True,
+            "enforce_safe_pairing": False,
+        }
+        get_asic.return_value = {"defaultFrequency": 525, "defaultVoltage": 1150}
+        get_info.return_value = healthy_info(
+            frequency=525,
+            actualFrequency=525,
+            coreVoltage=1150,
+            hashRate=1070,
+            expectedHashrate=1070,
+        )
+        messages = []
+
+        with mock.patch("autotune.load_config", return_value=runtime_config):
+            autotune.monitor_and_adjust(
+                miner["ip"],
+                miner["type"],
+                5,
+                lambda message, level: messages.append((message, level)),
+                miner["min_freq"],
+                miner["max_freq"],
+                miner["min_volt"],
+                miner["max_volt"],
+                miner["max_temp"],
+                miner["max_watts"],
+                miner["start_freq"],
+                miner["start_volt"],
+                miner["max_vr_temp"],
+                miner["mac"],
+                miner["nickname"],
+                threading.Event(),
+            )
+
+        apply_settings.assert_not_called()
+        self.assertTrue(
+            any("Active mode start blocked" in message for message, _level in messages)
+        )
+
+    @mock.patch("autotune.get_system_info")
+    @mock.patch("autotune.get_asic_info")
+    @mock.patch("autotune.apply_system_settings")
+    def test_active_restart_automatically_recommissions_matching_crash_receipt(
+        self, apply_settings, get_asic, get_info
+    ):
+        class StopAfterWaits:
+            def __init__(self, limit):
+                self.limit = limit
+                self.count = 0
+                self.stopped = False
+
+            def is_set(self):
+                return self.stopped
+
+            def wait(self, _seconds):
+                self.count += 1
+                if self.count >= self.limit:
+                    self.stopped = True
+                return self.stopped
+
+        miner = {
+            "nickname": "Gamma",
+            "type": "bitaxe-BM1370-601",
+            "ip": "192.168.1.10",
+            "mac": "AA:BB:CC:DD:EE:FF",
+            "min_freq": 1000,
+            "max_freq": 1200,
+            "start_freq": 1070,
+            "min_volt": 1175,
+            "max_volt": 1340,
+            "start_volt": 1300,
+            "max_temp": 70,
+            "max_watts": 50,
+            "max_vr_temp": 90,
+            "max_error_pct": 1.25,
+            "target_hashrate": 2400,
+            "recovery_freq": 525,
+            "recovery_volt": 1150,
+            "enabled": True,
+        }
+        runtime_config = {
+            "miners": [miner],
+            "logs_dir": self.temp_dir.name,
+            "hypertune_mode": "active",
+            "hypertune_enabled": True,
+            "hypertune_require_commission_for_active": True,
+            "hypertune_auto_recommission_after_crash": True,
+            "hypertune_auto_recommission_retry_seconds": 60,
+            "hypertune_auto_recommission_max_retry_seconds": 300,
+            "hypertune_commission_receipt_max_age_hours": 168,
+            "hypertune_commission_baseline_windows": 2,
+            "hypertune_commission_confirmations": 2,
+            "hypertune_commission_frequency_step_mhz": 5,
+            "hypertune_commission_max_duration_seconds": 7200,
+            "hypertune_structured_logging_enabled": False,
+            "crash_recovery_enabled": True,
+            "recovery_safe_start_enabled": True,
+            "recovery_startup_soak_seconds": 0,
+            "recovery_cooldown_seconds": 0,
+            "recovery_quarantine_seconds": 600,
+            "recovery_policy_mode": "adaptive",
+            "recovery_probation_healthy_windows": 3,
+            "recovery_probation_release_step_mhz": 5,
+            "recovery_derate_step_mhz": 50,
+            "enforce_safe_pairing": False,
+            "flatline_detection_enabled": False,
+            "weather_tracking_enabled": False,
+            "refresh_interval": 5,
+            "autotune_settle_time": 0,
+            "voltage_step": 5,
+            "frequency_step": 5,
+            "temp_tolerance": 2,
+        }
+
+        crash_at = time.time() - 10
+        state_path, event_path = recovery_paths(
+            self.temp_dir.name,
+            miner["nickname"],
+            miner["mac"],
+        )
+        persisted_tracker = RecoveryTracker(
+            RecoveryPolicy.from_config(runtime_config),
+            configured_max_frequency=miner["max_freq"],
+            safe_frequency=525,
+            safe_voltage=1150,
+            state_path=state_path,
+            event_path=event_path,
+        )
+        persisted_tracker.record_crash(
+            CrashSignal("regulator_off", "test regulator collapse"),
+            failed_frequency=900,
+            failed_voltage=1180,
+            telemetry=healthy_info(
+                frequency=900,
+                actualFrequency=50,
+                coreVoltage=1180,
+                coreVoltageActual=25,
+                hashRate=0,
+                power=5,
+            ),
+            now=crash_at,
+        )
+
+        receipt_path = autotune._commission_receipt_path(
+            miner["nickname"], miner["mac"], self.temp_dir.name
+        )
+        saved, _ = autotune._save_commission_receipt(
+            receipt_path,
+            {
+                "version": autotune.COMMISSION_RECEIPT_VERSION,
+                "issued_at_epoch": crash_at,
+                "outcome": "invalidated",
+                "reason": "Active authorization revoked after a crash",
+                "crash_reason": "regulator_off",
+                "failed_point": {
+                    "frequency_mhz": 900,
+                    "voltage_mv": 1180,
+                },
+                "configured_bounds": autotune._commission_bounds(miner),
+            },
+        )
+        self.assertTrue(saved)
+
+        live = healthy_info(
+            frequency=525,
+            actualFrequency=525,
+            coreVoltage=1150,
+            coreVoltageActual=1142,
+            hashRate=1071,
+            hashRate_1m=1071,
+            expectedHashrate=1071,
+            errorPercentage=0,
+            domainHashrates=[268, 268, 268, 267],
+        )
+
+        def read_live(_host):
+            live["uptimeSeconds"] = int(live.get("uptimeSeconds", 1000)) + 5
+            return dict(live)
+
+        def apply_live(_host, voltage, frequency):
+            live["frequency"] = int(frequency)
+            live["actualFrequency"] = int(frequency)
+            live["coreVoltage"] = int(voltage)
+            live["coreVoltageActual"] = int(voltage) - 8
+            expected = float(frequency) * 2.04
+            live["expectedHashrate"] = expected
+            live["hashRate"] = expected
+            live["hashRate_1m"] = expected
+            live["domainHashrates"] = [expected / 4.0] * 4
+            return True, "applied"
+
+        get_asic.return_value = {
+            "defaultFrequency": 525,
+            "defaultVoltage": 1150,
+        }
+        get_info.side_effect = read_live
+        apply_settings.side_effect = apply_live
+        messages = []
+
+        with mock.patch("autotune.load_config", return_value=runtime_config):
+            autotune.monitor_and_adjust(
+                miner["ip"],
+                miner["type"],
+                5,
+                lambda message, level: messages.append((message, level)),
+                miner["min_freq"],
+                miner["max_freq"],
+                miner["min_volt"],
+                miner["max_volt"],
+                miner["max_temp"],
+                miner["max_watts"],
+                miner["start_freq"],
+                miner["start_volt"],
+                miner["max_vr_temp"],
+                miner["mac"],
+                miner["nickname"],
+                StopAfterWaits(40),
+            )
+
+        passed_receipt, error = autotune._load_commission_receipt(receipt_path)
+        self.assertIsNone(error)
+        self.assertEqual(passed_receipt["outcome"], "passed")
+        self.assertEqual(
+            passed_receipt["anchor_point"],
+            {"frequency_mhz": 530, "voltage_mv": 1150},
+        )
+        self.assertTrue(
+            any(
+                "Automatic post-crash safe requalification passed" in message
+                for message, _level in messages
+            )
+        )
+        self.assertFalse(
+            any("Active mode start blocked" in message for message, _level in messages)
+        )
+
+    @mock.patch("autotune.get_system_info")
+    @mock.patch("autotune.get_asic_info")
+    @mock.patch("autotune.apply_system_settings")
+    def test_active_restart_reattaches_to_healthy_bridge_without_rewriting_anchor(
+        self, apply_settings, get_asic, get_info
+    ):
+        class StopAfterWait:
+            def __init__(self):
+                self.stopped = False
+
+            def is_set(self):
+                return self.stopped
+
+            def wait(self, _seconds):
+                self.stopped = True
+                return True
+
+        miner = {
+            "nickname": "Gamma",
+            "type": "Gamma",
+            "ip": "192.168.1.10",
+            "mac": "AA:BB:CC:DD:EE:FF",
+            "min_freq": 1000,
+            "max_freq": 1200,
+            "start_freq": 1070,
+            "min_volt": 1175,
+            "max_volt": 1340,
+            "start_volt": 1300,
+            "max_temp": 70,
+            "max_watts": 50,
+            "max_vr_temp": 90,
+            "max_error_pct": 1.25,
+            "target_hashrate": 2400,
+            "recovery_freq": 525,
+            "recovery_volt": 1150,
+            "enabled": True,
+        }
+        runtime_config = {
+            "miners": [miner],
+            "logs_dir": self.temp_dir.name,
+            "hypertune_mode": "active",
+            "hypertune_enabled": True,
+            "hypertune_require_commission_for_active": True,
+            "hypertune_commission_receipt_max_age_hours": 168,
+            "hypertune_structured_logging_enabled": True,
+            "crash_recovery_enabled": True,
+            "recovery_safe_start_enabled": True,
+            "recovery_startup_soak_seconds": 0,
+            "enforce_safe_pairing": False,
+            "flatline_detection_enabled": False,
+            "refresh_interval": 5,
+            "autotune_settle_time": 0,
+            "voltage_step": 5,
+            "frequency_step": 5,
+            "temp_tolerance": 2,
+        }
+        live = healthy_info(
+            ASICModel="BM1370",
+            boardVersion="601",
+            version="v2.14.2",
+            frequency=575,
+            actualFrequency=575,
+            coreVoltage=1175,
+            coreVoltageActual=1167,
+            hashRate=1180,
+            hashRate_1m=1175,
+            expectedHashrate=1173,
+            power=21.1,
+            temp=53,
+            vrTemp=58,
+        )
+        receipt = autotune._build_commission_receipt(
+            {
+                "outcome": "passed",
+                "attached_point": {"frequency_mhz": 525, "voltage_mv": 1150},
+                "anchor_point": {"frequency_mhz": 530, "voltage_mv": 1150},
+                "trial_direction": "up",
+                "completed_trials": 2,
+                "successful_trials": 2,
+                "required_confirmations": 2,
+            },
+            configured_bounds=autotune._commission_bounds(miner),
+            recovery_point=OperatingPoint(525, 1150),
+            system_info=live,
+            session_id="commission-test",
+        )
+        receipt_path = autotune._commission_receipt_path(
+            miner["nickname"], miner["mac"], self.temp_dir.name
+        )
+        saved, _ = autotune._save_commission_receipt(receipt_path, receipt)
+        self.assertTrue(saved)
+        get_asic.return_value = {"defaultFrequency": 525, "defaultVoltage": 1150}
+        get_info.return_value = live
+        apply_settings.return_value = (True, "applied")
+        messages = []
+
+        with mock.patch("autotune.load_config", return_value=runtime_config):
+            autotune.monitor_and_adjust(
+                miner["ip"],
+                miner["type"],
+                5,
+                lambda message, level: messages.append((message, level)),
+                miner["min_freq"],
+                miner["max_freq"],
+                miner["min_volt"],
+                miner["max_volt"],
+                miner["max_temp"],
+                miner["max_watts"],
+                miner["start_freq"],
+                miner["start_volt"],
+                miner["max_vr_temp"],
+                miner["mac"],
+                miner["nickname"],
+                StopAfterWait(),
+            )
+
+        self.assertNotIn(
+            mock.call(miner["ip"], 1150, 530),
+            apply_settings.call_args_list,
+        )
+        self.assertEqual(
+            apply_settings.call_args_list,
+            [mock.call(miner["ip"], 1175, 580)],
+        )
+        self.assertTrue(
+            any("safely reattached" in message for message, _level in messages)
+        )
+
+    @mock.patch("autotune.get_system_info")
+    @mock.patch("autotune.get_asic_info")
+    @mock.patch("autotune.apply_system_settings")
+    def test_observe_mode_writes_only_when_persisted_recovery_requires_it(
+        self, apply_settings, get_asic, get_info
+    ):
+        class StopAfterWait:
+            def __init__(self):
+                self.stopped = False
+
+            def is_set(self):
+                return self.stopped
+
+            def wait(self, _seconds):
+                self.stopped = True
+                return True
+
+        miner = {
+            "nickname": "Gamma",
+            "type": "Gamma",
+            "ip": "192.168.1.10",
+            "mac": "AA:BB:CC:DD:EE:FF",
+            "min_freq": 500,
+            "max_freq": 700,
+            "start_freq": 625,
+            "min_volt": 1000,
+            "max_volt": 1250,
+            "start_volt": 1150,
+            "max_temp": 70,
+            "max_watts": 50,
+            "max_vr_temp": 90,
+            "max_error_pct": 1.25,
+            "target_hashrate": 1400,
+            "recovery_freq": 525,
+            "recovery_volt": 1150,
+            "enabled": True,
+        }
+        runtime_config = {
+            "miners": [miner],
+            "logs_dir": self.temp_dir.name,
+            "hypertune_mode": "observe",
+            "hypertune_enabled": True,
+            "hypertune_structured_logging_enabled": True,
+            "crash_recovery_enabled": True,
+            "recovery_safe_start_enabled": True,
+            "enforce_safe_pairing": False,
+            "flatline_detection_enabled": False,
+            "refresh_interval": 5,
+            "autotune_settle_time": 0,
+            "voltage_step": 5,
+            "frequency_step": 5,
+            "temp_tolerance": 2,
+        }
+        live = healthy_info(
+            frequency=625,
+            actualFrequency=625,
+            coreVoltage=1150,
+            hashRate=1275,
+            expectedHashrate=1275,
+        )
+        get_asic.return_value = {"defaultFrequency": 525, "defaultVoltage": 1150}
+        get_info.return_value = live
+
+        with mock.patch("autotune.load_config", return_value=runtime_config):
+            autotune.monitor_and_adjust(
+                miner["ip"],
+                miner["type"],
+                5,
+                lambda _message, _level: None,
+                miner["min_freq"],
+                miner["max_freq"],
+                miner["min_volt"],
+                miner["max_volt"],
+                miner["max_temp"],
+                miner["max_watts"],
+                miner["start_freq"],
+                miner["start_volt"],
+                miner["max_vr_temp"],
+                miner["mac"],
+                miner["nickname"],
+                StopAfterWait(),
+            )
+
+        apply_settings.assert_not_called()
+        event_directory = os.path.join(self.temp_dir.name, "structured", "events")
+        event_files = [
+            os.path.join(event_directory, name)
+            for name in os.listdir(event_directory)
+            if name.endswith(".jsonl")
+        ]
+        event_types = []
+        for path in event_files:
+            with open(path, "r", encoding="utf-8") as source:
+                event_types.extend(
+                    json.loads(line)["event"] for line in source if line.strip()
+                )
+        self.assertIn("attached_to_live_point", event_types)
+        self.assertIn("window_completed", event_types)
+        self.assertIn("decision", event_types)
+        self.assertNotIn("setting_requested", event_types)
+
+        # A persisted crash cooldown is a recovery action and remains
+        # authoritative even though observe mode itself cannot write settings.
+        state_path, event_path = recovery_paths(
+            self.temp_dir.name, miner["nickname"], miner["mac"]
+        )
+        seeded_tracker = RecoveryTracker(
+            RecoveryPolicy.from_config(runtime_config),
+            configured_max_frequency=miner["max_freq"],
+            safe_frequency=miner["recovery_freq"],
+            safe_voltage=miner["recovery_volt"],
+            state_path=state_path,
+            event_path=event_path,
+        )
+        seeded_tracker.record_crash(
+            CrashSignal("zero_hash", "seeded test crash"),
+            failed_frequency=650,
+            failed_voltage=1200,
+            telemetry=healthy_info(hashRate=0),
+            now=time.time(),
+        )
+        apply_settings.reset_mock()
+        apply_settings.return_value = (True, "safe applied")
+
+        with mock.patch("autotune.load_config", return_value=runtime_config):
+            autotune.monitor_and_adjust(
+                miner["ip"],
+                miner["type"],
+                5,
+                lambda _message, _level: None,
+                miner["min_freq"],
+                miner["max_freq"],
+                miner["min_volt"],
+                miner["max_volt"],
+                miner["max_temp"],
+                miner["max_watts"],
+                miner["start_freq"],
+                miner["start_volt"],
+                miner["max_vr_temp"],
+                miner["mac"],
+                miner["nickname"],
+                StopAfterWait(),
+            )
+
+        apply_settings.assert_called_once_with(miner["ip"], 1150, 525)
 
     @mock.patch("autotune._wait_for_hashrate_recovery")
     @mock.patch("autotune.restart_bitaxe")
@@ -588,6 +1394,9 @@ class RecoveryOrchestrationTests(unittest.TestCase):
         runtime_config = {
             "miners": [miner],
             "logs_dir": self.temp_dir.name,
+            # This test isolates zero-hash orchestration. Active receipt gating
+            # is covered separately and is intentionally disabled here.
+            "hypertune_require_commission_for_active": False,
             "enforce_safe_pairing": False,
             "flatline_detection_enabled": True,
             "flatline_hashrate_repeat_count": 2,
@@ -612,6 +1421,7 @@ class RecoveryOrchestrationTests(unittest.TestCase):
             "autotune_settle_time": 0,
             "hashrate_drop_threshold_pct": 1,
             "hashrate_drop_consecutive_sample_sets": 2,
+            "weather_tracking_enabled": False,
         }
         zero_info = healthy_info(
             frequency=625,
@@ -656,9 +1466,16 @@ class RecoveryOrchestrationTests(unittest.TestCase):
                 stop_event,
             )
 
-        # The only write is the ordinary initial profile. Zero hash never causes
-        # a frequency/voltage increase while the crash timer is still maturing.
-        apply_settings.assert_called_once_with("192.168.1.10", 1150, 525)
+        # Every write remains the safe profile. Depending on how many diagnostic
+        # clock reads occur during this bounded run, the persistence timer may
+        # mature and legitimately re-apply that same profile as crash recovery.
+        # Zero hash must never be interpreted as spare tuning headroom.
+        self.assertGreaterEqual(apply_settings.call_count, 1)
+        self.assertEqual(
+            apply_settings.call_args_list,
+            [mock.call("192.168.1.10", 1150, 525)]
+            * apply_settings.call_count,
+        )
 
 
 if __name__ == "__main__":

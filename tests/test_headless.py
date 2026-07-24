@@ -96,6 +96,23 @@ class HeadlessApiTests(unittest.TestCase):
         self.assertTrue(payload["active"])
         self.assertEqual(payload["miners"]["192.168.1.42"]["phase"], "maximize")
 
+    @mock.patch("headless.get_system_info")
+    def test_canonical_device_id_resolves_to_the_configured_host(self, get_info):
+        get_info.return_value = {"hashRate": 1000}
+        response = self.client.get("/api/miner-info/mac:1cdbd455a8dc")
+        self.assertEqual(response.status_code, 200)
+        get_info.assert_called_once_with("192.168.1.42")
+
+    def test_firmware_capability_registry_is_exposed_read_only(self):
+        response = self.client.get("/api/capabilities")
+        self.assertEqual(response.status_code, 200)
+        identifiers = {
+            item["capability_id"]
+            for item in response.get_json()["capabilities"]
+        }
+        self.assertIn("bitaxe-gamma-600", identifiers)
+        self.assertIn("bitaxe-gamma-turbo-800", identifiers)
+
     def test_read_only_or_unknown_setting_is_rejected(self):
         response = self.client.post("/api/settings", json={"logs_dir": "C:/Windows"})
         self.assertEqual(response.status_code, 400)

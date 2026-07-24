@@ -700,21 +700,379 @@ solely ASIC temperature or solely undervoltage.
 - [OSMU BM1370 technical overview](https://osmu.wiki/osmu-lab/bm1370/)
 - [OSMU Bitaxe API overview](https://osmu.wiki/bitaxe/api/)
 
-## Suggested starting point for a future implementation session
+## Implementation update — staged control and replayable evidence
 
-Before writing code, the future session should decide and document:
+The follow-on implementation now supplies the commissioning foundation this review
+recommended:
 
-1. What exact outcomes count as a crash or failure.
-2. Which profile is the known-safe recovery baseline.
-3. Which firmware telemetry fields are guaranteed for the supported versions.
-4. How regulator, thermal, power-delivery, network, and ASIC-timing failures will be
-   classified.
-5. The fast-safety and slow-optimization loop cadences.
-6. Screening, qualification, and profile-promotion durations.
-7. The accepted-work-based objective function and penalty ordering.
-8. Temperature, VR, fan, input-voltage, and fault guardbands.
-9. How ambient conditions or temperature buckets will be represented.
-10. How current devices and old metrics files will be migrated without silently
-    treating winter peaks as summer-safe profiles.
+- `observe`, `commission`, and `active` modes are explicit. In a healthy run, observe
+  and commission attach to the current live requested point without a startup PATCH;
+  a persisted recovery hold/cooldown still enforces its safe profile. Observe cannot
+  make optimizer writes. Commission prefers a one-step lower fixed-voltage A-B-A
+  trial, but when attached at the recovery floor it performs bounded upward A-B-A
+  confirmations followed by a separately qualified final B window. A floor with no
+  runtime headroom is reported as inconclusive rather than complete. Recovery and
+  safety can supersede both modes.
+- Preflight reports every gate in one result: telemetry validity, hashrate, actual
+  frequency/VCORE, ASIC and optional VR temperature, power, input voltage, fan,
+  errors, thermal slopes, domain balance, guardbands, and cooling saturation.
+- Each run has an atomic session manifest plus correlated JSONL events, per-poll
+  samples, and rolling incident snapshots. Window and legacy CSV records carry
+  session/window/trial IDs and UTC timestamps.
+- Optimizer events persist the complete `TuningObservation`, controller state before
+  and after each decision, decision output, A-B-A references, exact comparison
+  thresholds/outcomes, promotions, and phase transitions. This is enough to explain
+  decisions and replay the deterministic controller offline.
+- Setting actuation distinguishes requested, HTTP-acknowledged, telemetry-verified,
+  and mismatched states with request IDs and latency.
+- Structured writes are asynchronous, bounded, rotating, retained, redacted, and
+  advisory. Queue drops and filesystem failures are surfaced through the live status
+  API/UI but cannot interrupt miner control. Legacy CSV failures are advisory too.
 
-Only after those decisions are explicit should implementation changes begin.
+The recommended deployment sequence is now: run `observe` through representative
+warm conditions; inspect preflight and logger health; run `commission` to validate
+actuation/return behavior; then deliberately select `active`. A winter-qualified
+champion should still not be treated as summer-qualified evidence merely because the
+software can replay it.
+
+## Implementation update — commissioned Active authorization and floor bridge
+
+The July 22, 2026 follow-up closes the unsafe gap between a 525 MHz recovery floor
+and the configured 1,000–1,200 MHz Active range:
+
+- A passed Commission run writes an atomic per-device receipt containing its exact
+  tuning bounds, device/firmware context, confirmation counts, attached point, and
+  qualified anchor. Starting a new Commission run invalidates the prior receipt
+  before any trial begins.
+- Active mode performs no settings write unless the receipt is passed, current,
+  bound to the unchanged device/context and tuning envelope, above the recovery
+  floor, and at or below the recovery runtime cap.
+- Active starts at the commissioned anchor instead of the configured 1,070 MHz start,
+  qualifies its startup soak at that same anchor, and then uses a configurable 5 MHz
+  bridge toward the 1,000 MHz optimization floor. The crash-recovery runtime cap and
+  every telemetry/preflight gate remain authoritative at each step.
+- Crash attribution now uses the requested frequency/voltage that was operating when
+  the fault developed. Collapsed actual PLL/VCORE values remain in the incident
+  record as symptoms and no longer create an incorrect cap at the recovery floor.
+- The recovery state now retains a durable most-recent-crash timestamp after rolling
+  quarantine expiry. Any crash newer than a receipt invalidates it, and a crash
+  observed during Active revokes the current session immediately. Recovery and
+  monitoring continue. Active now automatically runs the same bounded reversible
+  Commission check after verified recovery, cooldown, and a healthy startup soak;
+  a passed receipt restores authorization and resumes the guarded bridge without an
+  operator mode change. Failed attempts remain at the safe point and retry with
+  bounded exponential backoff.
+- Commission terminal states are truthful: `passed`, `failed`, and `inconclusive`
+  are distinct. Only `passed` can create an Active authorization receipt.
+
+### Live floor-bridge validation on July 22, 2026
+
+The bounded Commission run completed successfully on the current Gamma 601 without
+starting Active mode:
+
+- Attached at the firmware recovery point, 525 MHz / 1,150 mV, without an optimizer
+  startup write. A persisted recovery action reasserted that same point.
+- Qualified two independent 525→530→525 MHz A-B-A trials at fixed 1,150 mV. Both
+  requested and actual PLL telemetry reported the complete transitions and returns.
+- Performed a separate final 530 MHz qualification window and left the miner at that
+  anchor when the commissioning worker was stopped.
+- Final-anchor observation: median 1,093.2 GH/s, p10 1,037.2 GH/s, mean 1,089.5 GH/s,
+  0.397% error, 19.31 W, 52.53 C ASIC, 56.06 C VR, minimum 5,312.5 mV input, actual
+  VCORE approximately 1,142 mV, and non-rising ASIC/VR/power slopes.
+- One isolated zero-hash poll occurred during the second challenger. Hashing resumed
+  on the next poll with normal PLL/VCORE/power. The 30-second crash persistence rule
+  prevented a false restart, while Commission discarded the partial window and
+  collected a new full window before proceeding.
+- The completed structured journal contained 57 events, seven evidence windows, six
+  setting requests, six acknowledgements/readback verifications, two started and two
+  completed trials, no unresolved request/trial IDs, and no replay warnings/errors.
+  Logger health reported 391 records written with zero drops, failures, or incidents.
+- The durable receipt records a passed outcome, 2/2 confirmations, the 530/1,150
+  anchor, unchanged 1,000–1,200 MHz and 1,175–1,340 mV tuning bounds, BM1370, board
+  601, and ESP-Miner v2.14.2.
+- The earlier regulator-off incident was corrected from a misattributed 50 MHz failed
+  profile to the requested 625 MHz / 1,150 mV point. Its collapsed actual telemetry
+  (50 MHz and 25 mV VCORE) remains preserved as evidence. The resulting temporary
+  runtime ceiling is 575 MHz, so even a valid Active session cannot bridge above that
+  cap until the quarantine expires or an operator deliberately clears it.
+
+This validates 530 MHz / 1,150 mV as a controllable, presently healthy **handoff
+anchor**, not as a demonstrated maximum-throughput profile or an all-season stability
+guarantee. Active was deliberately left stopped after Commission. Future sessions
+must re-read the live receipt, recovery state, firmware, and ambient conditions rather
+than treating this historical result as permanent proof.
+
+## Implementation update — transient liveness and resumable Active bridge
+
+The later July 22 Active run advanced normally from the 530 MHz / 1,150 mV
+commissioned anchor to 575 MHz / 1,175 mV. It then stopped moving because the earlier
+625 MHz regulator-off failure imposed a temporary 575 MHz recovery ceiling. This was
+an intentional recovery quarantine, but the old decision text incorrectly described
+the 575→575 MHz no-op as an increase. The controller now reports an explicit recovery-
+cap hold and states that progress toward the 1,000 MHz optimization floor will resume
+when the quarantine expires.
+
+The same run exposed a second observability issue: one axeOS poll reported an
+instantaneous zero while the miner's PLL, VCORE, power, rolling hashrate, and subsequent
+accepted work showed that mining never stopped. The controller correctly avoided a
+restart, but its warning sounded like a confirmed outage and the raw poll was not
+durably retained. The revised recovery path now:
+
+- records structured `transient_zero_hash_started`, `pending`, and `cleared` events,
+  each with privacy-limited telemetry;
+- describes the first poll as an unconfirmed liveness check rather than a crash;
+- treats accepted-share counter progress as definitive evidence that mining continued;
+- counts repeated starts over the last hour as a leading indicator and raises the log
+  severity only when they recur;
+- continues to discard the partial evidence window so a volatile zero can never be
+  interpreted as tuning headroom; and
+- preserves immediate regulator-off and explicit hardware/power fault response, plus
+  the configured persistent-zero recovery threshold when no liveness evidence returns.
+
+Active startup was also made restart-safe for the below-floor bridge. With a valid
+Commission receipt, healthy live telemetry, and a point between the commissioned
+anchor and both the optimization floor and recovery cap, a restarted controller may
+reattach without writing the older anchor back to the miner. The path rejects points
+inside the optimization range, above the runtime cap, outside voltage bounds, or with
+failed thermal, power, input-voltage, fan, PLL, VCORE, hashrate, pause, or fault gates.
+This preserves bridge progress across application deployment without broadening the
+Commission authorization into an unchecked resume mechanism.
+
+The intended optimization sequence remains unchanged: bridge safely to the configured
+1,000 MHz floor; run the reversible maximum-throughput frontier search up to the local
+maximum or the configured 2.4 TH/s cap; qualify that maximum over repeated windows;
+then lower voltage first and frequency second only while remaining above the maximum-
+TH hashrate floor. With the configured 0% efficiency tolerance, the efficiency phase
+is not authorized to trade away measured maximum throughput.
+
+## Implementation update — fault-specific adaptive recovery and weather context
+
+The next July 22, 2026 change replaces the one-dimensional “failed frequency means a
+fixed cap for a day” model with persisted, candidate-level constraints while retaining
+the old cap as a safe migration boundary.
+
+### Recovery policy now implemented
+
+- `regulator_off` creates a local electrical-profile constraint. It initially derates
+  by the configured recovery step. After containment, each complete window at the
+  current boundary must pass every optimizer preflight gate. Three qualified windows
+  release 5 MHz by default. When the search returns near the failed frequency, the
+  failed voltage pairing remains quarantined; the candidate must use at least the
+  configured alternate-voltage delta (25 mV by default). The live controller can
+  redirect an otherwise eligible optimizer proposal to that alternate pairing and
+  resets trial evidence around the actual point used.
+- A confirmed `zero_hash` failure creates a shorter local liveness constraint and a
+  smaller initial frequency derate. The existing 30-second persistence/share-progress
+  classifier remains upstream, so a one-poll axeOS zero is still not a crash.
+- An unplanned reset or reset-associated API outage creates a system-reset constraint.
+  Input undervoltage is classified as external-power evidence. Explicit firmware
+  `power_fault` and `hardware_fault` values enter manual safe hold and are not
+  automatically restarted.
+- Related failures at nearby frequencies inside a persisted recurrence window are
+  counted together. A second failure escalates to the longer containment duration.
+- Candidate authorization occurs immediately before every live tuner settings PATCH.
+  Frequency-reducing safety actions and recovery actions remain possible, while
+  upward candidates above the active cap or inside a quarantined failed pairing are
+  rejected with structured reasons. The manual historical **Apply Best Settings**
+  path reconstructs the same persisted recovery envelope and cannot bypass it.
+- `adaptive` enforces the new policy. `shadow` continues to enforce the conservative
+  legacy cap while recording adaptive decisions. `legacy` retains the fixed behavior.
+  Recovery-state version 1 migrates to version 2 as an explicit legacy constraint;
+  its current 575 MHz ceiling and original expiry are preserved. The upgrade itself
+  therefore cannot release the live constraint produced by the earlier 625 MHz /
+  1,150 mV regulator collapse.
+
+Constraint creation, stage changes, accepted evidence windows, release steps,
+candidate authorizations/denials, alternate-pair redirects, shadow disagreements, and
+expiry refreshes are written to the recovery audit JSONL and correlated structured
+session journal. Live status now exposes the policy mode, runtime/configured ceiling,
+cooldown, hold, latest crash, and privacy-limited active constraints.
+
+### Outdoor context now implemented
+
+Global Settings now accepts a postal/ZIP code plus two-letter country code. Optional
+latitude and longitude take precedence when both are supplied. Open-Meteo provides
+postal geocoding and current modeled conditions without adding a garage sensor:
+
+- [Open-Meteo geocoding API](https://open-meteo.com/en/docs/geocoding-api)
+- [Open-Meteo forecast and current-weather API](https://open-meteo.com/en/docs)
+
+One process-wide daemon fetches weather asynchronously (15-minute default) and serves
+cached snapshots to every miner. The miner loop never performs the weather request,
+so DNS/provider latency and outages cannot delay crash detection or actuation. Cached
+data older than the configured maximum age is marked invalid. Weather validity never
+replaces Bitaxe safety telemetry and an outage does not stop tuning; it simply removes
+weather-based qualification.
+
+Each telemetry sample/window can now carry modeled outdoor temperature, relative
+humidity, dew point, apparent temperature, cloud cover, solar radiation, and wind.
+Window summaries add outdoor-temperature slope, valid-sample ratio, and ASIC/VR rise
+above outdoors. The legacy CSV, structured observations, incident snapshots, crash
+constraints, environment baselines, status endpoint, and human observation line all
+carry the applicable context. Logs store an opaque location ID, not the configured
+postal code or coordinates.
+
+For recovery release, outdoor weather is deliberately asymmetric: evidence collected
+at comparable or warmer outdoor temperature counts normally. If current outdoor
+temperature is more than 5 C cooler than the failure conditions, the required healthy
+window count doubles. Missing or stale weather falls back to internal telemetry-only
+qualification. This does not mathematically reconstruct garage temperature—the garage
+may lag outdoor changes—but it prevents the clearest version of the winter-night / hot-
+afternoon evidence mistake while keeping the system usable without another sensor.
+
+## Implementation update — domain-aware timing-margin diagnosis
+
+The July 23, 2026 Active run supplied the evidence that the earlier generic
+undervoltage handling lacked. At 895 MHz / 1,175 mV, repeated windows showed roughly
+1.35 TH/s with near-zero aggregate errors, but the domain spread was 1.0 because one
+BM1370 domain contributed almost no hashrate. At 900 MHz / 1,175 mV, all four domains
+returned and aggregate throughput rose to roughly 1.7 TH/s, but errors rose to about
+4–6%. The old policy treated the low aggregate error at 895 MHz as recovery, advanced
+to 900 MHz, treated the high error at 900 MHz as a reason to roll back, and could
+repeat that loop without testing the user's plausible low-VCORE hypothesis.
+
+The new controller in `timing_margin.py` makes error/domain/yield evidence diagnostic
+rather than using it as a voltage-safety veto:
+
+- Every completed window retains per-domain mean and p10 hashrates, per-domain
+  near-zero fractions, weakest/strongest and weakest/median ratios, and explicit
+  collapsed-domain indexes. Raw recovery snapshots preserve the sanitized firmware
+  domain arrays as well.
+- A persistent near-zero domain, unhealthy domain ratio, excessive error percentage,
+  or repeatedly poor expected-hashrate yield can trigger diagnosis. One volatile
+  zero-hash poll remains owned by the faster liveness detector and cannot enter this
+  path.
+- Voltage authorization is separate and fail-closed: telemetry validity, no
+  pause/fault, configured VCORE ceiling, ASIC/VR guardbands and non-rising trends,
+  power reserve, input-voltage reserve, fan reserve, and actual-VCORE telemetry must
+  all pass.
+- An authorized diagnosis changes one variable: frequency stays fixed while VCORE
+  rises in 5 mV steps. The default experiment is bounded to +25 mV and limits
+  non-improving steps. It never widens the miner's configured voltage or hardware
+  safety envelope.
+- Requested settings are insufficient evidence. Firmware-reported actual VCORE must
+  rise by the configured minimum, and all-domain productivity plus acceptable error
+  and yield must repeat across confirmation windows.
+- A qualified result becomes an expiring learned voltage floor. The floor applies
+  monotonically to higher-frequency candidates, and candidate review prepares that
+  VCORE at the current frequency before advancing frequency so the experiment still
+  changes one independent variable at a time.
+- An unsafe or ineffective probe rolls back to the origin VCORE, derates frequency,
+  and cools down the failed exact pairing. A sufficiently different ASIC or modeled
+  outdoor temperature permits a later environmental retry; otherwise ordinary
+  optimizer, bridge, and Apply-Best candidates cannot immediately recreate it.
+- Timing-margin evidence, active phase, safety-gate results, probe comparisons,
+  qualification, derating, cooldowns, and learned floors persist atomically and are
+  visible in the status API/UI and correlated run journal. Persistence remains
+  advisory: a logging failure cannot stop mining or bypass a safety gate.
+
+This policy does not assume every error or domain problem is undervoltage. It performs
+a small, controlled same-frequency experiment to test that hypothesis. If measured
+VCORE does not change, the domain does not recover, errors do not improve, or
+temperature/power/cooling reserve is absent, the result is rollback and frequency
+derating—not additional voltage. Crash recovery remains upstream and authoritative,
+and maximum-throughput qualification plus throughput-preserving efficiency descent
+remain downstream.
+
+### Live acceptance on July 23, 2026
+
+The deployed controller safely reattached to the live 895 MHz / 1,175 mV point without
+a startup settings write. Its first 180-second window measured 1,372 GH/s mean
+hashrate, 74.6% expected yield, 0.004% errors, 53.42 C ASIC, 66 C VR, 29.27 W, and a
+persistent zero in domain 1. The independent voltage gates passed, so the controller
+held 895 MHz and requested only 1,180 mV. Firmware readback moved from about 1,167 mV
+to 1,173 mV, proving that the diagnostic VCORE step reached the hardware.
+
+The next complete window still showed the collapsed domain and only 1,376 GH/s mean
+hashrate. ASIC temperature rose to 55.14 C, VR to 66.94 C, power to 29.91 W, and the
+fan saturated. Because cooling reserve had disappeared, the controller did not request
+another voltage step. It rolled back to 1,175 mV and derated first to 890 MHz and then
+to 885 MHz while the domain remained unhealthy.
+
+The service was reloaded once more to install the final cooldown hardening. It
+reattached at 885 MHz / 1,175 mV without changing the miner, restored the derating
+phase, and retained cooldowns for both the unsafe 895/1,180 probe and its low-margin
+895/1,175 origin. The final process served the dashboard normally, Active mode
+remained running, structured logging reported zero drops/failures, and a 10-second
+process sample used approximately 50 MB working memory and negligible aggregate CPU.
+No miner crash or restart was caused by this acceptance sequence.
+
+## Implementation update — fleet-safe device and firmware isolation
+
+The controller now treats one physical miner, rather than one nickname or IP address,
+as the unit of policy and learned state.
+
+- Every enabled miner requires a MAC and receives a derived immutable ID such as
+  `mac:1cdbd455a8dc`. Nicknames remain display labels and IP addresses remain
+  replaceable network locations.
+- Recovery, metrics, qualified optimizer state, timing-margin evidence, commission
+  receipts, runtime-controller maps, and structured sessions are selected by this
+  MAC identity. On upgrade, the newest nickname-keyed file is copied atomically to a
+  MAC-only path; old files remain available and a canonical file is never overwritten
+  by migration.
+- Startup verifies the configured MAC against live firmware before any settings
+  write. Every later telemetry poll repeats that binding check and verifies the
+  firmware capability fingerprint. A MAC, board, ASIC, or firmware-context change
+  stops the worker without another actuation.
+- Each miner now owns its `observe`, `commission`, or `active` mode. It can also
+  overlay an allowlisted subset of tuning/recovery policy values through
+  `policy_overrides`. This permits different confirmation counts, voltage steps,
+  cooling labels, recovery modes, and related behavior for unequal chips without
+  duplicating process-wide weather/log configuration.
+- Both interfaces validate and save those fields. The status API exposes the
+  effective mode, active override set, stable device ID, and capability assessment.
+- The capability registry distinguishes official Max/BM1397, Ultra/BM1366,
+  Supra/BM1368, Gamma/BM1370, and dual-chip Gamma Turbo/BM1370 board families.
+  Unknown boards and unsupported firmware cannot Commission or run Active. They can
+  remain in Observe for read-only telemetry. Gamma Turbo 801 is intentionally
+  Observe-only until the control and diagnostic loops aggregate both ASICs.
+- Commission receipt schema 2 binds authorization to the MAC and a fingerprint of
+  capability, ASIC, board, firmware, and ASIC count. Timing-margin persistence uses
+  the same fingerprint. A firmware or hardware-context change isolates timing
+  evidence and requires a fresh Commission before Active can resume. Existing schema
+  1 receipts receive strict field-by-field compatibility checks during migration.
+
+The important fleet property is isolation: two miners from the same factory and lot
+may use different modes, bounds, and policies, but neither one can inherit the other
+one's crash budget, failed-pair quarantine, voltage floors, qualified profiles, or
+commission authorization.
+
+## Implementation update — unattended post-crash Active recovery
+
+The July 24 regulator-off incident exposed a policy gap rather than a cooldown
+failure. Recovery verified the safe 525 MHz / 1,150 mV profile and completed its
+30-minute cooldown, but Active had invalidated its Commission receipt and could not
+restore authorization without an operator changing modes. The log rendered that
+non-timed gate as “another 0s,” which made a permanent manual stop look like a short
+timer.
+
+Active now owns a narrow automatic requalification sub-state:
+
+1. A confirmed miner crash still invalidates the current receipt immediately and
+   persists the failed requested profile.
+2. Recovery still applies the firmware safe pair, restarts within budget, verifies
+   continuous health, and enforces cooldown and the adaptive runtime cap.
+3. After cooldown and healthy startup soak, Active automatically runs the same
+   bounded floor Commission sequence: qualified baseline, reversible 525↔530 MHz
+   A-B-A confirmations, and a final qualified 530 MHz anchor.
+4. Only a passed result that is atomically persisted restores Active authorization.
+   The next qualified window begins the 5 MHz guarded bridge under the recovery cap.
+5. Failed, inconclusive, interrupted, or unpersistable attempts stay at the safe
+   profile and retry with bounded exponential backoff. Persistent recovery holds,
+   failed safety gates, and capability denials remain authoritative.
+
+Automatic entry is deliberately limited to a receipt invalidated by Active crash
+recovery whose timestamp matches the latest persisted crash. Missing receipts,
+ordinary expiration, a manually started pending Commission, unrelated invalidation,
+and unsupported device capability remain manual fail-closed conditions. A router-only
+API outage cannot create this state: reconnect must show a decreased Bitaxe uptime
+before it is considered a miner reset.
+
+The feature is enabled by default through
+`hypertune_auto_recommission_after_crash`. Retry delay begins at 1,800 seconds and
+backs off to a maximum of 21,600 seconds. The live status API exposes authorization,
+pending automatic requalification, attempt number, retry time, and reason.
+
+Automated coverage includes the complete process-restart path from a matching
+crash-invalidated receipt through a newly persisted 530 MHz receipt, bounded retry
+timing, strict invalidation matching, and the router-outage/no-miner-reboot case.

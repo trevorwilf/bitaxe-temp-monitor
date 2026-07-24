@@ -82,16 +82,21 @@
             <thead class="bg-gray-700 text-xs uppercase text-gray-300">
                 <tr>
                     <th>Miner</th>
+                    <th>Mode / Logging</th>
+                    <th>Firmware Capability</th>
                     <th>Phase / Role</th>
                     <th>Champion</th>
                     <th>Median Hash</th>
                     <th>Search</th>
+                    <th>Timing Margin</th>
                     <th>Environment</th>
+                    <th>Recovery</th>
+                    <th>Outdoor Weather</th>
                     <th>Latest Decision</th>
                 </tr>
             </thead>
             <tbody>
-                <tr><td colspan="7" class="text-gray-400">Autotuner is stopped.</td></tr>
+                <tr><td colspan="12" class="text-gray-400">Autotuner is stopped.</td></tr>
             </tbody>
         </table>
     </div>
@@ -186,7 +191,9 @@
     }
 
     function getMinerId(miner) {
-        return (miner.mac && miner.mac.trim()) ? miner.mac.trim() : (miner.ip || '').trim();
+        return (miner.device_id && miner.device_id.trim())
+            ? miner.device_id.trim()
+            : ((miner.mac && miner.mac.trim()) ? miner.mac.trim() : (miner.ip || '').trim());
     }
 
     function escapeHtml(value) {
@@ -219,7 +226,7 @@
         if (entries.length === 0) {
             const row = document.createElement('tr');
             const cell = document.createElement('td');
-            cell.colSpan = 7;
+            cell.colSpan = 12;
             cell.className = 'text-gray-400';
             cell.textContent = payload?.active
                 ? 'Autotuner is starting; waiting for qualified miner observations.'
@@ -232,26 +239,59 @@
                 const champion = state.champion || {};
                 const stats = state.champion_stats || {};
                 const challenger = state.challenger;
+                const logger = state.logger || {};
+                const recovery = state.recovery || {};
+                const timing = state.timing_margin || {};
+                const weather = state.weather || {};
+                const capabilityAssessment = state.capability || {};
+                const capability = capabilityAssessment.capability || {};
+                const loggerState = logger.enabled === false
+                    ? 'logging off'
+                    : ((logger.failures || logger.dropped)
+                        ? `log warning: ${logger.failures || 0} failures / ${logger.dropped || 0} dropped`
+                        : `log healthy (${logger.queue_depth || 0} queued, ${logger.disk_used_pct ?? '-'}% disk used)`);
                 const searchText = challenger
                     ? `${state.challenger_kind || 'probe'} → ${challenger.frequency_mhz} MHz / ${challenger.voltage_mv} mV`
                     : `${state.search_step_mhz ?? '-'} MHz step`;
+                const recoveryText = recovery.policy_mode
+                    ? `${recovery.policy_mode} / ${recovery.state || '-'} / cap ${recovery.runtime_max_frequency_mhz ?? '-'} MHz / ${(recovery.constraints || []).length} constraint(s)`
+                    : '-';
+                const timingTrial = timing.active_trial || {};
+                const timingTarget = timingTrial.target || {};
+                const timingText = timing.enabled === false
+                    ? 'disabled'
+                    : `${timing.phase || '-'}${timingTarget.frequency_mhz
+                        ? ` → ${timingTarget.frequency_mhz} MHz / ${timingTarget.voltage_mv} mV`
+                        : ''} / ${(timing.learned_voltage_floors || []).length} floor(s) / ${(timing.rejected_pairs || []).length} cooldown(s)`;
+                const weatherText = weather.valid
+                    ? `${Number(weather.temperature_c).toFixed(1)}°C / ${Number(weather.relative_humidity_pct).toFixed(0)}% RH / age ${Math.round(Number(weather.age_seconds || 0) / 60)}m`
+                    : (weather.configured ? `unavailable${weather.error ? ` (${weather.error})` : ''}` : 'location not configured');
                 const values = [
-                    host,
+                    `${host} / ${state.device_id || '-'}`,
+                    `${state.mode || logger.mode || '-'} / ${loggerState}`,
+                    capability.family
+                        ? `${capability.family} / ${capability.capability_id}`
+                        : `unregistered / ${(capabilityAssessment.reasons || []).join('; ') || 'observe only'}`,
                     `${state.phase || '-'} / ${state.role || '-'}`,
                     `${champion.frequency_mhz ?? '-'} MHz / ${champion.voltage_mv ?? '-'} mV`,
                     stats.robust_hashrate_ghs == null
                         ? '-'
                         : `${Number(stats.robust_hashrate_ghs).toFixed(1)} GH/s (${stats.visits ?? 0} windows)`,
                     searchText,
+                    timingText,
                     state.environment_bucket || '-',
-                    state.persistence_warning
+                    recoveryText,
+                    weatherText,
+                    (timing.last_reason && timing.phase && timing.phase !== 'idle')
+                        ? timing.last_reason
+                        : state.persistence_warning
                         ? `${state.last_reason || '-'}; history warning: ${state.persistence_warning}`
                         : (state.last_reason || '-'),
                 ];
                 values.forEach((value, index) => {
                     const cell = document.createElement('td');
                     cell.textContent = value;
-                    if ([0, 2, 3, 4].includes(index)) cell.className = 'mono';
+                    if ([0, 1, 2, 4, 5, 6, 7, 9, 10].includes(index)) cell.className = 'mono';
                     row.appendChild(cell);
                 });
                 fragment.appendChild(row);
@@ -651,6 +691,13 @@
                     <p>Temp Tolerance (°C): <input type="number" id="gs-temp_tolerance" value="${escapeHtml(configData.temp_tolerance ?? 2)}"></p>
                     <p>Evidence Window (sec): <input type="number" id="gs-refresh_interval" value="${escapeHtml(configData.refresh_interval ?? 180)}"></p>
                     <p>Autotuner Settle Time (sec): <input type="number" id="gs-autotune_settle_time" value="${escapeHtml(configData.autotune_settle_time ?? 30)}"></p>
+                    <p>Legacy Mode Default (per-miner Mode wins):
+                        <select id="gs-hypertune_mode">
+                            <option value="observe" ${configData.hypertune_mode === 'observe' ? 'selected' : ''}>Observe (no optimizer writes)</option>
+                            <option value="commission" ${configData.hypertune_mode === 'commission' ? 'selected' : ''}>Commission (bounded reversible tests)</option>
+                            <option value="active" ${configData.hypertune_mode === 'active' ? 'selected' : ''}>Active (maximum TH/s + efficiency)</option>
+                        </select>
+                    </p>
                     <p>Hypertune Coarse Frequency Step (MHz): <input type="number" id="gs-hypertune_coarse_frequency_step_mhz" value="${escapeHtml(configData.hypertune_coarse_frequency_step_mhz ?? 25)}"></p>
                     <p>Hypertune Voltage Step (mV): <input type="number" id="gs-hypertune_voltage_step_mv" value="${escapeHtml(configData.hypertune_voltage_step_mv ?? 5)}"></p>
                     <p>Cooling Profile Label: <input type="text" maxlength="80" id="gs-hypertune_cooling_profile" value="${escapeHtml(configData.hypertune_cooling_profile ?? 'default')}"></p>
@@ -663,6 +710,39 @@
                     <p>VR Temperature Guardband (°C): <input type="number" min="0" step="0.1" id="gs-hypertune_vr_temperature_guardband_c" value="${escapeHtml(configData.hypertune_vr_temperature_guardband_c ?? 2)}"></p>
                     <p>Max ASIC Temperature Slope (°C/min): <input type="number" min="0" step="0.01" id="gs-hypertune_max_temperature_slope_c_per_min" value="${escapeHtml(configData.hypertune_max_temperature_slope_c_per_min ?? 0.25)}"></p>
                     <p>Max VR Temperature Slope (°C/min): <input type="number" min="0" step="0.01" id="gs-hypertune_max_vr_temperature_slope_c_per_min" value="${escapeHtml(configData.hypertune_max_vr_temperature_slope_c_per_min ?? 0.25)}"></p>
+                    <p>Structured Log Queue: <input type="number" id="gs-hypertune_event_queue_size" value="${escapeHtml(configData.hypertune_event_queue_size ?? 5000)}"></p>
+                    <p>Structured Log Rotation (MB): <input type="number" min="0.001" step="0.1" id="gs-hypertune_log_rotate_mb" value="${escapeHtml(configData.hypertune_log_rotate_mb ?? 25)}"></p>
+                    <p>Structured Log Retention (days): <input type="number" id="gs-hypertune_log_retention_days" value="${escapeHtml(configData.hypertune_log_retention_days ?? 30)}"></p>
+                    <p>Incident Buffer (sec): <input type="number" id="gs-hypertune_incident_buffer_seconds" value="${escapeHtml(configData.hypertune_incident_buffer_seconds ?? 1200)}"></p>
+                    <p>Setting Verify Timeout (sec): <input type="number" id="gs-hypertune_setting_verify_timeout_seconds" value="${escapeHtml(configData.hypertune_setting_verify_timeout_seconds ?? 30)}"></p>
+                    <p>Commission Baseline Windows: <input type="number" id="gs-hypertune_commission_baseline_windows" value="${escapeHtml(configData.hypertune_commission_baseline_windows ?? 2)}"></p>
+                    <p>Commission Reversible Step (MHz): <input type="number" id="gs-hypertune_commission_frequency_step_mhz" value="${escapeHtml(configData.hypertune_commission_frequency_step_mhz ?? 5)}"></p>
+                    <p>Commission Confirmations: <input type="number" id="gs-hypertune_commission_confirmations" value="${escapeHtml(configData.hypertune_commission_confirmations ?? 2)}"></p>
+                    <p>Commission Max Duration (sec): <input type="number" id="gs-hypertune_commission_max_duration_seconds" value="${escapeHtml(configData.hypertune_commission_max_duration_seconds ?? 7200)}"></p>
+                    <p>Auto Recommission Retry (sec): <input type="number" min="60" id="gs-hypertune_auto_recommission_retry_seconds" value="${escapeHtml(configData.hypertune_auto_recommission_retry_seconds ?? 1800)}"></p>
+                    <p>Auto Recommission Max Retry (sec): <input type="number" min="60" id="gs-hypertune_auto_recommission_max_retry_seconds" value="${escapeHtml(configData.hypertune_auto_recommission_max_retry_seconds ?? 21600)}"></p>
+                    <p>Commission Receipt Max Age (hours): <input type="number" id="gs-hypertune_commission_receipt_max_age_hours" value="${escapeHtml(configData.hypertune_commission_receipt_max_age_hours ?? 168)}"></p>
+                    <p>Active Bridge Step (MHz): <input type="number" id="gs-hypertune_bridge_frequency_step_mhz" value="${escapeHtml(configData.hypertune_bridge_frequency_step_mhz ?? 5)}"></p>
+                    <p class="col-span-2 font-semibold">Domain-aware timing-margin diagnosis (bounded VCORE recovery)</p>
+                    <p>Timing VCORE Step (mV): <input type="number" min="1" id="gs-hypertune_timing_voltage_step_mv" value="${escapeHtml(configData.hypertune_timing_voltage_step_mv ?? 5)}"></p>
+                    <p>Maximum Probe Boost (mV): <input type="number" min="1" id="gs-hypertune_timing_max_voltage_boost_mv" value="${escapeHtml(configData.hypertune_timing_max_voltage_boost_mv ?? 25)}"></p>
+                    <p>Probe Confirmation Windows: <input type="number" min="1" id="gs-hypertune_timing_confirmation_windows" value="${escapeHtml(configData.hypertune_timing_confirmation_windows ?? 2)}"></p>
+                    <p>No-Improvement Steps Allowed: <input type="number" min="0" id="gs-hypertune_timing_max_no_improvement_steps" value="${escapeHtml(configData.hypertune_timing_max_no_improvement_steps ?? 2)}"></p>
+                    <p>Failed-Pair Cooldown (sec): <input type="number" min="0" id="gs-hypertune_timing_retry_cooldown_seconds" value="${escapeHtml(configData.hypertune_timing_retry_cooldown_seconds ?? 3600)}"></p>
+                    <p>Minimum Domain Ratio: <input type="number" min="0" max="1" step="0.01" id="gs-hypertune_timing_min_domain_ratio" value="${escapeHtml(configData.hypertune_timing_min_domain_ratio ?? 0.5)}"></p>
+                    <p>Collapsed Domain Ratio: <input type="number" min="0" max="1" step="0.01" id="gs-hypertune_timing_collapse_domain_ratio" value="${escapeHtml(configData.hypertune_timing_collapse_domain_ratio ?? 0.2)}"></p>
+                    <p>Maximum Probe Power Fraction: <input type="number" min="0.01" max="1" step="0.01" id="gs-hypertune_timing_max_power_fraction" value="${escapeHtml(configData.hypertune_timing_max_power_fraction ?? 0.9)}"></p>
+                    <p>Maximum Probe Fan (%): <input type="number" min="0" max="100" step="0.1" id="gs-hypertune_timing_max_fan_pct" value="${escapeHtml(configData.hypertune_timing_max_fan_pct ?? 90)}"></p>
+                    <p>Timing ASIC Guardband (°C): <input type="number" min="0" step="0.1" id="gs-hypertune_timing_temperature_guardband_c" value="${escapeHtml(configData.hypertune_timing_temperature_guardband_c ?? 4)}"></p>
+                    <p>Timing VR Guardband (°C): <input type="number" min="0" step="0.1" id="gs-hypertune_timing_vr_temperature_guardband_c" value="${escapeHtml(configData.hypertune_timing_vr_temperature_guardband_c ?? 4)}"></p>
+                    <p>Minimum Actual VCORE Delta (mV): <input type="number" min="0" step="0.1" id="gs-hypertune_timing_min_actual_voltage_delta_mv" value="${escapeHtml(configData.hypertune_timing_min_actual_voltage_delta_mv ?? 2)}"></p>
+                    <p class="col-span-2 font-semibold">Outdoor weather context (Open-Meteo; postal code is easiest, exact coordinates are optional and take precedence)</p>
+                    <p>Postal / ZIP Code: <input type="text" maxlength="20" id="gs-weather_postal_code" value="${escapeHtml(configData.weather_postal_code ?? '')}" placeholder="e.g. 80202"></p>
+                    <p>Country Code: <input type="text" maxlength="2" id="gs-weather_country_code" value="${escapeHtml(configData.weather_country_code ?? 'US')}" placeholder="US"></p>
+                    <p>Exact Latitude (optional): <input type="number" min="-90" max="90" step="0.000001" id="gs-weather_latitude" value="${escapeHtml(configData.weather_latitude ?? '')}"></p>
+                    <p>Exact Longitude (optional): <input type="number" min="-180" max="180" step="0.000001" id="gs-weather_longitude" value="${escapeHtml(configData.weather_longitude ?? '')}"></p>
+                    <p>Weather Poll Interval (sec): <input type="number" min="300" id="gs-weather_poll_seconds" value="${escapeHtml(configData.weather_poll_seconds ?? 900)}"></p>
+                    <p>Weather Maximum Age (sec): <input type="number" min="900" id="gs-weather_max_age_seconds" value="${escapeHtml(configData.weather_max_age_seconds ?? 3600)}"></p>
                     <p>Hash rate Drop Threshold (%): <input type="number" step="0.1" id="gs-hashrate_drop_threshold_pct" value="${escapeHtml(dropThreshold)}"></p>
                     <p>Hash rate Drop consecutive sample sets: <input type="number" id="gs-hashrate_drop_consecutive_sample_sets" value="${escapeHtml(dropSets)}"></p>
                     <p>Daily Reset Time (HH:MM): <input type="text" id="gs-daily_reset_time" value="${escapeHtml(configData.daily_reset_time ?? '03:00')}"></p>
@@ -681,13 +761,34 @@
                     <p>Recovery Poll Interval (sec): <input type="number" id="gs-recovery_poll_seconds" value="${escapeHtml(configData.recovery_poll_seconds ?? 5)}"></p>
                     <p>Minimum Input Voltage (mV): <input type="number" step="0.1" id="gs-recovery_min_input_voltage_mv" value="${escapeHtml(configData.recovery_min_input_voltage_mv ?? 4750)}"></p>
                     <p>Minimum Hashrate Ratio: <input type="number" min="0.05" max="1" step="0.05" id="gs-recovery_min_hashrate_ratio" value="${escapeHtml(configData.recovery_min_hashrate_ratio ?? 0.5)}"></p>
+                    <p>Recovery Policy:
+                        <select id="gs-recovery_policy_mode">
+                            <option value="legacy" ${configData.recovery_policy_mode === 'legacy' ? 'selected' : ''}>Legacy fixed quarantine</option>
+                            <option value="shadow" ${configData.recovery_policy_mode === 'shadow' ? 'selected' : ''}>Shadow adaptive decisions</option>
+                            <option value="adaptive" ${(configData.recovery_policy_mode ?? 'adaptive') === 'adaptive' ? 'selected' : ''}>Adaptive evidence-gated recovery</option>
+                        </select>
+                    </p>
+                    <p>Probation Healthy Windows: <input type="number" min="1" id="gs-recovery_probation_healthy_windows" value="${escapeHtml(configData.recovery_probation_healthy_windows ?? 3)}"></p>
+                    <p>Probation Release Step (MHz): <input type="number" min="1" id="gs-recovery_probation_release_step_mhz" value="${escapeHtml(configData.recovery_probation_release_step_mhz ?? 5)}"></p>
+                    <p>Regulator Alternate Voltage Delta (mV): <input type="number" min="0" id="gs-recovery_regulator_alternate_voltage_delta_mv" value="${escapeHtml(configData.recovery_regulator_alternate_voltage_delta_mv ?? 25)}"></p>
+                    <p>Zero-Hash Constraint Duration (sec): <input type="number" min="60" id="gs-recovery_zero_hash_quarantine_seconds" value="${escapeHtml(configData.recovery_zero_hash_quarantine_seconds ?? 3600)}"></p>
+                    <p>Unexpected-Reset Constraint Duration (sec): <input type="number" min="60" id="gs-recovery_unexpected_reset_quarantine_seconds" value="${escapeHtml(configData.recovery_unexpected_reset_quarantine_seconds ?? 21600)}"></p>
+                    <p>Recurrence Window (sec): <input type="number" min="60" id="gs-recovery_recurrence_window_seconds" value="${escapeHtml(configData.recovery_recurrence_window_seconds ?? 86400)}"></p>
+                    <p>Repeat-Failure Containment (sec): <input type="number" min="60" id="gs-recovery_escalation_containment_seconds" value="${escapeHtml(configData.recovery_escalation_containment_seconds ?? 21600)}"></p>
+                    <p>Cooler-Weather Qualification Margin (°C): <input type="number" min="0" step="0.1" id="gs-recovery_environment_cooler_margin_c" value="${escapeHtml(configData.recovery_environment_cooler_margin_c ?? 5)}"></p>
                     <label class="flex items-center"><input type="checkbox" id="gs-enforce_safe_pairing" ${configData.enforce_safe_pairing ? 'checked' : ''}> Enforce Safe Tiers</label>
                     <label class="flex items-center"><input type="checkbox" id="gs-daily_reset_enabled" ${configData.daily_reset_enabled ? 'checked' : ''}> Enable Daily Reset</label>
                     <label class="flex items-center"><input type="checkbox" id="gs-flatline_detection_enabled" ${configData.flatline_detection_enabled ? 'checked' : ''}> Enable Flatline Detection</label>
                     <label class="flex items-center font-semibold"><input type="checkbox" id="gs-crash_recovery_enabled" ${configData.crash_recovery_enabled !== false ? 'checked' : ''}> Enable Fault-Aware Crash Recovery</label>
                     <label class="flex items-center"><input type="checkbox" id="gs-recovery_safe_start_enabled" ${configData.recovery_safe_start_enabled !== false ? 'checked' : ''}> Start at Recovery Profile, Then Ramp</label>
                     <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hypertune_enabled" ${configData.hypertune_enabled !== false ? 'checked' : ''}> Enable Reversible Frontier Hypertuning</label>
+                    <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hypertune_timing_margin_enabled" ${configData.hypertune_timing_margin_enabled !== false ? 'checked' : ''}> Enable Domain-Aware Timing-Margin Recovery</label>
                     <label class="flex items-center"><input type="checkbox" id="gs-hypertune_efficiency_enabled" ${configData.hypertune_efficiency_enabled !== false ? 'checked' : ''}> Optimize Efficiency After Maximum TH/s</label>
+                    <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hypertune_structured_logging_enabled" ${configData.hypertune_structured_logging_enabled !== false ? 'checked' : ''}> Enable Structured Session Logging</label>
+                    <label class="flex items-center"><input type="checkbox" id="gs-hypertune_capture_active_samples" ${configData.hypertune_capture_active_samples ? 'checked' : ''}> Persist Every Poll in Active Mode</label>
+                    <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hypertune_require_commission_for_active" ${configData.hypertune_require_commission_for_active !== false ? 'checked' : ''}> Require Passed Commission Receipt for Active</label>
+                    <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hypertune_auto_recommission_after_crash" ${configData.hypertune_auto_recommission_after_crash !== false ? 'checked' : ''}> Automatically Requalify Active After a Verified Crash</label>
+                    <label class="flex items-center font-semibold"><input type="checkbox" id="gs-weather_tracking_enabled" ${configData.weather_tracking_enabled !== false ? 'checked' : ''}> Track Outdoor Weather Context</label>
                 </div>
             `;
 
@@ -706,11 +807,29 @@
         configData.refresh_interval = parseInt(document.getElementById('gs-refresh_interval').value);
         configData.autotune_settle_time = parseInt(document.getElementById('gs-autotune_settle_time').value);
         configData.hypertune_cooling_profile = document.getElementById('gs-hypertune_cooling_profile').value.trim();
+        configData.hypertune_mode = document.getElementById('gs-hypertune_mode').value;
         const hypertuneIntegerKeys = [
             'hypertune_coarse_frequency_step_mhz',
             'hypertune_voltage_step_mv',
             'hypertune_challenger_confirmations',
-            'hypertune_qualification_windows'
+            'hypertune_qualification_windows',
+            'hypertune_event_queue_size',
+            'hypertune_log_retention_days',
+            'hypertune_incident_buffer_seconds',
+            'hypertune_setting_verify_timeout_seconds',
+            'hypertune_commission_baseline_windows',
+            'hypertune_commission_frequency_step_mhz',
+            'hypertune_commission_confirmations',
+            'hypertune_commission_max_duration_seconds',
+            'hypertune_auto_recommission_retry_seconds',
+            'hypertune_auto_recommission_max_retry_seconds',
+            'hypertune_commission_receipt_max_age_hours',
+            'hypertune_bridge_frequency_step_mhz',
+            'hypertune_timing_voltage_step_mv',
+            'hypertune_timing_max_voltage_boost_mv',
+            'hypertune_timing_confirmation_windows',
+            'hypertune_timing_max_no_improvement_steps',
+            'hypertune_timing_retry_cooldown_seconds'
         ];
         hypertuneIntegerKeys.forEach((key) => {
             configData[key] = parseInt(document.getElementById(`gs-${key}`).value);
@@ -722,7 +841,15 @@
             'hypertune_temperature_guardband_c',
             'hypertune_vr_temperature_guardband_c',
             'hypertune_max_temperature_slope_c_per_min',
-            'hypertune_max_vr_temperature_slope_c_per_min'
+            'hypertune_max_vr_temperature_slope_c_per_min',
+            'hypertune_timing_min_domain_ratio',
+            'hypertune_timing_collapse_domain_ratio',
+            'hypertune_timing_max_power_fraction',
+            'hypertune_timing_max_fan_pct',
+            'hypertune_timing_temperature_guardband_c',
+            'hypertune_timing_vr_temperature_guardband_c',
+            'hypertune_timing_min_actual_voltage_delta_mv',
+            'hypertune_log_rotate_mb'
         ];
         hypertuneFloatKeys.forEach((key) => {
             configData[key] = parseFloat(document.getElementById(`gs-${key}`).value);
@@ -747,20 +874,43 @@
             'recovery_max_crashes',
             'recovery_derate_step_mhz',
             'recovery_quarantine_seconds',
-            'recovery_poll_seconds'
+            'recovery_poll_seconds',
+            'recovery_probation_healthy_windows',
+            'recovery_probation_release_step_mhz',
+            'recovery_regulator_alternate_voltage_delta_mv',
+            'recovery_zero_hash_quarantine_seconds',
+            'recovery_unexpected_reset_quarantine_seconds',
+            'recovery_recurrence_window_seconds',
+            'recovery_escalation_containment_seconds',
+            'weather_poll_seconds',
+            'weather_max_age_seconds'
         ];
         recoveryIntegerKeys.forEach((key) => {
             configData[key] = parseInt(document.getElementById(`gs-${key}`).value);
         });
         configData.recovery_min_input_voltage_mv = parseFloat(document.getElementById('gs-recovery_min_input_voltage_mv').value);
         configData.recovery_min_hashrate_ratio = parseFloat(document.getElementById('gs-recovery_min_hashrate_ratio').value);
+        configData.recovery_policy_mode = document.getElementById('gs-recovery_policy_mode').value;
+        configData.recovery_environment_cooler_margin_c = parseFloat(document.getElementById('gs-recovery_environment_cooler_margin_c').value);
+        configData.weather_postal_code = document.getElementById('gs-weather_postal_code').value.trim();
+        configData.weather_country_code = document.getElementById('gs-weather_country_code').value.trim().toUpperCase();
+        const weatherLatitude = document.getElementById('gs-weather_latitude').value.trim();
+        const weatherLongitude = document.getElementById('gs-weather_longitude').value.trim();
+        configData.weather_latitude = weatherLatitude === '' ? '' : parseFloat(weatherLatitude);
+        configData.weather_longitude = weatherLongitude === '' ? '' : parseFloat(weatherLongitude);
         configData.enforce_safe_pairing = document.getElementById('gs-enforce_safe_pairing').checked;
         configData.daily_reset_enabled = document.getElementById('gs-daily_reset_enabled').checked;
         configData.flatline_detection_enabled = document.getElementById('gs-flatline_detection_enabled').checked;
         configData.crash_recovery_enabled = document.getElementById('gs-crash_recovery_enabled').checked;
         configData.recovery_safe_start_enabled = document.getElementById('gs-recovery_safe_start_enabled').checked;
         configData.hypertune_enabled = document.getElementById('gs-hypertune_enabled').checked;
+        configData.hypertune_timing_margin_enabled = document.getElementById('gs-hypertune_timing_margin_enabled').checked;
         configData.hypertune_efficiency_enabled = document.getElementById('gs-hypertune_efficiency_enabled').checked;
+        configData.hypertune_structured_logging_enabled = document.getElementById('gs-hypertune_structured_logging_enabled').checked;
+        configData.hypertune_capture_active_samples = document.getElementById('gs-hypertune_capture_active_samples').checked;
+        configData.hypertune_require_commission_for_active = document.getElementById('gs-hypertune_require_commission_for_active').checked;
+        configData.hypertune_auto_recommission_after_crash = document.getElementById('gs-hypertune_auto_recommission_after_crash').checked;
+        configData.weather_tracking_enabled = document.getElementById('gs-weather_tracking_enabled').checked;
 
         try {
             await apiCall('/api/settings', {
@@ -774,6 +924,7 @@
                     temp_tolerance: configData.temp_tolerance,
                     refresh_interval: configData.refresh_interval,
                     autotune_settle_time: configData.autotune_settle_time,
+                    hypertune_mode: configData.hypertune_mode,
                     hypertune_coarse_frequency_step_mhz: configData.hypertune_coarse_frequency_step_mhz,
                     hypertune_voltage_step_mv: configData.hypertune_voltage_step_mv,
                     hypertune_cooling_profile: configData.hypertune_cooling_profile,
@@ -786,6 +937,31 @@
                     hypertune_vr_temperature_guardband_c: configData.hypertune_vr_temperature_guardband_c,
                     hypertune_max_temperature_slope_c_per_min: configData.hypertune_max_temperature_slope_c_per_min,
                     hypertune_max_vr_temperature_slope_c_per_min: configData.hypertune_max_vr_temperature_slope_c_per_min,
+                    hypertune_event_queue_size: configData.hypertune_event_queue_size,
+                    hypertune_log_rotate_mb: configData.hypertune_log_rotate_mb,
+                    hypertune_log_retention_days: configData.hypertune_log_retention_days,
+                    hypertune_incident_buffer_seconds: configData.hypertune_incident_buffer_seconds,
+                    hypertune_setting_verify_timeout_seconds: configData.hypertune_setting_verify_timeout_seconds,
+                    hypertune_commission_baseline_windows: configData.hypertune_commission_baseline_windows,
+                    hypertune_commission_frequency_step_mhz: configData.hypertune_commission_frequency_step_mhz,
+                    hypertune_commission_confirmations: configData.hypertune_commission_confirmations,
+                    hypertune_commission_max_duration_seconds: configData.hypertune_commission_max_duration_seconds,
+                    hypertune_auto_recommission_retry_seconds: configData.hypertune_auto_recommission_retry_seconds,
+                    hypertune_auto_recommission_max_retry_seconds: configData.hypertune_auto_recommission_max_retry_seconds,
+                    hypertune_commission_receipt_max_age_hours: configData.hypertune_commission_receipt_max_age_hours,
+                    hypertune_bridge_frequency_step_mhz: configData.hypertune_bridge_frequency_step_mhz,
+                    hypertune_timing_voltage_step_mv: configData.hypertune_timing_voltage_step_mv,
+                    hypertune_timing_max_voltage_boost_mv: configData.hypertune_timing_max_voltage_boost_mv,
+                    hypertune_timing_max_no_improvement_steps: configData.hypertune_timing_max_no_improvement_steps,
+                    hypertune_timing_confirmation_windows: configData.hypertune_timing_confirmation_windows,
+                    hypertune_timing_retry_cooldown_seconds: configData.hypertune_timing_retry_cooldown_seconds,
+                    hypertune_timing_min_domain_ratio: configData.hypertune_timing_min_domain_ratio,
+                    hypertune_timing_collapse_domain_ratio: configData.hypertune_timing_collapse_domain_ratio,
+                    hypertune_timing_max_power_fraction: configData.hypertune_timing_max_power_fraction,
+                    hypertune_timing_max_fan_pct: configData.hypertune_timing_max_fan_pct,
+                    hypertune_timing_temperature_guardband_c: configData.hypertune_timing_temperature_guardband_c,
+                    hypertune_timing_vr_temperature_guardband_c: configData.hypertune_timing_vr_temperature_guardband_c,
+                    hypertune_timing_min_actual_voltage_delta_mv: configData.hypertune_timing_min_actual_voltage_delta_mv,
                     hashrate_drop_threshold_pct: configData.hashrate_drop_threshold_pct,
                     hashrate_drop_consecutive_sample_sets: configData.hashrate_drop_consecutive_sample_sets,
                     daily_reset_time: configData.daily_reset_time,
@@ -804,13 +980,35 @@
                     recovery_poll_seconds: configData.recovery_poll_seconds,
                     recovery_min_input_voltage_mv: configData.recovery_min_input_voltage_mv,
                     recovery_min_hashrate_ratio: configData.recovery_min_hashrate_ratio,
+                    recovery_policy_mode: configData.recovery_policy_mode,
+                    recovery_probation_healthy_windows: configData.recovery_probation_healthy_windows,
+                    recovery_probation_release_step_mhz: configData.recovery_probation_release_step_mhz,
+                    recovery_regulator_alternate_voltage_delta_mv: configData.recovery_regulator_alternate_voltage_delta_mv,
+                    recovery_zero_hash_quarantine_seconds: configData.recovery_zero_hash_quarantine_seconds,
+                    recovery_unexpected_reset_quarantine_seconds: configData.recovery_unexpected_reset_quarantine_seconds,
+                    recovery_recurrence_window_seconds: configData.recovery_recurrence_window_seconds,
+                    recovery_escalation_containment_seconds: configData.recovery_escalation_containment_seconds,
+                    recovery_environment_cooler_margin_c: configData.recovery_environment_cooler_margin_c,
+                    weather_tracking_enabled: configData.weather_tracking_enabled,
+                    weather_provider: 'open_meteo',
+                    weather_postal_code: configData.weather_postal_code,
+                    weather_country_code: configData.weather_country_code,
+                    weather_latitude: configData.weather_latitude,
+                    weather_longitude: configData.weather_longitude,
+                    weather_poll_seconds: configData.weather_poll_seconds,
+                    weather_max_age_seconds: configData.weather_max_age_seconds,
                     enforce_safe_pairing: configData.enforce_safe_pairing,
                     daily_reset_enabled: configData.daily_reset_enabled,
                     flatline_detection_enabled: configData.flatline_detection_enabled,
                     crash_recovery_enabled: configData.crash_recovery_enabled,
                     recovery_safe_start_enabled: configData.recovery_safe_start_enabled,
                     hypertune_enabled: configData.hypertune_enabled,
-                    hypertune_efficiency_enabled: configData.hypertune_efficiency_enabled
+                    hypertune_timing_margin_enabled: configData.hypertune_timing_margin_enabled,
+                    hypertune_efficiency_enabled: configData.hypertune_efficiency_enabled,
+                    hypertune_structured_logging_enabled: configData.hypertune_structured_logging_enabled,
+                    hypertune_capture_active_samples: configData.hypertune_capture_active_samples,
+                    hypertune_require_commission_for_active: configData.hypertune_require_commission_for_active,
+                    hypertune_auto_recommission_after_crash: configData.hypertune_auto_recommission_after_crash
                 })
             });
             logMessage('Global settings saved.', 'success');
@@ -852,6 +1050,7 @@
                     <tr>
                         <th class="p-2">Enable</th>
                         <th class="p-2">Miner</th>
+                        <th class="p-2">Mode</th>
                         <th class="p-2">Min Freq</th>
                         <th class="p-2">Max Freq</th>
                         <th class="p-2">Start Freq</th>
@@ -865,6 +1064,7 @@
                         <th class="p-2">Hash Cap GH/s</th>
                         <th class="p-2">Recovery Freq</th>
                         <th class="p-2">Recovery Volt</th>
+                        <th class="p-2">Policy Overrides (JSON)</th>
                         <th class="p-2">Actions</th>
                     </tr>
                 </thead><tbody>`;
@@ -873,14 +1073,22 @@
                 const id = getMinerId(miner);
                 const mac = (miner.mac && miner.mac.trim()) ? miner.mac.trim() : '-';
                 const ip = miner.ip || '-';
+                const deviceId = miner.device_id || '-';
                 const minerLabel = `
                     <div>${escapeHtml(miner.nickname || '')}</div>
-                    <div class="text-xs text-gray-500">MAC: <span class="mono">${escapeHtml(mac)}</span><br>IP: <span class="mono">${escapeHtml(ip)}</span></div>
+                    <div class="text-xs text-gray-500">ID: <span class="mono">${escapeHtml(deviceId)}</span><br>MAC: <span class="mono">${escapeHtml(mac)}</span><br>IP: <span class="mono">${escapeHtml(ip)}</span></div>
                 `;
 
                 tableHTML += `<tr class="border-b border-gray-700">
                     <td class="p-2"><input type="checkbox" id="at-enabled-${i}" ${miner.enabled ? 'checked' : ''}></td>
                     <td class="p-2">${minerLabel}</td>
+                    <td class="p-2">
+                        <select id="at-mode-${i}" class="w-28">
+                            <option value="observe" ${(miner.mode || 'observe') === 'observe' ? 'selected' : ''}>Observe</option>
+                            <option value="commission" ${miner.mode === 'commission' ? 'selected' : ''}>Commission</option>
+                            <option value="active" ${miner.mode === 'active' ? 'selected' : ''}>Active</option>
+                        </select>
+                    </td>
                     <td class="p-2"><input type="number" id="at-min_freq-${i}" value="${escapeHtml(miner.min_freq ?? '')}" class="w-20"></td>
                     <td class="p-2"><input type="number" id="at-max_freq-${i}" value="${escapeHtml(miner.max_freq ?? '')}" class="w-20"></td>
                     <td class="p-2"><input type="number" id="at-start_freq-${i}" value="${escapeHtml(miner.start_freq ?? '')}" class="w-20"></td>
@@ -894,6 +1102,7 @@
                     <td class="p-2"><input type="number" step="0.01" id="at-target_hashrate-${i}" value="${escapeHtml(miner.target_hashrate ?? '')}" class="w-28" placeholder="e.g. 1200"></td>
                     <td class="p-2"><input type="number" id="at-recovery_freq-${i}" value="${escapeHtml(miner.recovery_freq ?? '')}" class="w-24" placeholder="ASIC default"></td>
                     <td class="p-2"><input type="number" id="at-recovery_volt-${i}" value="${escapeHtml(miner.recovery_volt ?? '')}" class="w-24" placeholder="ASIC default"></td>
+                    <td class="p-2"><textarea id="at-policy_overrides-${i}" rows="3" class="w-72 mono text-xs" placeholder="{}">${escapeHtml(JSON.stringify(miner.policy_overrides || {}, null, 2))}</textarea></td>
                     <td class="p-2">
                         <div class="flex gap-1">
                             <button onclick="copyAutotunerRow(${i})" class="btn btn-small">Copy</button>
@@ -912,6 +1121,7 @@
 
     function copyAutotunerRow(index) {
         autotunerClipboard = {
+            mode: document.getElementById(`at-mode-${index}`).value,
             min_freq: document.getElementById(`at-min_freq-${index}`).value,
             max_freq: document.getElementById(`at-max_freq-${index}`).value,
             start_freq: document.getElementById(`at-start_freq-${index}`).value,
@@ -925,6 +1135,7 @@
             target_hashrate: document.getElementById(`at-target_hashrate-${index}`).value,
             recovery_freq: document.getElementById(`at-recovery_freq-${index}`).value,
             recovery_volt: document.getElementById(`at-recovery_volt-${index}`).value,
+            policy_overrides: document.getElementById(`at-policy_overrides-${index}`).value,
         };
         logMessage(`Copied settings from row ${index + 1}.`, 'info');
     }
@@ -934,6 +1145,7 @@
             logMessage('Clipboard is empty. Please copy a row first.', 'warning');
             return;
         }
+        document.getElementById(`at-mode-${index}`).value = autotunerClipboard.mode;
         document.getElementById(`at-min_freq-${index}`).value = autotunerClipboard.min_freq;
         document.getElementById(`at-max_freq-${index}`).value = autotunerClipboard.max_freq;
         document.getElementById(`at-start_freq-${index}`).value = autotunerClipboard.start_freq;
@@ -947,6 +1159,7 @@
         document.getElementById(`at-target_hashrate-${index}`).value = autotunerClipboard.target_hashrate;
         document.getElementById(`at-recovery_freq-${index}`).value = autotunerClipboard.recovery_freq;
         document.getElementById(`at-recovery_volt-${index}`).value = autotunerClipboard.recovery_volt;
+        document.getElementById(`at-policy_overrides-${index}`).value = autotunerClipboard.policy_overrides;
         logMessage(`Pasted settings to row ${index + 1}.`, 'info');
     }
 
@@ -955,30 +1168,34 @@
 
         configData.autotune_goal = document.getElementById('at-autotune_goal').value;
 
-        miners.forEach((miner, i) => {
-            miner.enabled = document.getElementById(`at-enabled-${i}`).checked;
-            miner.min_freq = parseInt(document.getElementById(`at-min_freq-${i}`).value) || null;
-            miner.max_freq = parseInt(document.getElementById(`at-max_freq-${i}`).value) || null;
-            miner.start_freq = parseInt(document.getElementById(`at-start_freq-${i}`).value) || null;
-            miner.min_volt = parseInt(document.getElementById(`at-min_volt-${i}`).value) || null;
-            miner.max_volt = parseInt(document.getElementById(`at-max_volt-${i}`).value) || null;
-            miner.start_volt = parseInt(document.getElementById(`at-start_volt-${i}`).value) || null;
-            miner.max_temp = parseInt(document.getElementById(`at-max_temp-${i}`).value) || null;
-            miner.max_watts = parseInt(document.getElementById(`at-max_watts-${i}`).value) || null;
-            miner.max_vr_temp = parseInt(document.getElementById(`at-max_vr_temp-${i}`).value) || null;
-            miner.recovery_freq = parseInt(document.getElementById(`at-recovery_freq-${i}`).value) || null;
-            miner.recovery_volt = parseInt(document.getElementById(`at-recovery_volt-${i}`).value) || null;
-
-            const me = document.getElementById(`at-max_error_pct-${i}`).value;
-            const meParsed = parseFloat(me);
-            miner.max_error_pct = (me === '' || isNaN(meParsed)) ? null : meParsed;
-
-            const th = document.getElementById(`at-target_hashrate-${i}`).value;
-            const thParsed = parseFloat(th);
-            miner.target_hashrate = (th === '' || isNaN(thParsed)) ? null : thParsed;
-        });
-
         try {
+            miners.forEach((miner, i) => {
+                miner.enabled = document.getElementById(`at-enabled-${i}`).checked;
+                miner.mode = document.getElementById(`at-mode-${i}`).value;
+                miner.min_freq = parseInt(document.getElementById(`at-min_freq-${i}`).value) || null;
+                miner.max_freq = parseInt(document.getElementById(`at-max_freq-${i}`).value) || null;
+                miner.start_freq = parseInt(document.getElementById(`at-start_freq-${i}`).value) || null;
+                miner.min_volt = parseInt(document.getElementById(`at-min_volt-${i}`).value) || null;
+                miner.max_volt = parseInt(document.getElementById(`at-max_volt-${i}`).value) || null;
+                miner.start_volt = parseInt(document.getElementById(`at-start_volt-${i}`).value) || null;
+                miner.max_temp = parseInt(document.getElementById(`at-max_temp-${i}`).value) || null;
+                miner.max_watts = parseInt(document.getElementById(`at-max_watts-${i}`).value) || null;
+                miner.max_vr_temp = parseInt(document.getElementById(`at-max_vr_temp-${i}`).value) || null;
+                miner.recovery_freq = parseInt(document.getElementById(`at-recovery_freq-${i}`).value) || null;
+                miner.recovery_volt = parseInt(document.getElementById(`at-recovery_volt-${i}`).value) || null;
+
+                const me = document.getElementById(`at-max_error_pct-${i}`).value;
+                const meParsed = parseFloat(me);
+                miner.max_error_pct = (me === '' || isNaN(meParsed)) ? null : meParsed;
+
+                const th = document.getElementById(`at-target_hashrate-${i}`).value;
+                const thParsed = parseFloat(th);
+                miner.target_hashrate = (th === '' || isNaN(thParsed)) ? null : thParsed;
+
+                const overrideText = document.getElementById(`at-policy_overrides-${i}`).value.trim();
+                miner.policy_overrides = JSON.parse(overrideText || '{}');
+            });
+
             await apiCall('/api/settings', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -988,8 +1205,9 @@
                 })
             });
             logMessage('Autotuner settings saved.', 'success');
-        } finally {
             closeModal('autotuner-settings-modal');
+        } catch (error) {
+            logMessage(`Autotuner settings were not saved: ${error.message || error}`, 'error');
         }
     }
 

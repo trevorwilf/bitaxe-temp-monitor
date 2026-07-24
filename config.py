@@ -122,6 +122,41 @@ def _normalize_mac(mac: str) -> str:
     return ":".join(hex_only[i:i+2] for i in range(0, 12, 2)).upper()
 
 
+def canonical_device_id(mac: str, *, required: bool = False) -> str:
+    """Return the durable MAC-only identity used by state and runtime layers."""
+    normalized = _normalize_mac(mac)
+    if not normalized:
+        if required:
+            raise ValueError(
+                "A valid device MAC address is required for persistent miner control."
+            )
+        return ""
+    return "mac:" + normalized.replace(":", "").lower()
+
+
+def mac_from_device_id(value: str) -> str:
+    """Return a normalized MAC from a canonical ``mac:<hex>`` identity."""
+    match = re.fullmatch(r"(?i)mac:([0-9a-f]{12})", str(value or "").strip())
+    return _normalize_mac(match.group(1)) if match else ""
+
+
+def normalize_device_mac_reference(value: str) -> str:
+    """Accept either a display MAC or canonical device ID and return the MAC."""
+    return _normalize_mac(value) or mac_from_device_id(value)
+
+
+def device_identity_slug(mac: str, *, required: bool = False) -> str:
+    """Return the filesystem-safe representation of a canonical device identity."""
+    normalized = _normalize_mac(mac)
+    if not normalized:
+        if required:
+            raise ValueError(
+                "A valid device MAC address is required for persistent miner state."
+            )
+        return ""
+    return normalized.replace(":", "-")
+
+
 def _find_miner_index(config: dict, miner_id: str):
     """Find miner index by MAC (preferred) or IP (fallback for legacy configs)."""
     if not config:
@@ -129,7 +164,7 @@ def _find_miner_index(config: dict, miner_id: str):
     miner_id = (miner_id or "").strip()
     if not miner_id:
         return None
-    norm = _normalize_mac(miner_id)
+    norm = normalize_device_mac_reference(miner_id)
 
     miners = config.get("miners", [])
     for i, m in enumerate(miners):
@@ -204,6 +239,7 @@ def detect_miners(start_ip, end_ip):
                 existing["ip"] = ip_str
                 if mac and not existing.get("mac"):
                     existing["mac"] = mac
+                    existing["device_id"] = canonical_device_id(mac)
                 if str(existing.get("type", "Unknown")).strip().lower() == "unknown":
                     existing["type"] = found["type"]
                 if not existing.get("nickname"):
@@ -262,6 +298,21 @@ def load_config(strict=False):
                     if normalized_mac != m.get("mac"):
                         m["mac"] = normalized_mac
                         changed = True
+                    expected_device_id = canonical_device_id(normalized_mac)
+                    if m.get("device_id") != expected_device_id:
+                        m["device_id"] = expected_device_id
+                        changed = True
+                elif "device_id" not in m:
+                    m["device_id"] = ""
+                    changed = True
+                if "mode" not in m:
+                    m["mode"] = str(
+                        cfg.get("hypertune_mode", "observe") or "observe"
+                    ).strip().lower()
+                    changed = True
+                if not isinstance(m.get("policy_overrides"), dict):
+                    m["policy_overrides"] = {}
+                    changed = True
                 # Per-miner defaults (non-destructive)
                 if m.get("max_error_pct") in (None, ""):
                     m["max_error_pct"] = DEFAULT_MAX_ERROR_PCT
@@ -366,6 +417,10 @@ def get_default_config():
         # remains the smallest physical clock step; the optimizer shrinks from the
         # coarse step to that value after a marginal-gain reversal.
         "hypertune_enabled": True,
+        # New installations begin with passive evidence collection. Commission
+        # performs bounded lower-frequency reversibility checks; active enables
+        # full maximum-TH and efficiency exploration.
+        "hypertune_mode": "observe",
         "hypertune_efficiency_enabled": True,
         "hypertune_cooling_profile": "default",
         "hypertune_coarse_frequency_step_mhz": 25,
@@ -379,6 +434,59 @@ def get_default_config():
         "hypertune_vr_temperature_guardband_c": 2.0,
         "hypertune_max_temperature_slope_c_per_min": 0.25,
         "hypertune_max_vr_temperature_slope_c_per_min": 0.25,
+        "hypertune_structured_logging_enabled": True,
+        "hypertune_capture_active_samples": False,
+        "hypertune_event_queue_size": 5000,
+        "hypertune_log_rotate_mb": 25.0,
+        "hypertune_log_retention_days": 30,
+        "hypertune_incident_buffer_seconds": 1200,
+        "hypertune_setting_verify_timeout_seconds": 30,
+        "hypertune_commission_baseline_windows": 2,
+        "hypertune_commission_frequency_step_mhz": 5,
+        "hypertune_commission_confirmations": 2,
+        "hypertune_commission_max_duration_seconds": 7200,
+        # Active mode is gated by a recent, durable commissioning receipt.  A
+        # passed at-floor commission establishes a small anchor above the
+        # firmware recovery point; Active bridges from there in evidence-backed
+        # steps instead of jumping to the configured tuning start.
+        "hypertune_require_commission_for_active": True,
+        # A real crash still revokes the old receipt, but Active may perform the
+        # same bounded reversible Commission check itself after verified recovery
+        # and cooldown. Other missing/expired/invalid receipts remain manual gates.
+        "hypertune_auto_recommission_after_crash": True,
+        "hypertune_auto_recommission_retry_seconds": 1800,
+        "hypertune_auto_recommission_max_retry_seconds": 21600,
+        "hypertune_commission_receipt_max_age_hours": 168,
+        "hypertune_bridge_frequency_step_mhz": 5,
+        # Domain-aware timing-margin diagnosis. Instability evidence (ASIC
+        # errors, domain collapse, or poor yield) is evaluated separately from
+        # the hard thermal/electrical gates which authorize a bounded VCORE
+        # experiment.
+        "hypertune_timing_margin_enabled": True,
+        "hypertune_timing_voltage_step_mv": 5,
+        "hypertune_timing_max_voltage_boost_mv": 25,
+        "hypertune_timing_max_no_improvement_steps": 2,
+        "hypertune_timing_confirmation_windows": 2,
+        "hypertune_timing_error_trigger_windows": 1,
+        "hypertune_timing_domain_trigger_windows": 1,
+        "hypertune_timing_yield_trigger_windows": 2,
+        "hypertune_timing_retry_cooldown_seconds": 3600,
+        "hypertune_timing_evidence_ttl_seconds": 86400,
+        "hypertune_timing_learned_floor_ttl_seconds": 2592000,
+        "hypertune_timing_max_records": 500,
+        "hypertune_timing_min_domain_ratio": 0.50,
+        "hypertune_timing_collapse_domain_ratio": 0.20,
+        "hypertune_timing_collapse_window_fraction": 0.50,
+        "hypertune_timing_min_expected_yield_ratio": 0.80,
+        "hypertune_timing_material_error_improvement_pct": 25.0,
+        "hypertune_timing_material_domain_improvement": 0.10,
+        "hypertune_timing_material_hashrate_improvement_pct": 0.50,
+        "hypertune_timing_temperature_guardband_c": 4.0,
+        "hypertune_timing_vr_temperature_guardband_c": 4.0,
+        "hypertune_timing_max_power_fraction": 0.90,
+        "hypertune_timing_max_fan_pct": 90.0,
+        "hypertune_timing_min_actual_voltage_delta_mv": 2.0,
+        "hypertune_timing_environment_retry_delta_c": 5.0,
         # Hashrate-drop based undervoltage detection (configurable)
         "hashrate_drop_threshold_pct": 1.0,
         "hashrate_drop_consecutive_sample_sets": 5,
@@ -408,16 +516,41 @@ def get_default_config():
         "recovery_poll_seconds": 5,
         "recovery_min_input_voltage_mv": 4750.0,
         "recovery_min_hashrate_ratio": 0.50,
+        # Outdoor conditions are an advisory environmental proxy. Exact
+        # coordinates override postal-code geocoding when both are supplied.
+        "weather_tracking_enabled": True,
+        "weather_provider": "open_meteo",
+        "weather_postal_code": "",
+        "weather_country_code": "US",
+        "weather_latitude": "",
+        "weather_longitude": "",
+        "weather_poll_seconds": 900,
+        "weather_max_age_seconds": 3600,
+        # Fault-specific adaptive constraints retain the legacy runtime cap as
+        # a compatibility boundary while allowing evidence-gated relaxation.
+        "recovery_policy_mode": "adaptive",
+        "recovery_probation_healthy_windows": 3,
+        "recovery_probation_release_step_mhz": 5,
+        "recovery_regulator_alternate_voltage_delta_mv": 25,
+        "recovery_zero_hash_quarantine_seconds": 3600,
+        "recovery_unexpected_reset_quarantine_seconds": 21600,
+        "recovery_recurrence_window_seconds": 86400,
+        "recovery_escalation_containment_seconds": 21600,
+        "recovery_environment_cooler_margin_c": 5.0,
         "miners": []
     }
 
 
 def _new_miner(miner_type, ip, nickname="", mac=""):
+    normalized_mac = _normalize_mac(mac)
     return {
         "nickname": nickname,
         "type": miner_type,
         "ip": ip,
-        "mac": _normalize_mac(mac),
+        "mac": normalized_mac,
+        "device_id": canonical_device_id(normalized_mac),
+        "mode": "observe",
+        "policy_overrides": {},
         "min_freq": "",
         "max_freq": "",
         "start_freq": "",
@@ -445,6 +578,29 @@ _INTEGER_SETTINGS = {
     "hypertune_voltage_step_mv": (1, 1000),
     "hypertune_challenger_confirmations": (1, 20),
     "hypertune_qualification_windows": (1, 1000),
+    "hypertune_event_queue_size": (10, 1000000),
+    "hypertune_log_retention_days": (1, 3650),
+    "hypertune_incident_buffer_seconds": (60, 86400),
+    "hypertune_setting_verify_timeout_seconds": (5, 600),
+    "hypertune_commission_baseline_windows": (1, 100),
+    "hypertune_commission_frequency_step_mhz": (1, 1000),
+    "hypertune_commission_confirmations": (1, 20),
+    "hypertune_commission_max_duration_seconds": (60, 86400),
+    "hypertune_auto_recommission_retry_seconds": (60, 604800),
+    "hypertune_auto_recommission_max_retry_seconds": (60, 2592000),
+    "hypertune_commission_receipt_max_age_hours": (1, 8760),
+    "hypertune_bridge_frequency_step_mhz": (1, 100),
+    "hypertune_timing_voltage_step_mv": (1, 250),
+    "hypertune_timing_max_voltage_boost_mv": (1, 500),
+    "hypertune_timing_max_no_improvement_steps": (0, 20),
+    "hypertune_timing_confirmation_windows": (1, 20),
+    "hypertune_timing_error_trigger_windows": (1, 20),
+    "hypertune_timing_domain_trigger_windows": (1, 20),
+    "hypertune_timing_yield_trigger_windows": (1, 20),
+    "hypertune_timing_retry_cooldown_seconds": (0, 2592000),
+    "hypertune_timing_evidence_ttl_seconds": (60, 2592000),
+    "hypertune_timing_learned_floor_ttl_seconds": (60, 31536000),
+    "hypertune_timing_max_records": (10, 100000),
     "hashrate_drop_consecutive_sample_sets": (1, 1000),
     "flatline_hashrate_repeat_count": (2, 1000),
     "recovery_zero_hash_seconds": (5, 3600),
@@ -459,6 +615,15 @@ _INTEGER_SETTINGS = {
     "recovery_derate_step_mhz": (5, 1000),
     "recovery_quarantine_seconds": (60, 2592000),
     "recovery_poll_seconds": (1, 60),
+    "weather_poll_seconds": (300, 86400),
+    "weather_max_age_seconds": (900, 86400),
+    "recovery_probation_healthy_windows": (1, 100),
+    "recovery_probation_release_step_mhz": (1, 100),
+    "recovery_regulator_alternate_voltage_delta_mv": (0, 250),
+    "recovery_zero_hash_quarantine_seconds": (60, 604800),
+    "recovery_unexpected_reset_quarantine_seconds": (60, 604800),
+    "recovery_recurrence_window_seconds": (60, 2592000),
+    "recovery_escalation_containment_seconds": (60, 2592000),
 }
 _FLOAT_SETTINGS = {
     "default_target_temp": (1.0, 150.0),
@@ -473,6 +638,23 @@ _FLOAT_SETTINGS = {
     "hypertune_vr_temperature_guardband_c": (0.0, 50.0),
     "hypertune_max_temperature_slope_c_per_min": (0.0, 100.0),
     "hypertune_max_vr_temperature_slope_c_per_min": (0.0, 100.0),
+    "hypertune_timing_min_domain_ratio": (0.0, 1.0),
+    "hypertune_timing_collapse_domain_ratio": (0.0, 1.0),
+    "hypertune_timing_collapse_window_fraction": (0.0, 1.0),
+    "hypertune_timing_min_expected_yield_ratio": (0.0, 1.0),
+    "hypertune_timing_material_error_improvement_pct": (0.0, 100.0),
+    "hypertune_timing_material_domain_improvement": (0.0, 1.0),
+    "hypertune_timing_material_hashrate_improvement_pct": (0.0, 100.0),
+    "hypertune_timing_temperature_guardband_c": (0.0, 50.0),
+    "hypertune_timing_vr_temperature_guardband_c": (0.0, 50.0),
+    "hypertune_timing_max_power_fraction": (0.01, 1.0),
+    "hypertune_timing_max_fan_pct": (0.0, 100.0),
+    "hypertune_timing_min_actual_voltage_delta_mv": (0.0, 100.0),
+    "hypertune_timing_environment_retry_delta_c": (0.0, 50.0),
+    "hypertune_log_rotate_mb": (0.001, 10240.0),
+    "weather_latitude": (-90.0, 90.0),
+    "weather_longitude": (-180.0, 180.0),
+    "recovery_environment_cooler_margin_c": (0.0, 30.0),
 }
 _BOOLEAN_SETTINGS = {
     "enforce_safe_pairing",
@@ -482,7 +664,67 @@ _BOOLEAN_SETTINGS = {
     "recovery_safe_start_enabled",
     "hypertune_enabled",
     "hypertune_efficiency_enabled",
+    "hypertune_structured_logging_enabled",
+    "hypertune_capture_active_samples",
+    "hypertune_require_commission_for_active",
+    "hypertune_auto_recommission_after_crash",
+    "hypertune_timing_margin_enabled",
+    "weather_tracking_enabled",
 }
+
+
+PER_DEVICE_POLICY_KEYS = frozenset(
+    {
+        "voltage_step",
+        "frequency_step",
+        "temp_tolerance",
+        "refresh_interval",
+        "autotune_settle_time",
+        "hashrate_drop_threshold_pct",
+        "hashrate_drop_consecutive_sample_sets",
+        "flatline_detection_enabled",
+        "flatline_hashrate_repeat_count",
+        "enforce_safe_pairing",
+        "crash_recovery_enabled",
+        "recovery_safe_start_enabled",
+        "recovery_startup_soak_seconds",
+        "recovery_zero_hash_seconds",
+        "recovery_api_failure_threshold",
+        "recovery_verify_seconds",
+        "recovery_boot_timeout_seconds",
+        "recovery_cooldown_seconds",
+        "recovery_max_restarts",
+        "recovery_restart_window_seconds",
+        "recovery_max_crashes",
+        "recovery_derate_step_mhz",
+        "recovery_quarantine_seconds",
+        "recovery_poll_seconds",
+        "recovery_min_input_voltage_mv",
+        "recovery_min_hashrate_ratio",
+        "recovery_policy_mode",
+        "recovery_probation_healthy_windows",
+        "recovery_probation_release_step_mhz",
+        "recovery_regulator_alternate_voltage_delta_mv",
+        "recovery_zero_hash_quarantine_seconds",
+        "recovery_unexpected_reset_quarantine_seconds",
+        "recovery_recurrence_window_seconds",
+        "recovery_escalation_containment_seconds",
+        "recovery_environment_cooler_margin_c",
+    }
+    | {
+        key
+        for key in (
+            set(_INTEGER_SETTINGS)
+            | set(_FLOAT_SETTINGS)
+            | _BOOLEAN_SETTINGS
+            | {
+                "hypertune_cooling_profile",
+                "recovery_policy_mode",
+            }
+        )
+        if key.startswith("hypertune_")
+    }
+)
 
 
 def validate_global_settings(settings):
@@ -495,7 +737,16 @@ def validate_global_settings(settings):
         set(_INTEGER_SETTINGS)
         | set(_FLOAT_SETTINGS)
         | _BOOLEAN_SETTINGS
-        | {"daily_reset_time", "autotune_goal", "hypertune_cooling_profile"}
+        | {
+            "daily_reset_time",
+            "autotune_goal",
+            "hypertune_cooling_profile",
+            "hypertune_mode",
+            "weather_provider",
+            "weather_postal_code",
+            "weather_country_code",
+            "recovery_policy_mode",
+        }
     )
     unknown = set(settings) - allowed
     if unknown:
@@ -522,6 +773,8 @@ def validate_global_settings(settings):
         if key not in settings:
             continue
         value = settings[key]
+        if key in {"weather_latitude", "weather_longitude"} and value in (None, ""):
+            continue
         if isinstance(value, bool):
             raise ValueError(f"{key} must be numeric.")
         try:
@@ -552,6 +805,12 @@ def validate_global_settings(settings):
             raise ValueError("autotune_goal must be best_hashrate, efficiency, or sound.")
         validated["autotune_goal"] = value
 
+    if "hypertune_mode" in settings:
+        value = str(settings["hypertune_mode"] or "").strip().lower()
+        if value not in {"observe", "commission", "active"}:
+            raise ValueError("hypertune_mode must be observe, commission, or active.")
+        validated["hypertune_mode"] = value
+
     if "hypertune_cooling_profile" in settings:
         value = str(settings["hypertune_cooling_profile"] or "").strip()
         if not value or len(value) > 80 or not re.fullmatch(r"[A-Za-z0-9_. -]+", value):
@@ -560,7 +819,101 @@ def validate_global_settings(settings):
             )
         validated["hypertune_cooling_profile"] = value
 
+    if "weather_provider" in settings:
+        value = str(settings["weather_provider"] or "").strip().lower()
+        if value != "open_meteo":
+            raise ValueError("weather_provider must be open_meteo.")
+        validated["weather_provider"] = value
+
+    if "weather_postal_code" in settings:
+        value = str(settings["weather_postal_code"] or "").strip()
+        if value and (
+            len(value) > 20
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 -]*", value)
+        ):
+            raise ValueError(
+                "weather_postal_code must be at most 20 letters, numbers, spaces, or hyphens."
+            )
+        validated["weather_postal_code"] = value
+
+    if "weather_country_code" in settings:
+        value = str(settings["weather_country_code"] or "").strip().upper()
+        if not re.fullmatch(r"[A-Z]{2}", value):
+            raise ValueError("weather_country_code must be a two-letter country code.")
+        validated["weather_country_code"] = value
+
+    coordinate_keys = {"weather_latitude", "weather_longitude"}
+    if coordinate_keys & set(settings):
+        latitude = settings.get("weather_latitude", None)
+        longitude = settings.get("weather_longitude", None)
+        for key, value in (("weather_latitude", latitude), ("weather_longitude", longitude)):
+            if value in (None, ""):
+                validated[key] = ""
+                continue
+            if isinstance(value, bool):
+                raise ValueError(f"{key} must be numeric or blank.")
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{key} must be numeric or blank.") from exc
+            minimum, maximum = _FLOAT_SETTINGS[key]
+            if not math.isfinite(numeric) or not minimum <= numeric <= maximum:
+                raise ValueError(f"{key} must be between {minimum} and {maximum}.")
+            validated[key] = numeric
+        final_latitude = validated.get("weather_latitude", settings.get("weather_latitude"))
+        final_longitude = validated.get("weather_longitude", settings.get("weather_longitude"))
+        if (final_latitude in (None, "")) != (final_longitude in (None, "")):
+            raise ValueError("weather latitude and longitude must both be set or both be blank.")
+
+    if "recovery_policy_mode" in settings:
+        value = str(settings["recovery_policy_mode"] or "").strip().lower()
+        if value not in {"legacy", "shadow", "adaptive"}:
+            raise ValueError(
+                "recovery_policy_mode must be legacy, shadow, or adaptive."
+            )
+        validated["recovery_policy_mode"] = value
+
     return validated
+
+
+def validate_device_mode(value) -> str:
+    mode = str(value or "").strip().lower()
+    if mode not in {"observe", "commission", "active"}:
+        raise ValueError("mode must be observe, commission, or active.")
+    return mode
+
+
+def validate_device_policy_overrides(overrides) -> dict:
+    """Validate the explicitly permitted global-policy subset for one miner."""
+    if overrides in (None, ""):
+        return {}
+    if not isinstance(overrides, dict):
+        raise ValueError("policy_overrides must be a JSON object.")
+    unknown = set(overrides) - PER_DEVICE_POLICY_KEYS
+    if unknown:
+        raise ValueError(
+            "Unsupported per-device policy override(s): "
+            + ", ".join(sorted(unknown))
+        )
+    return validate_global_settings(overrides)
+
+
+def effective_config_for_miner(global_config: dict, miner: dict) -> dict:
+    """Overlay one miner's validated policy and mode on global defaults."""
+    effective = copy.deepcopy(global_config or {})
+    overrides = validate_device_policy_overrides(
+        (miner or {}).get("policy_overrides", {})
+    )
+    effective.update(overrides)
+    effective["hypertune_mode"] = validate_device_mode(
+        (miner or {}).get(
+            "mode",
+            effective.get("hypertune_mode", "observe"),
+        )
+    )
+    effective["device_policy_overrides"] = copy.deepcopy(overrides)
+    effective["device_id"] = canonical_device_id((miner or {}).get("mac"))
+    return effective
 
 
 def validate_tuning_settings(miner):
@@ -674,6 +1027,13 @@ def validate_miners(miners):
         if mac_value and not mac:
             raise ValueError(f"Miner {index}: invalid MAC address.")
         miner["mac"] = mac
+        supplied_device_id = str(miner.get("device_id") or "").strip()
+        expected_device_id = canonical_device_id(mac)
+        if supplied_device_id and supplied_device_id != expected_device_id:
+            raise ValueError(
+                f"Miner {index}: device_id does not match its MAC address."
+            )
+        miner["device_id"] = expected_device_id
 
         for key in ("nickname", "type"):
             try:
@@ -685,8 +1045,22 @@ def validate_miners(miners):
         if not isinstance(enabled, bool):
             raise ValueError(f"Miner {index}: enabled must be true or false.")
         miner["enabled"] = enabled
+        try:
+            miner["mode"] = validate_device_mode(
+                miner.get("mode", "observe")
+            )
+            miner["policy_overrides"] = validate_device_policy_overrides(
+                miner.get("policy_overrides", {})
+            )
+        except ValueError as exc:
+            raise ValueError(f"Miner {index}: {exc}") from exc
 
-        identity = mac or miner["ip"]
+        if enabled and not mac:
+            raise ValueError(
+                f"Miner {index}: enabled miners require a valid MAC address."
+            )
+
+        identity = expected_device_id or f"unidentified:{miner['ip']}"
         if identity in identities:
             raise ValueError(f"Miner {index}: duplicate miner identity {identity}.")
         identities.add(identity)
@@ -757,6 +1131,7 @@ def add_miner(miner_type, ip, nickname=""):
             existing["ip"] = ip
             if mac:
                 existing["mac"] = mac
+                existing["device_id"] = canonical_device_id(mac)
             if nickname:
                 existing["nickname"] = nickname
             if str(existing.get("type", "Unknown")).strip().lower() == "unknown":
@@ -809,6 +1184,15 @@ def update_miner(miner_id, new_settings):
         if not normalized_mac:
             raise ValueError("Invalid MAC address.")
         updates["mac"] = normalized_mac
+        updates["device_id"] = canonical_device_id(normalized_mac)
+    if "device_id" in updates and "mac" not in updates:
+        raise ValueError("device_id is derived from MAC and cannot be changed directly.")
+    if "mode" in updates:
+        updates["mode"] = validate_device_mode(updates["mode"])
+    if "policy_overrides" in updates:
+        updates["policy_overrides"] = validate_device_policy_overrides(
+            updates["policy_overrides"]
+        )
     if "ip" in updates:
         updates["ip"] = normalize_miner_host(updates["ip"])
 

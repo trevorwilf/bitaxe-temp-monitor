@@ -24,6 +24,7 @@ import math
 import os
 import statistics
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -31,6 +32,14 @@ from typing import Dict, Iterable, List, Optional, Tuple
 
 
 class TunePhase(str, Enum):
+    OBSERVE = "observe"
+    COMMISSION_PREFLIGHT = "commission_preflight"
+    COMMISSION_CHALLENGER = "commission_challenger"
+    COMMISSION_RETURN = "commission_return"
+    COMMISSION_ANCHOR = "commission_anchor"
+    COMMISSION_COMPLETE = "commission_complete"
+    COMMISSION_INCONCLUSIVE = "commission_inconclusive"
+    COMMISSION_FAILED = "commission_failed"
     BASELINE = "baseline"
     MAXIMIZE = "maximize"
     MAX_CONFIRM = "max_confirm"
@@ -82,9 +91,25 @@ class TuningObservation:
     fan_rpm: Optional[float] = None
     fan_auto: Optional[bool] = None
     domain_spread_ratio: Optional[float] = None
+    domain_hashrates_ghs: Optional[Tuple[float, ...]] = None
+    domain_p10_hashrates_ghs: Optional[Tuple[float, ...]] = None
+    domain_near_zero_ratios: Optional[Tuple[float, ...]] = None
+    domain_min_max_ratio: Optional[float] = None
+    domain_min_median_ratio: Optional[float] = None
+    collapsed_domain_indexes: Tuple[int, ...] = ()
     accepted_delta: Optional[int] = None
     rejected_delta: Optional[int] = None
     valid: bool = True
+    mining_paused: Optional[bool] = None
+    fault_active: Optional[bool] = None
+    outdoor_temperature_c: Optional[float] = None
+    outdoor_humidity_pct: Optional[float] = None
+    outdoor_dew_point_c: Optional[float] = None
+    outdoor_apparent_temperature_c: Optional[float] = None
+    outdoor_temperature_slope_c_per_hour: Optional[float] = None
+    weather_valid_ratio: Optional[float] = None
+    asic_outdoor_delta_c: Optional[float] = None
+    vr_outdoor_delta_c: Optional[float] = None
 
     @property
     def hash_yield_per_mhz(self) -> Optional[float]:
@@ -97,6 +122,65 @@ class TuningObservation:
         if not self.expected_hashrate_ghs or self.expected_hashrate_ghs <= 0:
             return None
         return self.median_hashrate_ghs / self.expected_hashrate_ghs
+
+    def as_dict(self) -> dict:
+        """Return the complete replay input for this evidence window."""
+        return {
+            "point": self.point.as_dict(),
+            "mean_hashrate_ghs": self.mean_hashrate_ghs,
+            "median_hashrate_ghs": self.median_hashrate_ghs,
+            "p10_hashrate_ghs": self.p10_hashrate_ghs,
+            "hashrate_mad_ghs": self.hashrate_mad_ghs,
+            "actual_frequency_mhz": self.actual_frequency_mhz,
+            "actual_voltage_mv": self.actual_voltage_mv,
+            "expected_hashrate_ghs": self.expected_hashrate_ghs,
+            "error_pct": self.error_pct,
+            "power_w": self.power_w,
+            "joules_per_th": self.joules_per_th,
+            "asic_temp_c": self.asic_temp_c,
+            "vr_temp_c": self.vr_temp_c,
+            "asic_temp_slope_c_per_min": self.asic_temp_slope_c_per_min,
+            "vr_temp_slope_c_per_min": self.vr_temp_slope_c_per_min,
+            "power_slope_w_per_min": self.power_slope_w_per_min,
+            "min_input_voltage_mv": self.min_input_voltage_mv,
+            "fan_speed_pct": self.fan_speed_pct,
+            "fan_rpm": self.fan_rpm,
+            "fan_auto": self.fan_auto,
+            "domain_spread_ratio": self.domain_spread_ratio,
+            "domain_hashrates_ghs": (
+                list(self.domain_hashrates_ghs)
+                if self.domain_hashrates_ghs is not None
+                else None
+            ),
+            "domain_p10_hashrates_ghs": (
+                list(self.domain_p10_hashrates_ghs)
+                if self.domain_p10_hashrates_ghs is not None
+                else None
+            ),
+            "domain_near_zero_ratios": (
+                list(self.domain_near_zero_ratios)
+                if self.domain_near_zero_ratios is not None
+                else None
+            ),
+            "domain_min_max_ratio": self.domain_min_max_ratio,
+            "domain_min_median_ratio": self.domain_min_median_ratio,
+            "collapsed_domain_indexes": list(self.collapsed_domain_indexes),
+            "accepted_delta": self.accepted_delta,
+            "rejected_delta": self.rejected_delta,
+            "valid": self.valid,
+            "mining_paused": self.mining_paused,
+            "fault_active": self.fault_active,
+            "outdoor_temperature_c": self.outdoor_temperature_c,
+            "outdoor_humidity_pct": self.outdoor_humidity_pct,
+            "outdoor_dew_point_c": self.outdoor_dew_point_c,
+            "outdoor_apparent_temperature_c": self.outdoor_apparent_temperature_c,
+            "outdoor_temperature_slope_c_per_hour": self.outdoor_temperature_slope_c_per_hour,
+            "weather_valid_ratio": self.weather_valid_ratio,
+            "asic_outdoor_delta_c": self.asic_outdoor_delta_c,
+            "vr_outdoor_delta_c": self.vr_outdoor_delta_c,
+            "hash_yield_per_mhz": self.hash_yield_per_mhz,
+            "expected_yield_ratio": self.expected_yield_ratio,
+        }
 
 
 @dataclass
@@ -265,6 +349,17 @@ class TuneDecision:
     phase: TunePhase
     role: TrialRole
     changed: bool = False
+    details: dict = field(default_factory=dict)
+
+    def as_dict(self) -> dict:
+        return {
+            "point": self.point.as_dict() if self.point else None,
+            "reason": self.reason,
+            "phase": self.phase.value,
+            "role": self.role.value,
+            "changed": self.changed,
+            "details": dict(self.details),
+        }
 
 
 class QualifiedProfileStore:
@@ -415,6 +510,10 @@ class HypertuneController:
         self.environment_bucket = "unclassified"
         self.environment_baseline: Optional[dict] = None
         self.last_reason = "waiting for the first qualified observation"
+        self.last_preflight: Optional[dict] = None
+        self.last_comparison: Optional[dict] = None
+        self.trial_sequence = 0
+        self.active_trial_id: Optional[str] = None
         self.store = QualifiedProfileStore(store_path)
 
     def update_policy(self, policy: OptimizerPolicy) -> None:
@@ -433,14 +532,30 @@ class HypertuneController:
         if observation.asic_temp_c is None:
             return
         width = 3.0
-        center = int(round(observation.asic_temp_c / width) * width)
-        self.environment_bucket = f"baseline-{center:02d}C"
+        if observation.outdoor_temperature_c is not None:
+            center = int(round(observation.outdoor_temperature_c / width) * width)
+            self.environment_bucket = f"outdoor-{center:+03d}C"
+        else:
+            center = int(round(observation.asic_temp_c / width) * width)
+            self.environment_bucket = f"asic-baseline-{center:02d}C"
         self.environment_baseline = {
             "asic_temp_c": round(observation.asic_temp_c, 3),
             "vr_temp_c": _rounded_or_none(observation.vr_temp_c),
             "power_w": _rounded_or_none(observation.power_w),
             "fan_speed_pct": _rounded_or_none(observation.fan_speed_pct),
             "fan_rpm": _rounded_or_none(observation.fan_rpm),
+            "outdoor_temperature_c": _rounded_or_none(
+                observation.outdoor_temperature_c
+            ),
+            "outdoor_humidity_pct": _rounded_or_none(
+                observation.outdoor_humidity_pct
+            ),
+            "asic_outdoor_delta_c": _rounded_or_none(
+                observation.asic_outdoor_delta_c
+            ),
+            "weather_valid_ratio": _rounded_or_none(
+                observation.weather_valid_ratio
+            ),
         }
 
     def reset(
@@ -473,8 +588,30 @@ class HypertuneController:
         self.efficiency_voltage_exhausted = False
         self.efficiency_frequency_exhausted = False
         self.last_reason = reason
+        self.last_preflight = None
+        self.last_comparison = None
+        self.active_trial_id = None
         if not preserve_profiles:
             self.profiles.clear()
+
+    def observe_only(self, observation: TuningObservation) -> TuneDecision:
+        """Capture evidence without ever requesting an operating-point change."""
+        if observation.valid and observation.median_hashrate_ghs > 0:
+            self._profile(observation.point).add(
+                observation, self.policy.max_profile_observations
+            )
+        self.champion = observation.point
+        self.phase = TunePhase.OBSERVE
+        self.role = TrialRole.CHAMPION
+        self.last_preflight = self.preflight(observation)
+        eligible = self.last_preflight["eligible"]
+        reason = (
+            "observe mode captured a fully qualified evidence window"
+            if eligible
+            else "observe mode captured evidence; preflight is not yet qualified: "
+            + "; ".join(self.last_preflight["failed_gates"])
+        )
+        return self._hold(reason)
 
     def observe(
         self,
@@ -571,11 +708,150 @@ class HypertuneController:
             "challenger": self.challenger.as_dict() if self.challenger else None,
             "challenger_kind": self.challenger_kind,
             "last_reason": self.last_reason,
+            "active_trial_id": self.active_trial_id,
+            "last_preflight": self.last_preflight,
+            "last_comparison": self.last_comparison,
             "persistence_warning": self.store.last_error,
+            "device_context": dict(self.context),
             "champion_stats": (
                 champion_stats.summary(self.policy) if champion_stats else None
             ),
         }
+
+    def preflight(
+        self, observation: TuningObservation, for_voltage: bool = False
+    ) -> dict:
+        """Evaluate all exploration gates instead of stopping at the first one."""
+        gates = []
+
+        def gate(name: str, passed: bool, detail: str) -> None:
+            gates.append({"name": name, "passed": bool(passed), "detail": detail})
+
+        gate("telemetry_valid", observation.valid, "observation telemetry must be valid")
+        gate(
+            "mining_active",
+            observation.mining_paused is not True,
+            "firmware must not report mining paused",
+        )
+        gate(
+            "faults_clear",
+            observation.fault_active is not True,
+            "firmware power and hardware fault fields must be clear",
+        )
+        gate(
+            "hashrate_positive",
+            observation.median_hashrate_ghs > 0,
+            "median hashrate must be positive",
+        )
+        gate(
+            "actual_frequency_available",
+            observation.actual_frequency_mhz > 0,
+            "actual frequency telemetry must be positive",
+        )
+        gate(
+            "actual_voltage_available",
+            observation.actual_voltage_mv > 0,
+            "actual voltage telemetry must be positive",
+        )
+        gate(
+            "asic_temperature_available",
+            observation.asic_temp_c is not None,
+            "ASIC temperature telemetry is required",
+        )
+        gate("power_available", observation.power_w is not None, "power telemetry is required")
+        gate(
+            "vr_temperature_available",
+            self.max_vr_temperature is None or observation.vr_temp_c is not None,
+            "VR temperature telemetry is required when a VR limit is configured",
+        )
+        gate(
+            "input_voltage_available",
+            observation.min_input_voltage_mv is not None,
+            "input-voltage telemetry is required",
+        )
+        gate(
+            "fan_available",
+            observation.fan_speed_pct is not None or observation.fan_rpm is not None,
+            "fan percentage or RPM telemetry is required",
+        )
+        gate(
+            "error_limit",
+            for_voltage
+            or observation.error_pct is None
+            or observation.error_pct <= self.max_error_pct,
+            (
+                "elevated error may justify a bounded voltage diagnosis"
+                if for_voltage
+                else f"error must not exceed {self.max_error_pct:.3f}%"
+            ),
+        )
+        gate(
+            "asic_temperature_guardband",
+            observation.asic_temp_c is not None
+            and observation.asic_temp_c
+            < self.max_temperature - self.policy.temperature_guardband_c,
+            "ASIC temperature must have configured exploration headroom",
+        )
+        gate(
+            "vr_temperature_guardband",
+            self.max_vr_temperature is None
+            or (
+                observation.vr_temp_c is not None
+                and observation.vr_temp_c
+                < self.max_vr_temperature - self.policy.vr_temperature_guardband_c
+            ),
+            "VR temperature must have configured exploration headroom",
+        )
+        gate(
+            "power_guardband",
+            observation.power_w is not None and observation.power_w < self.max_power * 0.95,
+            "power must remain below 95% of the configured limit",
+        )
+        gate(
+            "input_voltage",
+            observation.min_input_voltage_mv is not None
+            and observation.min_input_voltage_mv >= self.policy.min_input_voltage_mv,
+            f"input voltage must remain at or above {self.policy.min_input_voltage_mv:.0f}mV",
+        )
+        gate(
+            "asic_temperature_trend",
+            observation.asic_temp_slope_c_per_min is None
+            or observation.asic_temp_slope_c_per_min
+            <= self.policy.max_temperature_slope_c_per_min,
+            "ASIC temperature is still rising too quickly",
+        )
+        gate(
+            "vr_temperature_trend",
+            observation.vr_temp_slope_c_per_min is None
+            or observation.vr_temp_slope_c_per_min
+            <= self.policy.max_vr_temperature_slope_c_per_min,
+            "VR temperature is still rising too quickly",
+        )
+        gate(
+            "domain_balance",
+            for_voltage
+            or observation.domain_spread_ratio is None
+            or observation.domain_spread_ratio
+            <= self.policy.max_domain_spread_ratio,
+            (
+                "domain imbalance is diagnostic evidence for a voltage trial"
+                if for_voltage
+                else "ASIC-domain imbalance must remain within the exploration limit"
+            ),
+        )
+        gate(
+            "cooling_not_saturated",
+            not (
+                for_voltage
+                and observation.fan_speed_pct is not None
+                and observation.fan_speed_pct >= 99.5
+            ),
+            "voltage exploration requires unsaturated cooling",
+        )
+        failed = [item["name"] for item in gates if not item["passed"]]
+        result = {"eligible": not failed, "failed_gates": failed, "gates": gates}
+        self.last_preflight = result
+        return result
 
     def _profile(self, point: OperatingPoint) -> ProfileStats:
         if point not in self.profiles:
@@ -593,6 +869,7 @@ class HypertuneController:
         candidate = self.challenger_observation
         point = self.challenger
         kind = self.challenger_kind
+        completed_trial_id = self.active_trial_id
         self.role = TrialRole.CHAMPION
         self.reference_before = None
         self.challenger_observation = None
@@ -600,7 +877,10 @@ class HypertuneController:
         if not before or not candidate or not point or not kind:
             self.challenger = None
             self.challenger_kind = None
-            return self._hold("incomplete trial evidence discarded")
+            decision = self._hold("incomplete trial evidence discarded")
+            decision.details = {"trial_id": completed_trial_id, "discarded": True}
+            self.active_trial_id = None
+            return decision
 
         outcome, detail = self._compare(before, candidate, after, kind)
         key = (point, kind)
@@ -614,13 +894,20 @@ class HypertuneController:
             if self.pending_wins < self.policy.challenger_confirmations:
                 self.challenger = point
                 self.challenger_kind = kind
-                return self._start_trial(
+                decision = self._start_trial(
                     point,
                     kind,
                     after,
                     f"{detail}; repeating challenger confirmation "
                     f"{self.pending_wins + 1}/{self.policy.challenger_confirmations}",
                 )
+                decision.details.update(
+                    {
+                        "completed_trial_id": completed_trial_id,
+                        "comparison": self.last_comparison,
+                    }
+                )
+                return decision
 
             previous = self.champion
             self.champion = point
@@ -629,10 +916,19 @@ class HypertuneController:
             self.challenger = None
             self.challenger_kind = None
             self._after_promotion(previous, point, kind, outcome)
-            return self._change(
+            self.active_trial_id = None
+            decision = self._change(
                 point,
                 f"{detail}; promoted after repeated A-B-A confirmation",
             )
+            decision.details = {
+                "trial_id": completed_trial_id,
+                "comparison": self.last_comparison,
+                "promoted": True,
+                "previous_champion": previous.as_dict(),
+                "new_champion": point.as_dict(),
+            }
+            return decision
 
         self.pending_candidate = None
         self.pending_wins = 0
@@ -658,6 +954,15 @@ class HypertuneController:
             next_decision = self._hold(detail)
         next_decision.reason = f"{detail}; {next_decision.reason}"
         self.last_reason = next_decision.reason
+        next_decision.details.update(
+            {
+                "completed_trial_id": completed_trial_id,
+                "comparison": self.last_comparison,
+                "promoted": False,
+            }
+        )
+        if self.role != TrialRole.CHALLENGER:
+            self.active_trial_id = None
         return next_decision
 
     def _compare(
@@ -682,9 +987,30 @@ class HypertuneController:
         )
         delta = candidate.median_hashrate_ghs - reference_hash
         p10_delta = candidate.p10_hashrate_ghs - reference_p10
+        diagnostics = {
+            "kind": kind,
+            "reference_hashrate_ghs": reference_hash,
+            "reference_p10_ghs": reference_p10,
+            "candidate_hashrate_ghs": candidate.median_hashrate_ghs,
+            "candidate_p10_ghs": candidate.p10_hashrate_ghs,
+            "delta_ghs": delta,
+            "p10_delta_ghs": p10_delta,
+            "noise_requirement_ghs": noise,
+        }
+
+        def result(outcome: str, detail: str, **extra) -> Tuple[str, str]:
+            self.last_comparison = {
+                **diagnostics,
+                **extra,
+                "outcome": outcome,
+                "detail": detail,
+            }
+            return outcome, detail
+
         safe, unsafe_reason = self._eligible(candidate, for_voltage="voltage" in kind)
+        diagnostics["preflight"] = self.last_preflight
         if not safe:
-            return "reject", f"challenger rejected: {unsafe_reason}"
+            return result("reject", f"challenger rejected: {unsafe_reason}")
 
         actual_changed = True
         if "frequency" in kind:
@@ -698,11 +1024,15 @@ class HypertuneController:
             )
             actual_changed = abs(candidate.actual_voltage_mv - reference_actual) >= 1.0
         if not actual_changed:
-            return "reject", "challenger rejected: requested step did not change the actual operating point"
+            return result(
+                "reject",
+                "challenger rejected: requested step did not change the actual operating point",
+                actual_point_changed=False,
+            )
 
         if self.phase == TunePhase.MAXIMIZE:
             if delta > noise and p10_delta >= -noise:
-                return (
+                return result(
                     "win",
                     f"challenger improved robust hashrate by {delta:.1f} GH/s "
                     f"(required > {noise:.1f} GH/s)",
@@ -716,12 +1046,12 @@ class HypertuneController:
                     and ref_error >= self.policy.error_warning_pct
                     and cand_error <= ref_error * 0.75
                 ):
-                    return (
+                    return result(
                         "bridge",
                         f"voltage probe was hash-equivalent and reduced error from "
                         f"{ref_error:.3f}% to {cand_error:.3f}%",
                     )
-            return (
+            return result(
                 "reject",
                 f"challenger produced {delta:+.1f} GH/s with a {noise:.1f} GH/s "
                 "noise requirement; marginal gain was not reproducible",
@@ -765,7 +1095,7 @@ class HypertuneController:
             )
         )
         if hash_ok and tail_ok and error_ok and (power_better or efficiency_better):
-            return (
+            return result(
                 "win",
                 f"efficiency challenger preserved the {floor:.1f} GH/s floor and "
                 "reduced power/J/TH",
@@ -781,7 +1111,17 @@ class HypertuneController:
             reasons.append("error regressed")
         if not (power_better or efficiency_better):
             reasons.append("no reproducible power/efficiency gain")
-        return "reject", f"efficiency challenger rejected: {', '.join(reasons)}"
+        return result(
+            "reject",
+            f"efficiency challenger rejected: {', '.join(reasons)}",
+            hashrate_floor_ghs=floor,
+            lower_tail_floor_ghs=lower_tail_floor,
+            hash_ok=hash_ok,
+            tail_ok=tail_ok,
+            error_ok=error_ok,
+            power_better=power_better,
+            efficiency_better=efficiency_better,
+        )
 
     def _after_promotion(
         self,
@@ -939,6 +1279,23 @@ class HypertuneController:
             reference.error_pct or 0.0,
             rejected.error_pct if rejected and rejected.error_pct is not None else 0.0,
         )
+        domain_timing_evidence = any(
+            observation is not None
+            and (
+                bool(observation.collapsed_domain_indexes)
+                or (
+                    observation.domain_min_max_ratio is not None
+                    and observation.domain_min_max_ratio
+                    < (1.0 - self.policy.max_domain_spread_ratio)
+                )
+                or (
+                    observation.domain_spread_ratio is not None
+                    and observation.domain_spread_ratio
+                    > self.policy.max_domain_spread_ratio
+                )
+            )
+            for observation in (reference, rejected)
+        )
         profile = self._profile(self.champion)
         yield_decline = False
         lower_points = [
@@ -970,12 +1327,21 @@ class HypertuneController:
                 < reference.hash_yield_per_mhz * 0.995
             ):
                 yield_decline = True
-        if error < self.policy.error_warning_pct and not yield_decline:
+        if (
+            error < self.policy.error_warning_pct
+            and not yield_decline
+            and not domain_timing_evidence
+        ):
             return (
                 False,
-                "voltage probe not justified: no elevated error or hash-yield decline",
+                "voltage probe not justified: no elevated error, domain collapse, "
+                "or hash-yield decline",
             )
-        return True, "timing-margin evidence and electrical headroom support a voltage probe"
+        return (
+            True,
+            "timing-margin evidence (error, domain, or yield) and electrical "
+            "headroom support a voltage probe",
+        )
 
     def _enter_max_confirmation(self, reason: str) -> TuneDecision:
         if self.voltage_bridge_origin and not self.frequency_gain_after_bridge:
@@ -1132,79 +1498,26 @@ class HypertuneController:
         self.challenger_kind = kind
         self.challenger_observation = None
         self.role = TrialRole.CHALLENGER
-        return self._change(point, reason)
+        self.trial_sequence += 1
+        self.active_trial_id = f"trial-{self.trial_sequence:06d}"
+        decision = self._change(point, reason)
+        decision.details = {
+            "trial_id": self.active_trial_id,
+            "kind": kind,
+            "reference": reference.as_dict(),
+        }
+        return decision
 
     def _eligible(
         self, observation: TuningObservation, for_voltage: bool = False
     ) -> Tuple[bool, str]:
-        if not observation.valid:
-            return False, "observation telemetry is invalid"
-        if observation.median_hashrate_ghs <= 0:
-            return False, "hashrate is zero"
-        if observation.asic_temp_c is None:
-            return False, "ASIC temperature telemetry is unavailable"
-        if observation.power_w is None:
-            return False, "power telemetry is unavailable"
-        if self.max_vr_temperature is not None and observation.vr_temp_c is None:
-            return False, "VR temperature telemetry is unavailable"
-        if observation.min_input_voltage_mv is None:
-            return False, "input-voltage telemetry is unavailable"
-        if observation.fan_speed_pct is None and observation.fan_rpm is None:
-            return False, "fan telemetry is unavailable"
-        if (
-            observation.error_pct is not None
-            and observation.error_pct > self.max_error_pct
-        ):
-            return False, f"error {observation.error_pct:.3f}% exceeds limit"
-        if (
-            observation.asic_temp_c is not None
-            and observation.asic_temp_c
-            >= self.max_temperature - self.policy.temperature_guardband_c
-        ):
-            return False, "ASIC temperature guardband is exhausted"
-        if (
-            self.max_vr_temperature is not None
-            and observation.vr_temp_c is not None
-            and observation.vr_temp_c
-            >= self.max_vr_temperature
-            - self.policy.vr_temperature_guardband_c
-        ):
-            return False, "VR temperature guardband is exhausted"
-        if (
-            observation.power_w is not None
-            and observation.power_w >= self.max_power * 0.95
-        ):
-            return False, "power guardband is exhausted"
-        if (
-            observation.min_input_voltage_mv is not None
-            and observation.min_input_voltage_mv < self.policy.min_input_voltage_mv
-        ):
-            return False, "input voltage is below the minimum"
-        if (
-            observation.asic_temp_slope_c_per_min is not None
-            and observation.asic_temp_slope_c_per_min
-            > self.policy.max_temperature_slope_c_per_min
-        ):
-            return False, "ASIC temperature is still rising"
-        if (
-            observation.vr_temp_slope_c_per_min is not None
-            and observation.vr_temp_slope_c_per_min
-            > self.policy.max_vr_temperature_slope_c_per_min
-        ):
-            return False, "VR temperature is still rising"
-        if (
-            observation.domain_spread_ratio is not None
-            and observation.domain_spread_ratio
-            > self.policy.max_domain_spread_ratio
-        ):
-            return False, "domain imbalance exceeds the exploration limit"
-        if (
-            observation.fan_speed_pct is not None
-            and observation.fan_speed_pct >= 99.5
-            and for_voltage
-        ):
-            return False, "cooling is saturated; voltage increases are prohibited"
-        return True, "qualified"
+        result = self.preflight(observation, for_voltage=for_voltage)
+        if result["eligible"]:
+            return True, "qualified"
+        failed_details = [
+            item["detail"] for item in result["gates"] if not item["passed"]
+        ]
+        return False, "; ".join(failed_details)
 
     def _reset_frequency_frontier(self, keep_step: bool = False) -> None:
         if not keep_step:
@@ -1265,6 +1578,409 @@ class HypertuneController:
     @staticmethod
     def _point_text(point: OperatingPoint) -> str:
         return f"{point.frequency_mhz}MHz/{point.voltage_mv}mV"
+
+
+class CommissioningController:
+    """Bounded reversible commissioning with an explicit at-floor path.
+
+    The preferred probe remains one frequency step below the attached point.  If
+    the miner is already at the firmware/recovery floor, commissioning performs
+    the same A-B-A validation one step *above* the floor and, after the required
+    confirmations, performs a final qualified B observation.  That A-B-A-B
+    sequence establishes a live commissioned anchor above the floor without
+    turning commissioning into an open-ended performance search.
+    """
+
+    TERMINAL_PHASES = {
+        TunePhase.COMMISSION_COMPLETE,
+        TunePhase.COMMISSION_INCONCLUSIVE,
+        TunePhase.COMMISSION_FAILED,
+    }
+
+    def __init__(
+        self,
+        gate_controller: HypertuneController,
+        original_point: OperatingPoint,
+        *,
+        minimum_frequency: int,
+        maximum_frequency: Optional[int] = None,
+        frequency_step_mhz: int = 5,
+        baseline_windows: int = 2,
+        confirmations: int = 2,
+        max_duration_seconds: int = 7200,
+        establish_upward_anchor: bool = True,
+    ):
+        self.gates = gate_controller
+        self.attached_point = original_point
+        self.original_point = original_point
+        self.champion = original_point
+        self.minimum_frequency = int(minimum_frequency)
+        self.maximum_frequency = int(
+            original_point.frequency_mhz
+            if maximum_frequency is None
+            else maximum_frequency
+        )
+        self.frequency_step_mhz = max(1, int(frequency_step_mhz))
+        self.establish_upward_anchor = bool(establish_upward_anchor)
+
+        lower_frequency = original_point.frequency_mhz - self.frequency_step_mhz
+        upper_frequency = original_point.frequency_mhz + self.frequency_step_mhz
+        if lower_frequency >= self.minimum_frequency:
+            self.direction = "down"
+            self.candidate: Optional[OperatingPoint] = OperatingPoint(
+                lower_frequency, original_point.voltage_mv
+            )
+        elif upper_frequency <= self.maximum_frequency:
+            self.direction = "up"
+            self.candidate = OperatingPoint(
+                upper_frequency, original_point.voltage_mv
+            )
+        else:
+            self.direction = None
+            self.candidate = None
+
+        self.required_baseline_windows = max(1, int(baseline_windows))
+        self.required_confirmations = max(1, int(confirmations))
+        self.max_duration_seconds = max(60, int(max_duration_seconds))
+        self.started_monotonic = time.monotonic()
+        self._last_observe_monotonic = self.started_monotonic
+        self._last_can_optimize: Optional[bool] = None
+        self.active_elapsed_seconds = 0.0
+        self.phase = TunePhase.COMMISSION_PREFLIGHT
+        self.role = TrialRole.CHAMPION
+        self.outcome = "pending"
+        self.anchor_point: Optional[OperatingPoint] = None
+        self.baseline_windows = 0
+        self.completed_trials = 0
+        self.successful_trials = 0
+        self.trial_sequence = 0
+        self.active_trial_id: Optional[str] = None
+        self.reference_before: Optional[TuningObservation] = None
+        self.challenger_observation: Optional[TuningObservation] = None
+        self.last_preflight: Optional[dict] = None
+        self.last_comparison: Optional[dict] = None
+        self.last_reason = "waiting for commissioning preflight evidence"
+
+    @property
+    def trial_kind(self) -> Optional[str]:
+        if self.direction == "down":
+            return "commission_lower_frequency"
+        if self.direction == "up":
+            return "commission_upper_frequency_from_floor"
+        return None
+
+    def observe(self, observation: TuningObservation, *, can_optimize: bool) -> TuneDecision:
+        self._account_active_time(can_optimize)
+        self.last_preflight = self.gates.preflight(observation)
+        if (
+            self.active_elapsed_seconds >= self.max_duration_seconds
+            and self.phase not in self.TERMINAL_PHASES
+        ):
+            self.phase = TunePhase.COMMISSION_FAILED
+            self.role = TrialRole.CHAMPION
+            self.outcome = "failed"
+            return self._restore_or_hold(
+                observation,
+                "commissioning active duration expired; restoring the attached operating point",
+            )
+
+        if not can_optimize:
+            self.baseline_windows = 0
+            return self._restore_or_hold(
+                observation,
+                "recovery/startup governor is holding commissioning",
+            )
+
+        if self.phase in self.TERMINAL_PHASES:
+            return self._restore_or_hold(observation, self.last_reason)
+
+        if self.phase == TunePhase.COMMISSION_PREFLIGHT:
+            if observation.point != self.original_point:
+                return self._restore_or_hold(
+                    observation,
+                    "commissioning preflight requires the original attached point",
+                )
+            if not self.last_preflight["eligible"]:
+                self.baseline_windows = 0
+                return self._hold(
+                    "commissioning preflight is not qualified: "
+                    + "; ".join(self.last_preflight["failed_gates"])
+                )
+            self.baseline_windows += 1
+            if self.baseline_windows < self.required_baseline_windows:
+                return self._hold(
+                    f"commissioning baseline {self.baseline_windows}/"
+                    f"{self.required_baseline_windows} captured"
+                )
+            if self.candidate is None:
+                self.phase = TunePhase.COMMISSION_INCONCLUSIVE
+                self.outcome = "inconclusive"
+                return self._hold(
+                    "commissioning is inconclusive: no distinct bounded frequency "
+                    "step exists between the recovery floor and runtime ceiling"
+                )
+            return self._start_trial(observation)
+
+        if self.phase == TunePhase.COMMISSION_CHALLENGER:
+            if observation.point != self.candidate:
+                self.phase = TunePhase.COMMISSION_RETURN
+                self.role = TrialRole.RETURN
+                self.challenger_observation = None
+                return self._change(
+                    self.original_point,
+                    "commissioning challenger settings were not observed; returning to origin",
+                )
+            self.challenger_observation = observation
+            self.phase = TunePhase.COMMISSION_RETURN
+            self.role = TrialRole.RETURN
+            return self._change(
+                self.original_point,
+                f"{self.direction_text}-frequency commissioning evidence captured; "
+                "returning to exact origin",
+            )
+
+        if self.phase == TunePhase.COMMISSION_RETURN:
+            if observation.point != self.original_point:
+                return self._change(
+                    self.original_point,
+                    "commissioning return has not reached the original point",
+                )
+            return self._finish_trial(observation)
+
+        if self.phase == TunePhase.COMMISSION_ANCHOR:
+            return self._qualify_anchor(observation)
+
+        self.phase = TunePhase.COMMISSION_FAILED
+        self.outcome = "failed"
+        return self._restore_or_hold(observation, "invalid commissioning state; restored origin")
+
+    @property
+    def direction_text(self) -> str:
+        return "lower" if self.direction == "down" else "higher"
+
+    def note_external_action(
+        self, reason: str, point: Optional[OperatingPoint] = None
+    ) -> None:
+        if point is not None:
+            self.original_point = point
+            self.champion = point
+        self.phase = TunePhase.COMMISSION_FAILED
+        self.role = TrialRole.CHAMPION
+        self.outcome = "failed"
+        self.anchor_point = None
+        self.active_trial_id = None
+        self.last_reason = reason
+
+    def status(self) -> dict:
+        return {
+            "phase": self.phase.value,
+            "role": self.role.value,
+            "outcome": self.outcome,
+            "attached_point": self.attached_point.as_dict(),
+            "anchor_point": self.anchor_point.as_dict() if self.anchor_point else None,
+            "trial_direction": self.direction,
+            "champion": self.original_point.as_dict(),
+            "maximum_champion": None,
+            "efficiency_champion": None,
+            "hashrate_floor_ghs": None,
+            "environment_bucket": self.gates.environment_bucket,
+            "search_step_mhz": self.frequency_step_mhz if self.candidate else 0,
+            "pending_wins": 0,
+            "challenger": (
+                self.candidate.as_dict()
+                if self.candidate is not None
+                and self.phase in {
+                    TunePhase.COMMISSION_CHALLENGER,
+                    TunePhase.COMMISSION_RETURN,
+                    TunePhase.COMMISSION_ANCHOR,
+                }
+                else None
+            ),
+            "challenger_kind": self.trial_kind,
+            "last_reason": self.last_reason,
+            "active_trial_id": self.active_trial_id,
+            "last_preflight": self.last_preflight,
+            "last_comparison": self.last_comparison,
+            "baseline_windows": self.baseline_windows,
+            "completed_trials": self.completed_trials,
+            "successful_trials": self.successful_trials,
+            "required_confirmations": self.required_confirmations,
+            "elapsed_seconds": round(self.active_elapsed_seconds, 3),
+            "persistence_warning": self.gates.store.last_error,
+            "champion_stats": None,
+        }
+
+    def _start_trial(self, reference: TuningObservation) -> TuneDecision:
+        if self.candidate is None:
+            raise RuntimeError("commissioning trial requires a distinct candidate")
+        self.trial_sequence += 1
+        self.active_trial_id = f"commission-trial-{self.trial_sequence:06d}"
+        self.reference_before = reference
+        self.challenger_observation = None
+        self.phase = TunePhase.COMMISSION_CHALLENGER
+        self.role = TrialRole.CHALLENGER
+        decision = self._change(
+            self.candidate,
+            f"commissioning trial {self.trial_sequence}: applying one bounded "
+            f"{self.direction_text}-frequency step",
+        )
+        decision.details = {
+            "trial_id": self.active_trial_id,
+            "kind": self.trial_kind,
+            "direction": self.direction,
+            "reference": reference.as_dict(),
+            "original_point": self.original_point.as_dict(),
+            "candidate_point": self.candidate.as_dict(),
+        }
+        return decision
+
+    def _finish_trial(self, after: TuningObservation) -> TuneDecision:
+        before = self.reference_before
+        candidate = self.challenger_observation
+        trial_id = self.active_trial_id
+        self.completed_trials += 1
+        actual_lowered = bool(
+            before
+            and candidate
+            and candidate.actual_frequency_mhz <= before.actual_frequency_mhz - 0.5
+        )
+        actual_raised = bool(
+            before
+            and candidate
+            and candidate.actual_frequency_mhz >= before.actual_frequency_mhz + 0.5
+        )
+        actual_transitioned = actual_lowered if self.direction == "down" else actual_raised
+        actual_restored = bool(
+            before
+            and abs(after.actual_frequency_mhz - before.actual_frequency_mhz) < 0.5
+        )
+        challenger_eligible = bool(candidate and self.gates.preflight(candidate)["eligible"])
+        return_eligible = self.gates.preflight(after)["eligible"]
+        passed = bool(
+            before
+            and candidate
+            and actual_transitioned
+            and actual_restored
+            and challenger_eligible
+            and return_eligible
+        )
+        self.last_comparison = {
+            "trial_id": trial_id,
+            "kind": self.trial_kind,
+            "direction": self.direction,
+            "passed": passed,
+            "actual_transitioned": actual_transitioned,
+            "actual_lowered": actual_lowered,
+            "actual_raised": actual_raised,
+            "actual_restored": actual_restored,
+            "challenger_eligible": challenger_eligible,
+            "return_eligible": return_eligible,
+            "before": before.as_dict() if before else None,
+            "candidate": candidate.as_dict() if candidate else None,
+            "after": after.as_dict(),
+        }
+        self.active_trial_id = None
+        self.reference_before = None
+        self.challenger_observation = None
+        self.role = TrialRole.CHAMPION
+        if passed:
+            self.successful_trials += 1
+        if not passed:
+            self.phase = TunePhase.COMMISSION_FAILED
+            self.outcome = "failed"
+            decision = self._hold(
+                "commissioning trial failed its telemetry, actuation, or return checks; "
+                "holding origin"
+            )
+        elif self.successful_trials >= self.required_confirmations:
+            if self.direction == "up" and self.establish_upward_anchor:
+                self.phase = TunePhase.COMMISSION_ANCHOR
+                self.role = TrialRole.CHALLENGER
+                decision = self._change(
+                    self.candidate,
+                    f"commissioning completed {self.successful_trials} reversible "
+                    "at-floor trials; establishing the qualified point above the floor",
+                )
+            else:
+                self.phase = TunePhase.COMMISSION_COMPLETE
+                self.outcome = "passed"
+                self.anchor_point = self.original_point
+                decision = self._hold(
+                    f"commissioning passed {self.successful_trials} reversible "
+                    f"{self.direction_text}-frequency trials; holding origin"
+                )
+        else:
+            decision = self._start_trial(after)
+            decision.reason = (
+                f"commissioning trial {self.completed_trials} passed; "
+                f"starting confirmation {self.successful_trials + 1}/"
+                f"{self.required_confirmations}"
+            )
+            self.last_reason = decision.reason
+        decision.details.update(
+            {"completed_trial_id": trial_id, "comparison": self.last_comparison}
+        )
+        return decision
+
+    def _qualify_anchor(self, observation: TuningObservation) -> TuneDecision:
+        if self.candidate is None:
+            self.phase = TunePhase.COMMISSION_FAILED
+            self.outcome = "failed"
+            return self._restore_or_hold(
+                observation, "commissioning anchor disappeared; restoring origin"
+            )
+        if observation.point != self.candidate:
+            return self._change(
+                self.candidate,
+                "commissioning anchor has not reached the verified candidate point",
+            )
+        anchor_preflight = self.gates.preflight(observation)
+        moved_up = (
+            observation.actual_frequency_mhz
+            >= float(self.attached_point.frequency_mhz) + 0.5
+        )
+        if not anchor_preflight["eligible"] or not moved_up:
+            self.phase = TunePhase.COMMISSION_FAILED
+            self.role = TrialRole.RETURN
+            self.outcome = "failed"
+            return self._change(
+                self.attached_point,
+                "final commissioning anchor failed qualification; restoring the "
+                "attached floor point",
+            )
+
+        self.original_point = self.candidate
+        self.champion = self.candidate
+        self.anchor_point = self.candidate
+        self.phase = TunePhase.COMMISSION_COMPLETE
+        self.role = TrialRole.CHAMPION
+        self.outcome = "passed"
+        return self._hold(
+            f"commissioning passed {self.successful_trials} reversible at-floor "
+            f"trials and qualified anchor {self.candidate.frequency_mhz}MHz/"
+            f"{self.candidate.voltage_mv}mV"
+        )
+
+    def _account_active_time(self, can_optimize: bool) -> None:
+        now = time.monotonic()
+        delta = max(0.0, now - self._last_observe_monotonic)
+        if self._last_can_optimize:
+            self.active_elapsed_seconds += delta
+        self._last_observe_monotonic = now
+        self._last_can_optimize = bool(can_optimize)
+
+    def _restore_or_hold(self, observation: TuningObservation, reason: str) -> TuneDecision:
+        if observation.point != self.original_point:
+            return self._change(self.original_point, reason)
+        return self._hold(reason)
+
+    def _change(self, point: OperatingPoint, reason: str) -> TuneDecision:
+        self.last_reason = reason
+        return TuneDecision(point, reason, self.phase, self.role, changed=True)
+
+    def _hold(self, reason: str) -> TuneDecision:
+        self.last_reason = reason
+        return TuneDecision(None, reason, self.phase, self.role, changed=False)
 
 
 def _values(values: Iterable[Optional[float]]) -> List[float]:

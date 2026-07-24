@@ -1,0 +1,151 @@
+import csv
+import json
+import queue
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from run_logging import RunLogger, pseudonymous_miner_key
+
+
+class RunLoggerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_session_events_samples_and_incident_are_correlated_and_redacted(self):
+        identity = "AA:BB:CC:DD:EE:FF"
+        logger = RunLogger(
+            self.temp_dir.name,
+            identity,
+            "observe",
+            session_payload={
+                "cooling_profile": "summer",
+                "pool_password": "do-not-log-me",
+                "passed": True,
+                "bypassed": False,
+            },
+            private_values=["192.168.1.10"],
+        )
+        request_id = logger.new_id("setting-request")
+        logger.emit(
+            "setting_requested",
+            {
+                "frequency_mhz": 1000,
+                "voltage_mv": 1200,
+                "wifiPassword": "also-secret",
+                "message": "192.168.1.10 -> requested",
+            },
+            request_id=request_id,
+        )
+        logger.record_sample(
+            {
+                "hashRate": 2200,
+                "frequency": 1000,
+                "stratumUser": "wallet-worker",
+            },
+            pending_request_id=request_id,
+        )
+        incident_id = logger.dump_incident("test_fault", {"request_id": request_id})
+        logger.close("test_complete", {"verified": True})
+
+        root = Path(self.temp_dir.name) / "structured"
+        manifest = json.loads(next((root / "sessions").glob("*.json")).read_text(encoding="utf-8"))
+        events = [
+            json.loads(line)
+            for path in (root / "events").glob("*.jsonl")
+            for line in path.read_text(encoding="utf-8").splitlines()
+        ]
+        samples = [
+            json.loads(line)
+            for path in (root / "samples").glob("*.jsonl")
+            for line in path.read_text(encoding="utf-8").splitlines()
+        ]
+        incident = json.loads(
+            next((root / "incidents").glob(f"incident-{incident_id}.json")).read_text(
+                encoding="utf-8"
+            )
+        )
+        all_text = "\n".join(
+            json.dumps(value) for value in [manifest, events, samples, incident]
+        )
+
+        self.assertEqual(manifest["session_id"], logger.session_id)
+        self.assertEqual(manifest["miner_key"], pseudonymous_miner_key(identity))
+        self.assertEqual(manifest["stop_reason"], "test_complete")
+        self.assertTrue(any(event["event"] == "session_started" for event in events))
+        self.assertTrue(any(event["event"] == "session_stopped" for event in events))
+        self.assertEqual(samples[0]["pending_request_id"], request_id)
+        self.assertEqual(incident["samples"][0]["session_id"], logger.session_id)
+        self.assertNotIn(identity, all_text)
+        self.assertNotIn("192.168.1.10", all_text)
+        self.assertNotIn("do-not-log-me", all_text)
+        self.assertNotIn("also-secret", all_text)
+        self.assertNotIn("wallet-worker", all_text)
+        self.assertIn("[redacted]", all_text)
+        self.assertIn('"passed": true', all_text)
+        self.assertIn('"bypassed": false', all_text)
+
+    def test_queue_overflow_is_counted_and_never_raised(self):
+        logger = RunLogger(self.temp_dir.name, "miner", "active")
+        with mock.patch.object(logger._queue, "put_nowait", side_effect=queue.Full):
+            result = logger.emit("will_drop", {"value": 1})
+
+        self.assertIsNone(result)
+        self.assertEqual(logger.health()["dropped"], 1)
+        logger.close("test_complete")
+
+    def test_filesystem_failure_is_advisory_and_visible_in_health(self):
+        logger = RunLogger(self.temp_dir.name, "miner", "observe")
+        invalid_directory = Path(self.temp_dir.name) / "not-a-directory"
+        invalid_directory.write_text("file", encoding="utf-8")
+        logger._directories["events"] = invalid_directory
+
+        logger.emit("cannot_write", {"value": 1})
+        logger._queue.join()
+
+        self.assertGreaterEqual(logger.health()["failures"], 1)
+        self.assertIn("Error", logger.health()["last_error"])
+        logger.close("test_complete")
+
+    def test_rotation_creates_ordered_parts(self):
+        logger = RunLogger(
+            self.temp_dir.name,
+            "miner",
+            "active",
+            rotate_mb=0.001,
+        )
+        for index in range(8):
+            logger.emit("large", {"index": index, "payload": "x" * 600})
+        logger.close("test_complete")
+
+        parts = sorted(
+            (Path(self.temp_dir.name) / "structured" / "events").glob("*.jsonl")
+        )
+        self.assertGreaterEqual(len(parts), 2)
+
+    def test_compatibility_csv_is_written_asynchronously_and_migrated(self):
+        path = Path(self.temp_dir.name) / "legacy.csv"
+        path.write_text("timestamp,hashrate\nold,2000\n", encoding="utf-8")
+        logger = RunLogger(self.temp_dir.name, "miner", "observe")
+
+        self.assertTrue(
+            logger.record_csv(
+                str(path),
+                ["timestamp", "session_id", "hashrate"],
+                {"timestamp": "new", "session_id": "session-1", "hashrate": 2100},
+            )
+        )
+        logger.close("test_complete")
+
+        with path.open("r", encoding="utf-8", newline="") as source:
+            rows = list(csv.DictReader(source))
+        self.assertEqual(rows[0]["hashrate"], "2000")
+        self.assertEqual(rows[1]["session_id"], "session-1")
+
+
+if __name__ == "__main__":
+    unittest.main()

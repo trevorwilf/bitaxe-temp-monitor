@@ -19,8 +19,16 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 
-RECOVERY_STATE_VERSION = 1
+RECOVERY_STATE_VERSION = 2
 _state_lock = threading.Lock()
+
+_ACCEPTED_SHARE_KEYS = (
+    "sharesAccepted",
+    "acceptedShares",
+    "accepted_shares",
+    "shares_accepted",
+    "accepted",
+)
 
 
 def _number(value):
@@ -103,7 +111,41 @@ def safe_telemetry_snapshot(info: dict) -> dict:
         "sharesAccepted",
         "sharesRejected",
     )
-    return {key: info.get(key) for key in keys if key in info}
+    snapshot = {key: info.get(key) for key in keys if key in info}
+    # Per-domain ASIC hashrate contains no pool or identity information and is
+    # essential for distinguishing a truly healthy recovery from one where a
+    # domain stopped hashing and thereby stopped contributing errors.
+    try:
+        monitor = info.get("hashrateMonitor")
+        asics = monitor.get("asics") if isinstance(monitor, dict) else None
+        first_asic = asics[0] if isinstance(asics, list) and asics else None
+        domains = first_asic.get("domains") if isinstance(first_asic, dict) else None
+        if isinstance(domains, list):
+            clean_domains = []
+            for value in domains:
+                numeric = _number(value)
+                if numeric is None or numeric < 0:
+                    clean_domains.append(None)
+                else:
+                    clean_domains.append(numeric)
+            snapshot["domainHashrates"] = clean_domains
+            error_count = first_asic.get("errorCount")
+            if isinstance(error_count, int) and error_count >= 0:
+                snapshot["asicDomainErrorCount"] = error_count
+    except (IndexError, TypeError, ValueError):
+        pass
+    return snapshot
+
+
+def _accepted_share_count(info: dict):
+    """Return the first finite accepted-share counter exposed by the firmware."""
+    if not isinstance(info, dict):
+        return None
+    for key in _ACCEPTED_SHARE_KEYS:
+        value = _number(info.get(key))
+        if value is not None:
+            return value
+    return None
 
 
 @dataclass(frozen=True)
@@ -122,6 +164,15 @@ class RecoveryPolicy:
     min_input_voltage_mv: float = 4750.0
     min_hashrate_ratio: float = 0.50
     poll_seconds: int = 5
+    policy_mode: str = "adaptive"
+    probation_healthy_windows: int = 3
+    probation_release_step_mhz: int = 5
+    regulator_alternate_voltage_delta_mv: int = 25
+    zero_hash_quarantine_seconds: int = 3600
+    unexpected_reset_quarantine_seconds: int = 21600
+    recurrence_window_seconds: int = 86400
+    escalation_containment_seconds: int = 21600
+    environment_cooler_margin_c: float = 5.0
 
     @classmethod
     def from_config(cls, config: dict) -> "RecoveryPolicy":
@@ -141,6 +192,59 @@ class RecoveryPolicy:
             min_input_voltage_mv=float(config.get("recovery_min_input_voltage_mv", 4750.0) or 4750.0),
             min_hashrate_ratio=float(config.get("recovery_min_hashrate_ratio", 0.50) or 0.50),
             poll_seconds=max(1, int(config.get("recovery_poll_seconds", 5) or 5)),
+            policy_mode=(
+                str(config.get("recovery_policy_mode") or "adaptive").strip().lower()
+                if str(config.get("recovery_policy_mode") or "adaptive").strip().lower()
+                in {"legacy", "shadow", "adaptive"}
+                else "legacy"
+            ),
+            probation_healthy_windows=max(
+                1,
+                int(config.get("recovery_probation_healthy_windows", 3) or 3),
+            ),
+            probation_release_step_mhz=max(
+                1,
+                int(config.get("recovery_probation_release_step_mhz", 5) or 5),
+            ),
+            regulator_alternate_voltage_delta_mv=max(
+                0,
+                int(
+                    config.get(
+                        "recovery_regulator_alternate_voltage_delta_mv", 25
+                    )
+                    or 0
+                ),
+            ),
+            zero_hash_quarantine_seconds=max(
+                60,
+                int(config.get("recovery_zero_hash_quarantine_seconds", 3600) or 3600),
+            ),
+            unexpected_reset_quarantine_seconds=max(
+                60,
+                int(
+                    config.get(
+                        "recovery_unexpected_reset_quarantine_seconds", 21600
+                    )
+                    or 21600
+                ),
+            ),
+            recurrence_window_seconds=max(
+                60,
+                int(config.get("recovery_recurrence_window_seconds", 86400) or 86400),
+            ),
+            escalation_containment_seconds=max(
+                60,
+                int(
+                    config.get(
+                        "recovery_escalation_containment_seconds", 21600
+                    )
+                    or 21600
+                ),
+            ),
+            environment_cooler_margin_c=max(
+                0.0,
+                float(config.get("recovery_environment_cooler_margin_c", 5.0) or 0.0),
+            ),
         )
 
 
@@ -159,6 +263,28 @@ class ReconnectStatus:
     outage_seconds: float = 0.0
     rebooted: bool = False
     previous_failures: int = 0
+
+
+@dataclass(frozen=True)
+class CandidateAuthorization:
+    allowed: bool
+    reason: str
+    mode: str
+    effective_max_frequency_mhz: int
+    required_min_voltage_mv: int | None = None
+    constraint_ids: tuple[str, ...] = ()
+    shadow_allowed: bool | None = None
+
+    def as_dict(self) -> dict:
+        return {
+            "allowed": self.allowed,
+            "reason": self.reason,
+            "mode": self.mode,
+            "effective_max_frequency_mhz": self.effective_max_frequency_mhz,
+            "required_min_voltage_mv": self.required_min_voltage_mv,
+            "constraint_ids": list(self.constraint_ids),
+            "shadow_allowed": self.shadow_allowed,
+        }
 
 
 def _profile_key(frequency, voltage) -> str:
@@ -225,9 +351,19 @@ class RecoveryTracker:
         self.runtime_max_frequency = int(configured_max_frequency)
         self.cooldown_until = 0.0
         self.crash_count = 0
+        # Durable authorization boundary: unlike the rolling quarantine list,
+        # this timestamp is retained after a failed profile expires.  Active
+        # mode uses it to reject any commissioning receipt issued before the
+        # most recently observed crash.
+        self.last_crash_at = 0.0
         self.failed_profiles = []
+        self.failure_history = []
+        self._constraint_transitions = deque()
         self.restart_timestamps = deque()
         self.zero_hash_since = None
+        self.zero_hash_started_accepted = None
+        self.zero_hash_recent_starts = deque()
+        self._zero_hash_transitions = deque()
         self.fan_stall_since = None
         self.api_failure_count = 0
         self.api_outage_started = None
@@ -251,10 +387,444 @@ class RecoveryTracker:
         return not self.hold and now >= self.cooldown_until
 
     def update_policy(self, policy: RecoveryPolicy) -> None:
+        if policy == self.policy:
+            return
+        previous_cap = self.runtime_max_frequency
         self.policy = policy
+        now = time.time()
+        self.runtime_max_frequency = self._recompute_runtime_cap(now)
+        if self.runtime_max_frequency != previous_cap or self.failed_profiles or self.hold:
+            self._save(now)
+
+    def _start_zero_hash_watch(
+        self,
+        info: dict,
+        expected_hashrate: float,
+        now: float,
+    ) -> None:
+        self.zero_hash_since = now
+        self.zero_hash_started_accepted = _accepted_share_count(info)
+        one_hour_ago = now - 3600.0
+        while (
+            self.zero_hash_recent_starts
+            and self.zero_hash_recent_starts[0] < one_hour_ago
+        ):
+            self.zero_hash_recent_starts.popleft()
+        self.zero_hash_recent_starts.append(now)
+        self._zero_hash_transitions.append(
+            {
+                "transition": "started",
+                "timestamp": now,
+                "expected_hashrate_ghs": float(expected_hashrate),
+                "baseline_accepted_shares": self.zero_hash_started_accepted,
+                "starts_last_hour": len(self.zero_hash_recent_starts),
+                "telemetry": safe_telemetry_snapshot(info),
+            }
+        )
+
+    def _clear_zero_hash_watch(self, info: dict, now: float, reason: str) -> None:
+        if self.zero_hash_since is None:
+            return
+        accepted = _accepted_share_count(info)
+        accepted_delta = None
+        if accepted is not None and self.zero_hash_started_accepted is not None:
+            accepted_delta = accepted - self.zero_hash_started_accepted
+        self._zero_hash_transitions.append(
+            {
+                "transition": "cleared",
+                "timestamp": now,
+                "started_at": self.zero_hash_since,
+                "duration_seconds": max(0.0, now - self.zero_hash_since),
+                "reason": reason,
+                "accepted_share_delta": accepted_delta,
+                "telemetry": safe_telemetry_snapshot(info),
+            }
+        )
+        self.zero_hash_since = None
+        self.zero_hash_started_accepted = None
+
+    def consume_zero_hash_transitions(self) -> list[dict]:
+        """Drain transient-liveness events produced by :meth:`inspect`."""
+        transitions = list(self._zero_hash_transitions)
+        self._zero_hash_transitions.clear()
+        return transitions
+
+    def consume_constraint_transitions(self) -> list[dict]:
+        transitions = list(self._constraint_transitions)
+        self._constraint_transitions.clear()
+        return transitions
+
+    def _emit_constraint_event(self, event: str, payload: dict) -> None:
+        record = {"event": event, **dict(payload or {})}
+        self._constraint_transitions.append(record)
+        append_recovery_event(self.event_path, record)
+
+    def _active_profiles(self, now: float) -> list[dict]:
+        return [
+            profile
+            for profile in self.failed_profiles
+            if float(profile.get("expires_at", 0) or 0) > now
+        ]
+
+    def _adaptive_profile_cap(
+        self,
+        profile: dict,
+        now: float,
+        *,
+        adaptive_shadow: bool = False,
+    ) -> int:
+        failed_frequency = int(
+            round(_number(profile.get("frequency_mhz")) or self.safe_frequency)
+        )
+        conservative_cap = max(
+            self.safe_frequency,
+            failed_frequency - int(profile.get("derate_step_mhz") or self.policy.derate_step_mhz),
+        )
+        if profile.get("legacy") or self.policy.policy_mode == "legacy" or (
+            self.policy.policy_mode == "shadow" and not adaptive_shadow
+        ):
+            return conservative_cap
+        containment_until = float(profile.get("containment_until", 0) or 0)
+        if now < containment_until:
+            return conservative_cap
+        return max(
+            conservative_cap,
+            min(
+                self.configured_max_frequency,
+                int(profile.get("probation_max_frequency_mhz") or conservative_cap),
+            ),
+        )
+
+    def _recompute_runtime_cap(self, now: float) -> int:
+        if self.hold:
+            return self.safe_frequency
+        active_cap = self.configured_max_frequency
+        for profile in self._active_profiles(now):
+            active_cap = min(active_cap, self._adaptive_profile_cap(profile, now))
+        return max(self.safe_frequency, active_cap)
+
+    def _failure_policy(self, reason: str) -> dict:
+        reason = str(reason or "unknown")
+        if reason == "regulator_off":
+            return {
+                "kind": "profile_electrical",
+                "derate_step_mhz": self.policy.derate_step_mhz,
+                "quarantine_seconds": self.policy.quarantine_seconds,
+                "required_voltage_delta_mv": self.policy.regulator_alternate_voltage_delta_mv,
+                "profile_radius_mhz": max(5, self.policy.probation_release_step_mhz),
+            }
+        if reason == "zero_hash":
+            return {
+                "kind": "profile_liveness",
+                "derate_step_mhz": max(5, self.policy.derate_step_mhz // 2),
+                "quarantine_seconds": min(
+                    self.policy.quarantine_seconds,
+                    self.policy.zero_hash_quarantine_seconds,
+                ),
+                "required_voltage_delta_mv": 0,
+                "profile_radius_mhz": max(5, self.policy.probation_release_step_mhz),
+            }
+        if reason in {"unexpected_reset", "api_outage"}:
+            return {
+                "kind": "system_reset",
+                "derate_step_mhz": self.policy.derate_step_mhz,
+                "quarantine_seconds": min(
+                    self.policy.quarantine_seconds,
+                    self.policy.unexpected_reset_quarantine_seconds,
+                ),
+                "required_voltage_delta_mv": 0,
+                "profile_radius_mhz": max(5, self.policy.probation_release_step_mhz),
+            }
+        if reason == "input_undervoltage":
+            return {
+                "kind": "external_power",
+                "derate_step_mhz": self.policy.derate_step_mhz,
+                "quarantine_seconds": min(
+                    self.policy.quarantine_seconds,
+                    self.policy.unexpected_reset_quarantine_seconds,
+                ),
+                "required_voltage_delta_mv": 0,
+                "profile_radius_mhz": 0,
+            }
+        return {
+            "kind": "profile_unknown",
+            "derate_step_mhz": self.policy.derate_step_mhz,
+            "quarantine_seconds": self.policy.quarantine_seconds,
+            "required_voltage_delta_mv": 0,
+            "profile_radius_mhz": max(5, self.policy.probation_release_step_mhz),
+        }
+
+    def authorize_candidate(
+        self,
+        frequency_mhz: int,
+        voltage_mv: int,
+        *,
+        current_frequency_mhz: int | None = None,
+        current_voltage_mv: int | None = None,
+        source: str = "optimizer",
+        now: float | None = None,
+    ) -> CandidateAuthorization:
+        """Authorize one requested point against every active recovery constraint."""
+        now = time.time() if now is None else float(now)
+        frequency = int(frequency_mhz)
+        voltage = int(voltage_mv)
+        current_frequency = (
+            int(current_frequency_mhz)
+            if current_frequency_mhz is not None
+            else frequency
+        )
+        if source in {"crash_recovery", "persisted_recovery_state"}:
+            return CandidateAuthorization(
+                True,
+                "authoritative recovery action",
+                self.policy.policy_mode,
+                self.runtime_max_frequency,
+            )
+        if self.hold and (
+            frequency != self.safe_frequency or voltage != self.safe_voltage
+        ):
+            return CandidateAuthorization(
+                False,
+                self.hold_reason or "recovery safe hold permits only the safe profile",
+                self.policy.policy_mode,
+                self.safe_frequency,
+            )
+        # Frequency-first safety derating must always remain possible. A lower
+        # voltage at the same frequency still changes the electrical pairing and
+        # therefore must pass regulator-pairing constraints below.
+        if frequency < current_frequency:
+            return CandidateAuthorization(
+                True,
+                "frequency-reducing safety action",
+                self.policy.policy_mode,
+                self.runtime_max_frequency,
+            )
+
+        active = self._active_profiles(now)
+        adaptive_denials = []
+        required_voltage = None
+        constraint_ids = []
+        for profile in active:
+            constraint_id = str(profile.get("constraint_id") or profile.get("profile") or "constraint")
+            constraint_ids.append(constraint_id)
+            cap = self._adaptive_profile_cap(
+                profile,
+                now,
+                adaptive_shadow=self.policy.policy_mode == "shadow",
+            )
+            if frequency > cap:
+                adaptive_denials.append(
+                    f"{constraint_id} limits probation to {cap}MHz"
+                )
+            if profile.get("legacy"):
+                continue
+            failed_frequency = int(profile.get("frequency_mhz") or 0)
+            failed_voltage = int(profile.get("voltage_mv") or 0)
+            radius = int(profile.get("profile_radius_mhz") or 0)
+            voltage_delta = int(profile.get("required_voltage_delta_mv") or 0)
+            if (
+                voltage_delta > 0
+                and abs(frequency - failed_frequency) <= radius
+                and voltage < failed_voltage + voltage_delta
+            ):
+                required = failed_voltage + voltage_delta
+                required_voltage = max(required_voltage or required, required)
+                adaptive_denials.append(
+                    f"{constraint_id} quarantines the failed voltage pairing near "
+                    f"{failed_frequency}MHz; at least {required}mV is required"
+                )
+
+        adaptive_allowed = not adaptive_denials
+        legacy_allowed = frequency <= self.runtime_max_frequency
+        if self.policy.policy_mode == "shadow":
+            return CandidateAuthorization(
+                legacy_allowed,
+                (
+                    "legacy cap permits candidate; adaptive shadow also permits it"
+                    if legacy_allowed and adaptive_allowed
+                    else "; ".join(adaptive_denials)
+                    if legacy_allowed
+                    else f"legacy runtime cap is {self.runtime_max_frequency}MHz"
+                ),
+                "shadow",
+                self.runtime_max_frequency,
+                required_voltage,
+                tuple(constraint_ids),
+                shadow_allowed=adaptive_allowed,
+            )
+        allowed = legacy_allowed and (
+            adaptive_allowed if self.policy.policy_mode == "adaptive" else True
+        )
+        reason = (
+            "candidate is inside the active recovery envelope"
+            if allowed
+            else "; ".join(adaptive_denials)
+            if adaptive_denials and self.policy.policy_mode == "adaptive"
+            else f"recovery runtime cap is {self.runtime_max_frequency}MHz"
+        )
+        return CandidateAuthorization(
+            allowed,
+            reason,
+            self.policy.policy_mode,
+            self.runtime_max_frequency,
+            required_voltage,
+            tuple(constraint_ids),
+        )
+
+    def note_qualified_window(
+        self,
+        point_frequency_mhz: int,
+        point_voltage_mv: int,
+        *,
+        eligible: bool,
+        environment: dict | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Advance adaptive probation only from complete qualified boundary windows."""
+        now = time.time() if now is None else float(now)
+        if self.policy.policy_mode not in {"adaptive", "shadow"} or self.hold:
+            return False
+        changed = False
+        environment = environment if isinstance(environment, dict) else {}
+        for profile in self._active_profiles(now):
+            if profile.get("legacy") or now < float(profile.get("containment_until", 0) or 0):
+                continue
+            cap = self._adaptive_profile_cap(
+                profile,
+                now,
+                adaptive_shadow=self.policy.policy_mode == "shadow",
+            )
+            if int(point_frequency_mhz) < cap:
+                if int(profile.get("healthy_windows", 0) or 0):
+                    profile["healthy_windows"] = 0
+                    profile["last_evidence_rejection"] = (
+                        f"point below current probation boundary ({cap}MHz)"
+                    )
+                    self._emit_constraint_event(
+                        "recovery_evidence_sequence_reset",
+                        {
+                            "constraint_id": profile.get("constraint_id"),
+                            "reason": profile["last_evidence_rejection"],
+                            "point_frequency_mhz": int(point_frequency_mhz),
+                        },
+                    )
+                    changed = True
+                continue
+            if not eligible:
+                if int(profile.get("healthy_windows", 0) or 0):
+                    profile["healthy_windows"] = 0
+                    profile["last_evidence_rejection"] = "preflight failed"
+                    self._emit_constraint_event(
+                        "recovery_evidence_sequence_reset",
+                        {
+                            "constraint_id": profile.get("constraint_id"),
+                            "reason": "preflight failed",
+                            "point_frequency_mhz": int(point_frequency_mhz),
+                        },
+                    )
+                    changed = True
+                continue
+            required_windows = self.policy.probation_healthy_windows
+            failed_environment = profile.get("environment") or {}
+            failed_outdoor = _number(failed_environment.get("temperature_c"))
+            current_outdoor = _number(environment.get("temperature_c"))
+            if (
+                failed_outdoor is not None
+                and current_outdoor is not None
+                and current_outdoor
+                < failed_outdoor - self.policy.environment_cooler_margin_c
+            ):
+                required_windows *= 2
+                profile["environment_qualification"] = "cooler_than_failure"
+            else:
+                profile["environment_qualification"] = (
+                    "comparable_or_warmer"
+                    if failed_outdoor is not None and current_outdoor is not None
+                    else "internal_telemetry_only"
+                )
+            profile["healthy_windows"] = int(profile.get("healthy_windows", 0) or 0) + 1
+            profile["required_healthy_windows"] = required_windows
+            profile["last_qualified_point"] = {
+                "frequency_mhz": int(point_frequency_mhz),
+                "voltage_mv": int(point_voltage_mv),
+            }
+            profile["last_environment"] = _json_safe(environment)
+            self._emit_constraint_event(
+                "recovery_evidence_window_accepted",
+                {
+                    "constraint_id": profile.get("constraint_id"),
+                    "healthy_windows": profile["healthy_windows"],
+                    "required_healthy_windows": required_windows,
+                    "point": profile["last_qualified_point"],
+                    "environment_qualification": profile.get("environment_qualification"),
+                },
+            )
+            changed = True
+            if profile["healthy_windows"] >= required_windows:
+                old_cap = int(profile.get("probation_max_frequency_mhz") or cap)
+                new_cap = min(
+                    self.configured_max_frequency,
+                    old_cap + self.policy.probation_release_step_mhz,
+                )
+                profile["probation_max_frequency_mhz"] = new_cap
+                profile["healthy_windows"] = 0
+                profile["stage"] = (
+                    "localized" if new_cap >= self.configured_max_frequency else "probation"
+                )
+                self._emit_constraint_event(
+                    "recovery_constraint_relaxed",
+                    {
+                        "constraint_id": profile.get("constraint_id"),
+                        "previous_cap_mhz": old_cap,
+                        "new_cap_mhz": new_cap,
+                        "stage": profile["stage"],
+                    },
+                )
+        if changed:
+            self.runtime_max_frequency = self._recompute_runtime_cap(now)
+            self._save(now)
+        return changed
+
+    def status_snapshot(self, now: float | None = None) -> dict:
+        now = time.time() if now is None else float(now)
+        profiles = []
+        for profile in self._active_profiles(now):
+            profiles.append(
+                {
+                    key: profile.get(key)
+                    for key in (
+                        "constraint_id",
+                        "kind",
+                        "reason",
+                        "stage",
+                        "frequency_mhz",
+                        "voltage_mv",
+                        "probation_max_frequency_mhz",
+                        "containment_until",
+                        "expires_at",
+                        "healthy_windows",
+                        "required_healthy_windows",
+                        "required_voltage_delta_mv",
+                        "environment_qualification",
+                        "legacy",
+                    )
+                }
+            )
+        return {
+            "state": self.state,
+            "policy_mode": self.policy.policy_mode,
+            "hold": self.hold,
+            "hold_reason": self.hold_reason,
+            "runtime_max_frequency_mhz": self.runtime_max_frequency,
+            "configured_max_frequency_mhz": self.configured_max_frequency,
+            "cooldown_until_epoch": self.cooldown_until,
+            "crash_count": self.crash_count,
+            "last_crash_at_epoch": self.last_crash_at,
+            "constraints": profiles,
+        }
 
     def refresh(self, now: float | None = None) -> bool:
-        """Expire old failed profiles and lift their caps during a long-running process."""
+        """Expire constraints and advance containment into evidence probation."""
         now = time.time() if now is None else now
         previous_profiles = len(self.failed_profiles)
         previous_cap = self.runtime_max_frequency
@@ -264,30 +834,38 @@ class RecoveryTracker:
             for item in self.failed_profiles
             if float(item.get("expires_at", 0) or 0) > now
         ][-20:]
-        if not self.hold:
-            self.crash_count = len(self.failed_profiles)
-            active_cap = self.configured_max_frequency
-            for profile in self.failed_profiles:
-                frequency = _number(profile.get("frequency_mhz"))
-                if frequency is not None:
-                    active_cap = min(
-                        active_cap,
-                        max(
-                            self.safe_frequency,
-                            int(round(frequency)) - self.policy.derate_step_mhz,
+        stage_changed = False
+        for profile in self.failed_profiles:
+            if (
+                not profile.get("legacy")
+                and profile.get("stage") == "containment"
+                and now >= float(profile.get("containment_until", 0) or 0)
+            ):
+                profile["stage"] = "probation"
+                stage_changed = True
+                self._emit_constraint_event(
+                    "recovery_stage_changed",
+                    {
+                        "constraint_id": profile.get("constraint_id"),
+                        "from": "containment",
+                        "to": "probation",
+                        "probation_max_frequency_mhz": profile.get(
+                            "probation_max_frequency_mhz"
                         ),
-                    )
-            self.runtime_max_frequency = active_cap
+                    },
+                )
+        self.crash_count = len(self.failed_profiles)
+        self.runtime_max_frequency = self._recompute_runtime_cap(now)
         changed = (
             len(self.failed_profiles) != previous_profiles
             or self.runtime_max_frequency != previous_cap
             or self.crash_count != previous_crashes
+            or stage_changed
         )
         if changed:
-            append_recovery_event(
-                self.event_path,
+            self._emit_constraint_event(
+                "recovery_constraints_refreshed",
                 {
-                    "event": "recovery_quarantine_expired",
                     "runtime_max_frequency_mhz": self.runtime_max_frequency,
                     "active_failed_profiles": len(self.failed_profiles),
                 },
@@ -344,6 +922,8 @@ class RecoveryTracker:
             return CrashSignal(
                 "power_fault",
                 f"Voltage regulator reported a power fault: {power_fault}",
+                restart_recommended=False,
+                manual_hold=True,
                 details={"fault": power_fault},
             )
 
@@ -352,6 +932,8 @@ class RecoveryTracker:
             return CrashSignal(
                 "hardware_fault",
                 f"Firmware reported a hardware fault: {hardware_fault}",
+                restart_recommended=False,
+                manual_hold=True,
                 details={"fault": hardware_fault},
             )
 
@@ -364,7 +946,7 @@ class RecoveryTracker:
             )
 
         if not detection_allowed:
-            self.zero_hash_since = None
+            self._clear_zero_hash_watch(info, now, "detection_suspended")
             self.fan_stall_since = None
             return None
 
@@ -418,8 +1000,29 @@ class RecoveryTracker:
         zero_hash = bool(expected > 0 and hash_rate is not None and hash_rate <= 1.0)
         if zero_hash:
             if self.zero_hash_since is None:
-                self.zero_hash_since = now
-            elif now - self.zero_hash_since >= self.policy.zero_hash_seconds:
+                self._start_zero_hash_watch(info, expected, now)
+            else:
+                accepted = _accepted_share_count(info)
+                if (
+                    accepted is not None
+                    and self.zero_hash_started_accepted is not None
+                    and accepted > self.zero_hash_started_accepted
+                ):
+                    # A newly accepted share is definitive mining liveness even
+                    # when axeOS emits a volatile zero in its instantaneous
+                    # hashrate field.  Do not classify that telemetry artifact as
+                    # a crash; the caller still excludes the raw zero from tuning
+                    # evidence for this poll.
+                    self._clear_zero_hash_watch(
+                        info,
+                        now,
+                        "accepted_share_progress",
+                    )
+                    return None
+            if (
+                self.zero_hash_since is not None
+                and now - self.zero_hash_since >= self.policy.zero_hash_seconds
+            ):
                 voltage_mv = input_voltage_mv(info)
                 if voltage_mv is not None and voltage_mv < self.policy.min_input_voltage_mv:
                     return CrashSignal(
@@ -430,10 +1033,20 @@ class RecoveryTracker:
                 return CrashSignal(
                     "zero_hash",
                     f"Hashrate remained at zero for {self.policy.zero_hash_seconds} seconds.",
-                    details={"hashrate": hash_rate, "power": power, "actual_voltage": actual_voltage},
+                    details={
+                        "hashrate": hash_rate,
+                        "power": power,
+                        "actual_voltage": actual_voltage,
+                        "baseline_accepted_shares": self.zero_hash_started_accepted,
+                        "accepted_shares": _accepted_share_count(info),
+                    },
                 )
         else:
-            self.zero_hash_since = None
+            self._clear_zero_hash_watch(
+                info,
+                now,
+                "instantaneous_hash_recovered",
+            )
         return None
 
     def record_crash(
@@ -442,29 +1055,84 @@ class RecoveryTracker:
         failed_frequency: float,
         failed_voltage: float,
         telemetry: dict,
+        environment: dict | None = None,
         now: float | None = None,
     ) -> None:
         now = time.time() if now is None else now
+        failed_frequency = int(round(float(failed_frequency)))
+        failed_voltage = int(round(float(failed_voltage)))
+        failure_policy = self._failure_policy(signal.reason)
+        cutoff = now - self.policy.recurrence_window_seconds
+        self.failure_history = [
+            item
+            for item in self.failure_history
+            if float(item.get("timestamp", 0) or 0) >= cutoff
+        ][-50:]
+        related = [
+            item
+            for item in self.failure_history
+            if str(item.get("kind")) == failure_policy["kind"]
+            and abs(int(item.get("frequency_mhz", 0)) - failed_frequency)
+            <= max(self.policy.derate_step_mhz, 25)
+        ]
+        recurrence_count = len(related) + 1
+        history_entry = {
+            "timestamp": now,
+            "kind": failure_policy["kind"],
+            "reason": signal.reason,
+            "frequency_mhz": failed_frequency,
+            "voltage_mv": failed_voltage,
+        }
+        self.failure_history.append(history_entry)
         self.crash_count += 1
+        self.last_crash_at = max(self.last_crash_at, now)
         derated_cap = max(
             self.safe_frequency,
-            int(round(float(failed_frequency))) - self.policy.derate_step_mhz,
+            failed_frequency - int(failure_policy["derate_step_mhz"]),
         )
-        self.runtime_max_frequency = min(self.runtime_max_frequency, derated_cap)
-        self.cooldown_until = max(self.cooldown_until, now + self.policy.cooldown_seconds)
+        containment_seconds = (
+            self.policy.escalation_containment_seconds
+            if recurrence_count >= 2
+            else self.policy.cooldown_seconds
+        )
+        containment_until = now + containment_seconds
+        self.cooldown_until = max(self.cooldown_until, containment_until)
+        constraint_id = (
+            f"{int(now * 1000)}-{signal.reason}-{failed_frequency}-{failed_voltage}"
+        )
         profile = {
             "timestamp": now,
             "profile": _profile_key(failed_frequency, failed_voltage),
-            "frequency_mhz": int(round(float(failed_frequency))),
-            "voltage_mv": int(round(float(failed_voltage))),
+            "constraint_id": constraint_id,
+            "kind": failure_policy["kind"],
+            "stage": "containment",
+            "frequency_mhz": failed_frequency,
+            "voltage_mv": failed_voltage,
             "reason": signal.reason,
-            "expires_at": now + self.policy.quarantine_seconds,
+            "expires_at": now
+            + max(
+                int(failure_policy["quarantine_seconds"]),
+                int(containment_seconds),
+            ),
+            "containment_until": containment_until,
+            "probation_max_frequency_mhz": derated_cap,
+            "derate_step_mhz": int(failure_policy["derate_step_mhz"]),
+            "required_voltage_delta_mv": int(
+                failure_policy["required_voltage_delta_mv"]
+            ),
+            "profile_radius_mhz": int(failure_policy["profile_radius_mhz"]),
+            "healthy_windows": 0,
+            "required_healthy_windows": self.policy.probation_healthy_windows,
+            "recurrence_count": recurrence_count,
+            "environment": _json_safe(environment or {}),
+            "legacy": self.policy.policy_mode == "legacy",
         }
         self.failed_profiles.append(profile)
         self.failed_profiles = [
             item for item in self.failed_profiles
             if float(item.get("expires_at", 0)) > now
         ][-20:]
+        self.runtime_max_frequency = self._recompute_runtime_cap(now)
         append_recovery_event(
             self.event_path,
             {
@@ -474,6 +1142,14 @@ class RecoveryTracker:
                 "failed_profile": profile,
                 "runtime_max_frequency_mhz": self.runtime_max_frequency,
                 "telemetry": safe_telemetry_snapshot(telemetry),
+                "environment": _json_safe(environment or {}),
+            },
+        )
+        self._emit_constraint_event(
+            "recovery_constraint_created",
+            {
+                "constraint": profile,
+                "runtime_max_frequency_mhz": self.runtime_max_frequency,
             },
         )
         self._save(now)
@@ -512,6 +1188,7 @@ class RecoveryTracker:
             },
         )
         self.zero_hash_since = None
+        self.zero_hash_started_accepted = None
         self.fan_stall_since = None
         self._save(now)
 
@@ -544,9 +1221,15 @@ class RecoveryTracker:
         self.runtime_max_frequency = self.configured_max_frequency
         self.cooldown_until = 0.0
         self.crash_count = 0
+        self.last_crash_at = 0.0
         self.failed_profiles = []
+        self.failure_history = []
+        self._constraint_transitions.clear()
         self.restart_timestamps.clear()
         self.zero_hash_since = None
+        self.zero_hash_started_accepted = None
+        self.zero_hash_recent_starts.clear()
+        self._zero_hash_transitions.clear()
         self.fan_stall_since = None
         self.api_failure_count = 0
         self.api_outage_started = None
@@ -577,7 +1260,9 @@ class RecoveryTracker:
             "runtime_max_frequency_mhz": self.runtime_max_frequency,
             "cooldown_until": self.cooldown_until,
             "crash_count": self.crash_count,
+            "last_crash_at": self.last_crash_at,
             "failed_profiles": self.failed_profiles,
+            "failure_history": self.failure_history,
             "restart_timestamps": list(self.restart_timestamps),
             "last_state": self.state,
             "hold_reason": self.hold_reason,
@@ -631,23 +1316,114 @@ class RecoveryTracker:
         try:
             with open(self.state_path, "r", encoding="utf-8") as handle:
                 payload = json.load(handle)
-            if payload.get("version") != RECOVERY_STATE_VERSION:
+            version = int(payload.get("version", 0) or 0)
+            if version not in {1, RECOVERY_STATE_VERSION}:
                 return
+            # Load the durable crash marker even when the rolling recovery
+            # quarantine itself is too old to restore.  This prevents a week-old
+            # commissioning receipt from becoming valid again merely because a
+            # one-day failed-profile quarantine expired while the controller was
+            # offline.
+            self.last_crash_at = max(
+                0.0, float(payload.get("last_crash_at", 0) or 0)
+            )
             updated_at = float(payload.get("updated_at", 0) or 0)
             persisted_hold = payload.get("last_state") == "safe_hold"
+            unexpired_payload_profiles = [
+                item
+                for item in payload.get("failed_profiles", [])
+                if isinstance(item, dict)
+                and float(item.get("expires_at", 0) or 0) > now
+            ][-20:]
             if updated_at <= 0 or (
                 not persisted_hold
+                and not unexpired_payload_profiles
                 and now - updated_at > self.policy.quarantine_seconds
             ):
                 return
-            cap = int(payload.get("runtime_max_frequency_mhz", self.configured_max_frequency))
-            self.runtime_max_frequency = min(self.configured_max_frequency, max(self.safe_frequency, cap))
+            saved_cap = int(
+                payload.get(
+                    "runtime_max_frequency_mhz", self.configured_max_frequency
+                )
+            )
+            saved_cap = min(
+                self.configured_max_frequency,
+                max(self.safe_frequency, saved_cap),
+            )
             self.cooldown_until = max(0.0, float(payload.get("cooldown_until", 0) or 0))
             self.crash_count = max(0, int(payload.get("crash_count", 0) or 0))
-            self.failed_profiles = [
-                item for item in payload.get("failed_profiles", [])
-                if isinstance(item, dict) and float(item.get("expires_at", 0) or 0) > now
-            ][-20:]
+            loaded_profiles = unexpired_payload_profiles
+            self.failed_profiles = []
+            for index, item in enumerate(loaded_profiles):
+                profile = dict(item)
+                failed_frequency = int(
+                    round(_number(profile.get("frequency_mhz")) or self.safe_frequency)
+                )
+                failed_voltage = int(
+                    round(_number(profile.get("voltage_mv")) or self.safe_voltage)
+                )
+                derate = int(
+                    _number(profile.get("derate_step_mhz"))
+                    or self.policy.derate_step_mhz
+                )
+                conservative_cap = max(
+                    self.safe_frequency,
+                    min(saved_cap, failed_frequency - derate),
+                )
+                # Version 1 encoded only a global cap.  Treat it as a legacy
+                # constraint until its original expiry so a software upgrade
+                # cannot silently release a live safety boundary.
+                legacy = version == 1 or not profile.get("constraint_id")
+                profile.update(
+                    {
+                        "constraint_id": str(
+                            profile.get("constraint_id")
+                            or f"legacy-{int(float(profile.get('timestamp', 0) or 0) * 1000)}-{index}"
+                        ),
+                        "kind": str(
+                            profile.get("kind") or "legacy_frequency_cap"
+                        ),
+                        "stage": str(
+                            profile.get("stage") or "legacy_quarantine"
+                        ),
+                        "frequency_mhz": failed_frequency,
+                        "voltage_mv": failed_voltage,
+                        "containment_until": float(
+                            profile.get("containment_until")
+                            or profile.get("cooldown_until")
+                            or self.cooldown_until
+                        ),
+                        "probation_max_frequency_mhz": int(
+                            _number(profile.get("probation_max_frequency_mhz"))
+                            or conservative_cap
+                        ),
+                        "derate_step_mhz": derate,
+                        "required_voltage_delta_mv": int(
+                            _number(profile.get("required_voltage_delta_mv")) or 0
+                        ),
+                        "profile_radius_mhz": int(
+                            _number(profile.get("profile_radius_mhz")) or 0
+                        ),
+                        "healthy_windows": int(
+                            _number(profile.get("healthy_windows")) or 0
+                        ),
+                        "required_healthy_windows": int(
+                            _number(profile.get("required_healthy_windows"))
+                            or self.policy.probation_healthy_windows
+                        ),
+                        "legacy": bool(profile.get("legacy", legacy)),
+                    }
+                )
+                self.failed_profiles.append(profile)
+            self.failure_history = [
+                item
+                for item in payload.get("failure_history", [])
+                if isinstance(item, dict)
+                and float(item.get("timestamp", 0) or 0)
+                >= now - self.policy.recurrence_window_seconds
+            ][-50:]
+            if not persisted_hold:
+                self.crash_count = len(self.failed_profiles)
             restart_values = []
             for value in payload.get("restart_timestamps", []):
                 numeric = _number(value)
@@ -661,6 +1437,22 @@ class RecoveryTracker:
                     payload.get("hold_reason")
                     or "A previous recovery entered safe hold; review is required."
                 )
+            computed_cap = self._recompute_runtime_cap(now)
+            # The persisted cap is authoritative during migration and may be
+            # more conservative than what can be reconstructed from old data.
+            self.runtime_max_frequency = min(saved_cap, computed_cap)
+            if version == 1:
+                self._emit_constraint_event(
+                    "recovery_state_migrated",
+                    {
+                        "from_version": 1,
+                        "to_version": RECOVERY_STATE_VERSION,
+                        "runtime_max_frequency_mhz": self.runtime_max_frequency,
+                        "active_constraints": len(self.failed_profiles),
+                        "policy": "preserve_legacy_cap_until_original_expiry",
+                    },
+                )
+                self._save(now)
         except (OSError, ValueError, TypeError):
             # Recovery metadata must never prevent the tuner from starting.  A bad
             # file is ignored and will be replaced after the next recovery event.

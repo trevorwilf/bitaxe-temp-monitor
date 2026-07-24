@@ -1,0 +1,304 @@
+"""Firmware and hardware capability registry for supported Bitaxe devices.
+
+The registry answers a narrower question than tuning policy: whether this
+controller understands a reported ASIC/board/firmware combination well enough
+to actuate it.  User-configured frequency, voltage, thermal, and power limits
+remain authoritative and are deliberately not inferred from a different
+physical miner.
+
+Unknown hardware may be observed, but Commission and Active fail closed.  This
+keeps discovery useful while preventing a Gamma policy from being applied to an
+unreviewed board merely because it exposes similarly named AxeOS fields.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from dataclasses import dataclass
+from typing import Dict, Iterable, Optional, Tuple
+
+
+CONTROL_MODES = frozenset({"commission", "active"})
+KNOWN_MODES = frozenset({"observe", "commission", "active"})
+
+
+def _text(value) -> str:
+    return str(value or "").strip()
+
+
+def _normalized_asic(value) -> str:
+    return _text(value).upper()
+
+
+def _normalized_board(value) -> str:
+    return _text(value).upper()
+
+
+def parse_firmware_version(value) -> Optional[Tuple[int, int, int]]:
+    """Return a semantic version tuple from AxeOS strings such as ``v2.14.2``."""
+    match = re.search(r"(?i)(?:^|[^0-9])v?(\d+)\.(\d+)(?:\.(\d+))?", _text(value))
+    if not match:
+        return None
+    return (
+        int(match.group(1)),
+        int(match.group(2)),
+        int(match.group(3) or 0),
+    )
+
+
+def _present(info: dict, field: str) -> bool:
+    if field not in info or info.get(field) is None:
+        return False
+    value = info.get(field)
+    if isinstance(value, float) and not math.isfinite(value):
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class FirmwareCapability:
+    capability_id: str
+    family: str
+    asic_model: str
+    board_versions: Tuple[str, ...]
+    asic_count: int = 1
+    supported_firmware_majors: Tuple[int, ...] = (2,)
+    supported_modes: Tuple[str, ...] = ("observe", "commission", "active")
+    required_control_fields: Tuple[str, ...] = (
+        "frequency",
+        "actualFrequency",
+        "coreVoltage",
+        "coreVoltageActual",
+        "hashRate",
+        "expectedHashrate",
+        "temp",
+        "power",
+        "voltage",
+        "fanspeed",
+        "fanrpm",
+        "miningPaused",
+    )
+    requires_asic_defaults: bool = True
+    supports_domain_diagnostics: bool = True
+    safe_pairing_profile: Optional[str] = None
+
+    def matches(self, asic_model: str, board_version: str) -> bool:
+        return (
+            _normalized_asic(asic_model) == self.asic_model
+            and _normalized_board(board_version) in self.board_versions
+        )
+
+    def public_dict(self) -> dict:
+        return {
+            "capability_id": self.capability_id,
+            "family": self.family,
+            "asic_model": self.asic_model,
+            "board_versions": list(self.board_versions),
+            "asic_count": self.asic_count,
+            "supported_firmware_majors": list(self.supported_firmware_majors),
+            "supported_modes": list(self.supported_modes),
+            "supports_domain_diagnostics": self.supports_domain_diagnostics,
+            "safe_pairing_profile": self.safe_pairing_profile,
+        }
+
+
+# Official ESP-Miner factory configurations identify these single-chip families
+# by ASIC model and board version.  The Gamma Turbo is intentionally Observe-only
+# until the control loop aggregates and verifies every ASIC, not merely asics[0].
+CAPABILITY_REGISTRY: Tuple[FirmwareCapability, ...] = (
+    FirmwareCapability(
+        "bitaxe-max-100",
+        "Bitaxe Max",
+        "BM1397",
+        ("102",),
+        supports_domain_diagnostics=False,
+    ),
+    FirmwareCapability(
+        "bitaxe-ultra-200",
+        "Bitaxe Ultra",
+        "BM1366",
+        ("201", "202", "203", "204", "205", "207"),
+    ),
+    FirmwareCapability(
+        "bitaxe-supra-400",
+        "Bitaxe Supra",
+        "BM1368",
+        ("400", "401", "402", "403"),
+    ),
+    FirmwareCapability(
+        "bitaxe-gamma-600",
+        "Bitaxe Gamma",
+        "BM1370",
+        ("601", "602", "603"),
+        safe_pairing_profile="gamma-bm1370",
+    ),
+    FirmwareCapability(
+        "bitaxe-gamma-turbo-800",
+        "Bitaxe Gamma Turbo",
+        "BM1370",
+        ("801",),
+        asic_count=2,
+        supported_modes=("observe",),
+        supports_domain_diagnostics=False,
+    ),
+)
+
+
+def lookup_capability(system_info: dict) -> Optional[FirmwareCapability]:
+    if not isinstance(system_info, dict):
+        return None
+    asic = system_info.get("ASICModel") or system_info.get("asicModel")
+    board = system_info.get("boardVersion") or system_info.get("board")
+    for capability in CAPABILITY_REGISTRY:
+        if capability.matches(asic, board):
+            return capability
+    return None
+
+
+def capability_context(
+    system_info: dict,
+    capability: Optional[FirmwareCapability] = None,
+) -> dict:
+    capability = capability or lookup_capability(system_info)
+    firmware = system_info.get("version") or system_info.get("axeOSVersion")
+    version = parse_firmware_version(firmware)
+    context = {
+        "capability_id": (
+            capability.capability_id if capability else "unregistered"
+        ),
+        "asic_model": _normalized_asic(
+            system_info.get("ASICModel") or system_info.get("asicModel")
+        ),
+        "board_version": _normalized_board(
+            system_info.get("boardVersion") or system_info.get("board")
+        ),
+        "firmware_version": _text(firmware),
+        "firmware_major": version[0] if version else None,
+        "asic_count": capability.asic_count if capability else None,
+    }
+    fingerprint_input = json.dumps(
+        context,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    context["fingerprint"] = hashlib.sha256(fingerprint_input).hexdigest()[:20]
+    return context
+
+
+@dataclass(frozen=True)
+class CapabilityAssessment:
+    requested_mode: str
+    allowed: bool
+    capability: Optional[FirmwareCapability]
+    context: dict
+    reasons: Tuple[str, ...]
+    warnings: Tuple[str, ...]
+
+    def as_dict(self) -> dict:
+        return {
+            "requested_mode": self.requested_mode,
+            "allowed": self.allowed,
+            "registered": self.capability is not None,
+            "capability": (
+                self.capability.public_dict() if self.capability else None
+            ),
+            "context": dict(self.context),
+            "reasons": list(self.reasons),
+            "warnings": list(self.warnings),
+        }
+
+
+def assess_capability(
+    system_info: dict,
+    asic_info: Optional[dict],
+    requested_mode: str,
+) -> CapabilityAssessment:
+    """Assess whether a device can safely enter the requested controller mode."""
+    mode = _text(requested_mode).lower()
+    if mode not in KNOWN_MODES:
+        mode = "observe"
+    info = system_info if isinstance(system_info, dict) else {}
+    asic = asic_info if isinstance(asic_info, dict) else {}
+    capability = lookup_capability(info)
+    context = capability_context(info, capability)
+    reasons = []
+    warnings = []
+
+    identity_fields = ("macAddr", "ASICModel", "boardVersion")
+    missing_identity = [field for field in identity_fields if not _present(info, field)]
+    if missing_identity:
+        reasons.append(
+            "missing device identity telemetry: " + ", ".join(missing_identity)
+        )
+
+    firmware = parse_firmware_version(
+        info.get("version") or info.get("axeOSVersion")
+    )
+    if firmware is None:
+        if mode in CONTROL_MODES:
+            reasons.append("firmware version is unavailable or unparseable")
+        else:
+            warnings.append("firmware version is unavailable or unparseable")
+
+    if capability is None:
+        message = (
+            f"unregistered ASIC/board combination "
+            f"{context.get('asic_model') or '?'}/"
+            f"{context.get('board_version') or '?'}"
+        )
+        if mode in CONTROL_MODES:
+            reasons.append(message)
+        else:
+            warnings.append(message + "; Observe mode remains read-only")
+    else:
+        if mode not in capability.supported_modes:
+            reasons.append(
+                f"{capability.family} capability {capability.capability_id} "
+                f"does not support {mode} mode"
+            )
+        if (
+            firmware is not None
+            and firmware[0] not in capability.supported_firmware_majors
+        ):
+            reasons.append(
+                f"firmware major {firmware[0]} is not registered for "
+                f"{capability.capability_id}"
+            )
+        if mode in CONTROL_MODES:
+            missing = [
+                field
+                for field in capability.required_control_fields
+                if not _present(info, field)
+            ]
+            if missing:
+                reasons.append(
+                    "missing required control telemetry: " + ", ".join(missing)
+                )
+            if capability.requires_asic_defaults:
+                missing_defaults = [
+                    field
+                    for field in ("defaultFrequency", "defaultVoltage")
+                    if not _present(asic, field)
+                ]
+                if missing_defaults:
+                    reasons.append(
+                        "missing firmware ASIC defaults: "
+                        + ", ".join(missing_defaults)
+                    )
+
+    return CapabilityAssessment(
+        requested_mode=mode,
+        allowed=not reasons,
+        capability=capability,
+        context=context,
+        reasons=tuple(dict.fromkeys(reasons)),
+        warnings=tuple(dict.fromkeys(warnings)),
+    )
+
+
+def registered_capabilities() -> Iterable[dict]:
+    return tuple(item.public_dict() for item in CAPABILITY_REGISTRY)

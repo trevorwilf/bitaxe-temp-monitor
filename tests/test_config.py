@@ -58,6 +58,18 @@ class HostValidationTests(unittest.TestCase):
         self.assertEqual(config._normalize_mac("xx1cdbd455a8dc"), "")
         self.assertEqual(config._normalize_mac("1c-db:d4-55-a8-dc"), "")
 
+    def test_canonical_identity_round_trips_without_nickname_or_ip(self):
+        expected = "mac:1cdbd455a8dc"
+        self.assertEqual(
+            config.canonical_device_id("1C:DB:D4:55:A8:DC"),
+            expected,
+        )
+        self.assertEqual(
+            config.normalize_device_mac_reference(expected),
+            "1C:DB:D4:55:A8:DC",
+        )
+        self.assertEqual(config.device_identity_slug("1cdbd455a8dc"), "1C-DB-D4-55-A8-DC")
+
 
 class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
     def test_save_falls_back_for_single_file_bind_mount(self):
@@ -155,14 +167,105 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
         self.assertTrue(loaded["crash_recovery_enabled"])
         self.assertTrue(loaded["recovery_safe_start_enabled"])
         self.assertTrue(loaded["hypertune_enabled"])
+        self.assertEqual(loaded["hypertune_mode"], "observe")
+        self.assertTrue(loaded["hypertune_structured_logging_enabled"])
         self.assertTrue(loaded["hypertune_efficiency_enabled"])
+        self.assertTrue(loaded["hypertune_require_commission_for_active"])
+        self.assertTrue(loaded["hypertune_auto_recommission_after_crash"])
+        self.assertEqual(
+            loaded["hypertune_auto_recommission_retry_seconds"], 1800
+        )
+        self.assertEqual(
+            loaded["hypertune_auto_recommission_max_retry_seconds"], 21600
+        )
         self.assertEqual(loaded["hypertune_challenger_confirmations"], 2)
+        self.assertEqual(loaded["hypertune_commission_receipt_max_age_hours"], 168)
+        self.assertEqual(loaded["hypertune_bridge_frequency_step_mhz"], 5)
+        self.assertTrue(loaded["hypertune_timing_margin_enabled"])
+        self.assertEqual(loaded["hypertune_timing_voltage_step_mv"], 5)
+        self.assertEqual(loaded["hypertune_timing_max_voltage_boost_mv"], 25)
+        self.assertEqual(loaded["hypertune_timing_min_domain_ratio"], 0.5)
         self.assertEqual(loaded["hypertune_cooling_profile"], "default")
         self.assertEqual(loaded["recovery_startup_soak_seconds"], 120)
         self.assertEqual(loaded["recovery_cooldown_seconds"], 1800)
+        self.assertTrue(loaded["weather_tracking_enabled"])
+        self.assertEqual(loaded["weather_provider"], "open_meteo")
+        self.assertEqual(loaded["weather_country_code"], "US")
+        self.assertEqual(loaded["recovery_policy_mode"], "adaptive")
+        self.assertEqual(loaded["recovery_probation_release_step_mhz"], 5)
         self.assertIn("recovery_freq", loaded["miners"][0])
         self.assertIn("recovery_volt", loaded["miners"][0])
         self.assertEqual(len(loaded["miners"]), 1)
+
+    def test_load_migrates_legacy_miner_identity_and_preserves_global_mode(self):
+        legacy = config.get_default_config()
+        legacy["hypertune_mode"] = "commission"
+        legacy["miners"] = [
+            {
+                **config._new_miner(
+                    "Gamma",
+                    "192.168.1.4",
+                    "Before Rename",
+                    "1C:DB:D4:55:A8:DC",
+                ),
+            }
+        ]
+        legacy["miners"][0].pop("device_id")
+        legacy["miners"][0].pop("mode")
+        legacy["miners"][0].pop("policy_overrides")
+        config.save_config(legacy)
+
+        loaded = config.load_config()
+
+        self.assertEqual(loaded["miners"][0]["device_id"], "mac:1cdbd455a8dc")
+        self.assertEqual(loaded["miners"][0]["mode"], "commission")
+        self.assertEqual(loaded["miners"][0]["policy_overrides"], {})
+
+    def test_each_miner_gets_an_independent_mode_and_policy_overlay(self):
+        global_config = config.get_default_config()
+        first = config._new_miner(
+            "Gamma", "192.168.1.10", "First", "AA:BB:CC:DD:EE:01"
+        )
+        second = config._new_miner(
+            "Gamma", "192.168.1.11", "Second", "AA:BB:CC:DD:EE:02"
+        )
+        first.update(
+            {
+                "mode": "active",
+                "policy_overrides": {
+                    "hypertune_voltage_step_mv": 10,
+                    "recovery_policy_mode": "shadow",
+                },
+            }
+        )
+        second.update(
+            {
+                "mode": "observe",
+                "policy_overrides": {"hypertune_voltage_step_mv": 5},
+            }
+        )
+
+        first_effective = config.effective_config_for_miner(global_config, first)
+        second_effective = config.effective_config_for_miner(global_config, second)
+
+        self.assertEqual(first_effective["hypertune_mode"], "active")
+        self.assertEqual(first_effective["hypertune_voltage_step_mv"], 10)
+        self.assertEqual(first_effective["recovery_policy_mode"], "shadow")
+        self.assertEqual(second_effective["hypertune_mode"], "observe")
+        self.assertEqual(second_effective["hypertune_voltage_step_mv"], 5)
+        self.assertEqual(global_config["hypertune_voltage_step_mv"], 5)
+
+    def test_enabled_miner_requires_mac_and_overrides_are_allowlisted(self):
+        miner = config._new_miner("Gamma", "192.168.1.10", "No Identity")
+        miner["enabled"] = True
+        with self.assertRaisesRegex(ValueError, "valid MAC"):
+            config.validate_miners([miner])
+
+        miner["mac"] = "AA:BB:CC:DD:EE:01"
+        miner["device_id"] = "mac:aabbccddee01"
+        miner["policy_overrides"] = {"weather_postal_code": "83706"}
+        with self.assertRaisesRegex(ValueError, "Unsupported per-device"):
+            config.validate_miners([miner])
 
     def test_recovery_global_settings_are_validated(self):
         validated = config.validate_global_settings({
@@ -181,9 +284,42 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "recovery_min_hashrate_ratio"):
             config.validate_global_settings({"recovery_min_hashrate_ratio": 1.5})
 
+    def test_weather_and_adaptive_recovery_settings_are_validated(self):
+        validated = config.validate_global_settings(
+            {
+                "weather_tracking_enabled": True,
+                "weather_provider": "open_meteo",
+                "weather_postal_code": "80202",
+                "weather_country_code": "us",
+                "weather_latitude": "",
+                "weather_longitude": "",
+                "weather_poll_seconds": 900,
+                "weather_max_age_seconds": 3600,
+                "recovery_policy_mode": "adaptive",
+                "recovery_probation_healthy_windows": 3,
+                "recovery_probation_release_step_mhz": 5,
+                "recovery_environment_cooler_margin_c": 5.0,
+            }
+        )
+
+        self.assertEqual(validated["weather_postal_code"], "80202")
+        self.assertEqual(validated["weather_country_code"], "US")
+        self.assertEqual(validated["weather_latitude"], "")
+        self.assertEqual(validated["recovery_policy_mode"], "adaptive")
+
+        with self.assertRaisesRegex(ValueError, "latitude and longitude"):
+            config.validate_global_settings(
+                {"weather_latitude": 39.7, "weather_longitude": ""}
+            )
+        with self.assertRaisesRegex(ValueError, "weather_country_code"):
+            config.validate_global_settings({"weather_country_code": "USA"})
+        with self.assertRaisesRegex(ValueError, "recovery_policy_mode"):
+            config.validate_global_settings({"recovery_policy_mode": "unsafe"})
+
     def test_hypertune_global_settings_are_validated(self):
         validated = config.validate_global_settings({
             "hypertune_enabled": True,
+            "hypertune_mode": "commission",
             "hypertune_efficiency_enabled": True,
             "hypertune_cooling_profile": "dual-fan summer",
             "hypertune_coarse_frequency_step_mhz": 25,
@@ -192,14 +328,39 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
             "hypertune_noise_floor_pct": 0.5,
             "hypertune_efficiency_hashrate_tolerance_pct": 0.0,
             "hypertune_max_temperature_slope_c_per_min": 0.25,
+            "hypertune_log_rotate_mb": 25,
+            "hypertune_commission_confirmations": 2,
+            "hypertune_require_commission_for_active": True,
+            "hypertune_auto_recommission_after_crash": True,
+            "hypertune_auto_recommission_retry_seconds": 1800,
+            "hypertune_auto_recommission_max_retry_seconds": 21600,
+            "hypertune_commission_receipt_max_age_hours": 168,
+            "hypertune_bridge_frequency_step_mhz": 5,
+            "hypertune_timing_margin_enabled": True,
+            "hypertune_timing_voltage_step_mv": 5,
+            "hypertune_timing_max_voltage_boost_mv": 25,
+            "hypertune_timing_min_domain_ratio": 0.5,
+            "hypertune_timing_max_power_fraction": 0.9,
         })
         self.assertEqual(validated["hypertune_cooling_profile"], "dual-fan summer")
         self.assertEqual(validated["hypertune_challenger_confirmations"], 2)
+        self.assertEqual(validated["hypertune_mode"], "commission")
+        self.assertEqual(validated["hypertune_timing_max_voltage_boost_mv"], 25)
+        self.assertTrue(validated["hypertune_auto_recommission_after_crash"])
+        self.assertEqual(
+            validated["hypertune_auto_recommission_retry_seconds"], 1800
+        )
 
         with self.assertRaisesRegex(ValueError, "hypertune_cooling_profile"):
             config.validate_global_settings({"hypertune_cooling_profile": "bad/profile"})
         with self.assertRaisesRegex(ValueError, "hypertune_noise_floor_pct"):
             config.validate_global_settings({"hypertune_noise_floor_pct": 30})
+        with self.assertRaisesRegex(ValueError, "hypertune_mode"):
+            config.validate_global_settings({"hypertune_mode": "maximum-danger"})
+        with self.assertRaisesRegex(ValueError, "hypertune_timing_min_domain_ratio"):
+            config.validate_global_settings(
+                {"hypertune_timing_min_domain_ratio": 1.1}
+            )
 
 
 if __name__ == "__main__":

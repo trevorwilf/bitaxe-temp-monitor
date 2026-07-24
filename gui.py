@@ -16,7 +16,6 @@ from config import (
     validate_global_settings,
     validate_miners,
     validate_scan_range,
-    validate_tuning_settings,
 )
 from autotune import (
     apply_best_settings_for_all,
@@ -32,6 +31,7 @@ import os
 import sys
 import webbrowser
 import platform
+import json
 
 
 def resource_path(relative_path):
@@ -538,6 +538,14 @@ class BitaxeAutotuningApp:
                 new_settings = {}
                 for key, entry in settings_entries.items():
                     raw = entry.get().strip()
+                    blankable_keys = {
+                        "weather_postal_code",
+                        "weather_latitude",
+                        "weather_longitude",
+                    }
+                    if raw == "" and key in blankable_keys:
+                        new_settings[key] = ""
+                        continue
                     if raw == "":
                         continue
                     float_keys = {
@@ -549,8 +557,29 @@ class BitaxeAutotuningApp:
                         "hypertune_vr_temperature_guardband_c",
                         "hypertune_max_temperature_slope_c_per_min",
                         "hypertune_max_vr_temperature_slope_c_per_min",
+                        "hypertune_timing_min_domain_ratio",
+                        "hypertune_timing_collapse_domain_ratio",
+                        "hypertune_timing_collapse_window_fraction",
+                        "hypertune_timing_min_expected_yield_ratio",
+                        "hypertune_timing_material_error_improvement_pct",
+                        "hypertune_timing_material_domain_improvement",
+                        "hypertune_timing_material_hashrate_improvement_pct",
+                        "hypertune_timing_temperature_guardband_c",
+                        "hypertune_timing_vr_temperature_guardband_c",
+                        "hypertune_timing_max_power_fraction",
+                        "hypertune_timing_max_fan_pct",
+                        "hypertune_timing_min_actual_voltage_delta_mv",
+                        "hypertune_timing_environment_retry_delta_c",
+                        "hypertune_log_rotate_mb",
+                        "weather_latitude",
+                        "weather_longitude",
+                        "recovery_environment_cooler_margin_c",
                     }
-                    if key == "hypertune_cooling_profile":
+                    if key in {
+                        "hypertune_cooling_profile",
+                        "weather_postal_code",
+                        "weather_country_code",
+                    }:
                         new_settings[key] = raw
                     elif key in float_keys:
                         new_settings[key] = float(raw)
@@ -565,6 +594,14 @@ class BitaxeAutotuningApp:
                 new_settings["recovery_safe_start_enabled"] = safe_start_var.get()
                 new_settings["hypertune_enabled"] = hypertune_var.get()
                 new_settings["hypertune_efficiency_enabled"] = hypertune_efficiency_var.get()
+                new_settings["hypertune_mode"] = hypertune_mode_var.get()
+                new_settings["hypertune_structured_logging_enabled"] = structured_logging_var.get()
+                new_settings["hypertune_capture_active_samples"] = capture_active_samples_var.get()
+                new_settings["hypertune_require_commission_for_active"] = require_commission_var.get()
+                new_settings["hypertune_timing_margin_enabled"] = timing_margin_var.get()
+                new_settings["weather_tracking_enabled"] = weather_tracking_var.get()
+                new_settings["weather_provider"] = "open_meteo"
+                new_settings["recovery_policy_mode"] = recovery_policy_mode_var.get()
                 validated = validate_global_settings(new_settings)
                 mutate_config(lambda current: current.update(validated))
                 messagebox.showinfo("Success", "Settings updated successfully.")
@@ -606,6 +643,38 @@ class BitaxeAutotuningApp:
             "hypertune_vr_temperature_guardband_c": "VR Temperature Guardband (°C):",
             "hypertune_max_temperature_slope_c_per_min": "Max ASIC Temp Slope (°C/min):",
             "hypertune_max_vr_temperature_slope_c_per_min": "Max VR Temp Slope (°C/min):",
+            "hypertune_event_queue_size": "Structured Log Queue Size:",
+            "hypertune_log_rotate_mb": "Structured Log Rotation (MB):",
+            "hypertune_log_retention_days": "Structured Log Retention (days):",
+            "hypertune_incident_buffer_seconds": "Incident Buffer (sec):",
+            "hypertune_setting_verify_timeout_seconds": "Setting Verify Timeout (sec):",
+            "hypertune_commission_baseline_windows": "Commission Baseline Windows:",
+            "hypertune_commission_frequency_step_mhz": "Commission Reversible Step (MHz):",
+            "hypertune_commission_confirmations": "Commission Confirmations:",
+            "hypertune_commission_max_duration_seconds": "Commission Max Duration (sec):",
+            "hypertune_commission_receipt_max_age_hours": "Commission Receipt Max Age (hours):",
+            "hypertune_bridge_frequency_step_mhz": "Active Bridge Step (MHz):",
+            "hypertune_timing_voltage_step_mv": "Timing-Margin Voltage Step (mV):",
+            "hypertune_timing_max_voltage_boost_mv": "Timing-Margin Maximum Boost (mV):",
+            "hypertune_timing_max_no_improvement_steps": "Timing No-Improvement Steps:",
+            "hypertune_timing_confirmation_windows": "Timing Confirmation Windows:",
+            "hypertune_timing_error_trigger_windows": "Timing Error Trigger Windows:",
+            "hypertune_timing_domain_trigger_windows": "Timing Domain Trigger Windows:",
+            "hypertune_timing_yield_trigger_windows": "Timing Yield Trigger Windows:",
+            "hypertune_timing_retry_cooldown_seconds": "Timing Pair Cooldown (sec):",
+            "hypertune_timing_min_domain_ratio": "Minimum Healthy Domain Ratio:",
+            "hypertune_timing_collapse_domain_ratio": "Collapsed Domain Ratio:",
+            "hypertune_timing_collapse_window_fraction": "Collapse Window Fraction:",
+            "hypertune_timing_min_expected_yield_ratio": "Minimum Expected Yield Ratio:",
+            "hypertune_timing_material_error_improvement_pct": "Material Error Improvement (%):",
+            "hypertune_timing_material_domain_improvement": "Material Domain Improvement:",
+            "hypertune_timing_material_hashrate_improvement_pct": "Material Hashrate Improvement (%):",
+            "hypertune_timing_temperature_guardband_c": "Timing ASIC Guardband (°C):",
+            "hypertune_timing_vr_temperature_guardband_c": "Timing VR Guardband (°C):",
+            "hypertune_timing_max_power_fraction": "Timing Maximum Power Fraction:",
+            "hypertune_timing_max_fan_pct": "Timing Maximum Fan (%):",
+            "hypertune_timing_min_actual_voltage_delta_mv": "Minimum Actual VCORE Change (mV):",
+            "hypertune_timing_environment_retry_delta_c": "Environment Retry Delta (°C):",
             "hashrate_drop_threshold_pct": "Hash rate Drop Threshold (%):",
             "hashrate_drop_consecutive_sample_sets": "Hash rate Drop consecutive sample sets:",
             "recovery_startup_soak_seconds": "Safe Startup Soak (sec):",
@@ -616,6 +685,20 @@ class BitaxeAutotuningApp:
             "recovery_max_restarts": "Max Recovery Restarts / Window:",
             "recovery_max_crashes": "Crashes Before Safe Hold:",
             "recovery_derate_step_mhz": "Failed-Profile Derate (MHz):",
+            "recovery_probation_healthy_windows": "Recovery Probation Healthy Windows:",
+            "recovery_probation_release_step_mhz": "Recovery Release Step (MHz):",
+            "recovery_regulator_alternate_voltage_delta_mv": "Regulator Alternate Voltage Delta (mV):",
+            "recovery_zero_hash_quarantine_seconds": "Zero-Hash Constraint Duration (sec):",
+            "recovery_unexpected_reset_quarantine_seconds": "Unexpected-Reset Constraint Duration (sec):",
+            "recovery_recurrence_window_seconds": "Recovery Recurrence Window (sec):",
+            "recovery_escalation_containment_seconds": "Repeat-Failure Containment (sec):",
+            "recovery_environment_cooler_margin_c": "Cooler-Weather Qualification Margin (°C):",
+            "weather_postal_code": "Weather Postal / ZIP Code:",
+            "weather_country_code": "Weather Country Code:",
+            "weather_latitude": "Weather Exact Latitude (optional):",
+            "weather_longitude": "Weather Exact Longitude (optional):",
+            "weather_poll_seconds": "Weather Poll Interval (sec):",
+            "weather_max_age_seconds": "Weather Maximum Age (sec):",
         }
 
         input_frame = tk.Frame(settings_content, bg="white")
@@ -728,11 +811,127 @@ class BitaxeAutotuningApp:
         )
         safe_start_checkbox.pack(pady=5)
 
+        recovery_policy_frame = tk.Frame(settings_content, bg="white")
+        recovery_policy_frame.pack(fill=tk.X, padx=20, pady=5)
+        tk.Label(
+            recovery_policy_frame,
+            text="Recovery Policy:",
+            font=("Arial", 10, "bold"),
+            bg="white",
+            fg="black",
+        ).pack(side=tk.LEFT)
+        recovery_policy_mode_var = tk.StringVar(
+            value=config.get("recovery_policy_mode", "adaptive")
+        )
+        ttk.Combobox(
+            recovery_policy_frame,
+            textvariable=recovery_policy_mode_var,
+            values=("legacy", "shadow", "adaptive"),
+            state="readonly",
+            width=16,
+        ).pack(side=tk.RIGHT, padx=10)
+
+        weather_tracking_var = tk.BooleanVar(
+            value=config.get("weather_tracking_enabled", True)
+        )
+        tk.Checkbutton(
+            settings_content,
+            text="Track Outdoor Weather Context (Open-Meteo)",
+            variable=weather_tracking_var,
+            font=("Arial", 10, "bold"),
+            bg="white",
+            fg="black",
+            selectcolor="white",
+            activebackground="white",
+            activeforeground="black",
+        ).pack(pady=5)
+
+        mode_frame = tk.Frame(settings_content, bg="white")
+        mode_frame.pack(fill=tk.X, padx=20, pady=5)
+        tk.Label(
+            mode_frame,
+            text="Legacy Mode Default (per-miner Mode wins):",
+            font=("Arial", 10, "bold"),
+            bg="white",
+            fg="black",
+        ).pack(side=tk.LEFT)
+        hypertune_mode_var = tk.StringVar(
+            value=config.get("hypertune_mode", "observe")
+        )
+        mode_selector = ttk.Combobox(
+            mode_frame,
+            textvariable=hypertune_mode_var,
+            values=("observe", "commission", "active"),
+            state="readonly",
+            width=16,
+        )
+        mode_selector.pack(side=tk.RIGHT, padx=10)
+
         hypertune_var = tk.BooleanVar(value=config.get("hypertune_enabled", True))
         tk.Checkbutton(
             settings_content,
             text="Enable Reversible Frontier Hypertuning",
             variable=hypertune_var,
+            font=("Arial", 10, "bold"),
+            bg="white",
+            fg="black",
+            selectcolor="white",
+            activebackground="white",
+            activeforeground="black",
+        ).pack(pady=5)
+
+        structured_logging_var = tk.BooleanVar(
+            value=config.get("hypertune_structured_logging_enabled", True)
+        )
+        tk.Checkbutton(
+            settings_content,
+            text="Enable Structured Session / Trial Logging",
+            variable=structured_logging_var,
+            font=("Arial", 10, "bold"),
+            bg="white",
+            fg="black",
+            selectcolor="white",
+            activebackground="white",
+            activeforeground="black",
+        ).pack(pady=5)
+
+        capture_active_samples_var = tk.BooleanVar(
+            value=config.get("hypertune_capture_active_samples", False)
+        )
+        tk.Checkbutton(
+            settings_content,
+            text="Persist Every Telemetry Poll in Active Mode",
+            variable=capture_active_samples_var,
+            font=("Arial", 10),
+            bg="white",
+            fg="black",
+            selectcolor="white",
+            activebackground="white",
+            activeforeground="black",
+        ).pack(pady=5)
+
+        require_commission_var = tk.BooleanVar(
+            value=config.get("hypertune_require_commission_for_active", True)
+        )
+        tk.Checkbutton(
+            settings_content,
+            text="Require Passed Commission Receipt for Active",
+            variable=require_commission_var,
+            font=("Arial", 10, "bold"),
+            bg="white",
+            fg="black",
+            selectcolor="white",
+            activebackground="white",
+            activeforeground="black",
+        ).pack(pady=5)
+
+        timing_margin_var = tk.BooleanVar(
+            value=config.get("hypertune_timing_margin_enabled", True)
+        )
+        tk.Checkbutton(
+            settings_content,
+            text="Enable Domain-Aware Timing-Margin Recovery",
+            variable=timing_margin_var,
             font=("Arial", 10, "bold"),
             bg="white",
             fg="black",
@@ -825,6 +1024,9 @@ class BitaxeAutotuningApp:
 
         canvas = tk.Canvas(container, bg="white")
         scrollbar = tk.Scrollbar(container, orient="vertical", command=canvas.yview)
+        horizontal_scrollbar = tk.Scrollbar(
+            container, orient="horizontal", command=canvas.xview
+        )
         scrollable_frame = tk.Frame(canvas, bg="white")
 
         scrollable_frame.bind(
@@ -832,13 +1034,21 @@ class BitaxeAutotuningApp:
         )
 
         canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
-        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.configure(
+            yscrollcommand=scrollbar.set,
+            xscrollcommand=horizontal_scrollbar.set,
+        )
 
-        canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
+        horizontal_scrollbar.pack(side="bottom", fill="x")
+        canvas.pack(side="left", fill="both", expand=True)
 
-        headers = ["Enable", "Miner", "Min Freq", "Max Freq", "Start Freq", "Min Volt", "Max Volt", "Start Volt",
-                   "Max Temp", "Max Watts", "Max VR Temp", "Max Err (%)", "Hash Cap GH/s", "Recovery Freq", "Recovery Volt", "Actions"]
+        headers = [
+            "Enable", "Miner", "Mode", "Min Freq", "Max Freq", "Start Freq",
+            "Min Volt", "Max Volt", "Start Volt", "Max Temp", "Max Watts",
+            "Max VR Temp", "Max Err (%)", "Hash Cap GH/s", "Recovery Freq",
+            "Recovery Volt", "Policy Overrides (JSON)", "Actions",
+        ]
 
         for col_idx, header in enumerate(headers):
             tk.Label(scrollable_frame, text=header, font=("Arial", 10, "bold"), bg="white", fg="black").grid(
@@ -849,10 +1059,12 @@ class BitaxeAutotuningApp:
         selected_miners = {}
         clipboard = {}
         enable_checkboxes = {}
+        mode_vars = {}
 
         def copy_row(row_idx):
             nonlocal clipboard
             clipboard = {field: settings_entries[row_idx][field].get() for field in settings_entries[row_idx]}
+            clipboard["_mode"] = mode_vars[row_idx].get()
 
         def paste_row(row_idx):
             if not clipboard:
@@ -863,6 +1075,8 @@ class BitaxeAutotuningApp:
                 if field in clipboard:
                     entry.delete(0, tk.END)
                     entry.insert(0, clipboard[field])
+            if "_mode" in clipboard:
+                mode_vars[row_idx].set(clipboard["_mode"])
 
             validate_miner_settings(row_idx)
 
@@ -872,6 +1086,7 @@ class BitaxeAutotuningApp:
                 "max_error_pct",
                 "recovery_freq",
                 "recovery_volt",
+                "policy_overrides",
             )
             has_empty_values = any(
                 entry.get() == ""
@@ -897,19 +1112,48 @@ class BitaxeAutotuningApp:
             tk.Label(scrollable_frame, text=label_text, bg="white", fg="black",
                      font=("Arial", 10)).grid(row=row_idx, column=1, padx=5, pady=5, sticky="w")
 
+            mode_var = tk.StringVar(value=miner.get("mode", "observe"))
+            mode_combo = ttk.Combobox(
+                scrollable_frame,
+                textvariable=mode_var,
+                values=("observe", "commission", "active"),
+                state="readonly",
+                width=11,
+            )
+            mode_combo.grid(row=row_idx, column=2, padx=5, pady=5)
+            mode_vars[row_idx] = mode_var
+
             fields = ["min_freq", "max_freq", "start_freq", "min_volt", "max_volt",
                       "start_volt", "max_temp", "max_watts", "max_vr_temp", "max_error_pct", "target_hashrate",
                       "recovery_freq", "recovery_volt"]
 
             miner_settings = {}
 
-            for col_idx, field in enumerate(fields, start=2):
+            for col_idx, field in enumerate(fields, start=3):
                 entry = tk.Entry(scrollable_frame, bg="white", fg="black", insertbackground="black", width=10)
                 entry.insert(0, miner.get(field, ""))
                 entry.grid(row=row_idx, column=col_idx, padx=5, pady=5)
                 miner_settings[field] = entry
                 entry.bind("<KeyRelease>", lambda event, idx=row_idx: validate_miner_settings(idx))
 
+            policy_entry = tk.Entry(
+                scrollable_frame,
+                bg="white",
+                fg="black",
+                insertbackground="black",
+                width=38,
+            )
+            policy_entry.insert(
+                0,
+                json.dumps(miner.get("policy_overrides") or {}, sort_keys=True),
+            )
+            policy_entry.grid(
+                row=row_idx,
+                column=len(fields) + 3,
+                padx=5,
+                pady=5,
+            )
+            miner_settings["policy_overrides"] = policy_entry
             settings_entries[row_idx] = miner_settings
 
             copy_button = tk.Button(scrollable_frame, text="Copy", font=("Arial", 8), width=10,
@@ -917,8 +1161,8 @@ class BitaxeAutotuningApp:
             paste_button = tk.Button(scrollable_frame, text="Paste", font=("Arial", 8), width=10,
                                      command=lambda idx=row_idx: paste_row(idx))
 
-            copy_button.grid(row=row_idx, column=len(fields) + 2, padx=2, pady=5)
-            paste_button.grid(row=row_idx, column=len(fields) + 3, padx=2, pady=5)
+            copy_button.grid(row=row_idx, column=len(fields) + 4, padx=2, pady=5)
+            paste_button.grid(row=row_idx, column=len(fields) + 5, padx=2, pady=5)
 
             validate_miner_settings(row_idx)
 
@@ -935,7 +1179,16 @@ class BitaxeAutotuningApp:
                 if idx in settings_entries:
                     for field, entry in settings_entries[idx].items():
                         raw_val = entry.get().strip() if entry.get() is not None else ""
-                        if raw_val == "":
+                        if field == "policy_overrides":
+                            try:
+                                miner[field] = json.loads(raw_val or "{}")
+                            except json.JSONDecodeError as exc:
+                                messagebox.showerror(
+                                    "Invalid Policy Overrides",
+                                    f"{miner.get('nickname') or miner.get('ip')}: {exc}",
+                                )
+                                return
+                        elif raw_val == "":
                             miner[field] = ""
                         elif field in ("target_hashrate", "max_error_pct"):
                             try:
@@ -947,6 +1200,7 @@ class BitaxeAutotuningApp:
                                 miner[field] = int(raw_val)
                             except ValueError:
                                 miner[field] = ""
+                    miner["mode"] = mode_vars[idx].get()
                 miner["enabled"] = selected_miners[idx].get()
 
             try:
@@ -1105,16 +1359,17 @@ class BitaxeAutotuningApp:
                                    "No miners are enabled for AutoTuning. Please enable at least one miner in settings.")
             return
 
-        normalized_miners = []
-        for miner in active_miners:
-            try:
-                normalized_miners.append(validate_tuning_settings(miner))
-            except ValueError as exc:
-                name = miner.get("nickname") or miner.get("ip") or "unknown miner"
-                error_message = f"Invalid AutoTuner settings for {name}: {exc}"
-                self.log_message(error_message, "error")
-                messagebox.showerror("Invalid AutoTuner Settings", error_message)
-                return
+        try:
+            normalized_miners = [
+                miner
+                for miner in validate_miners(config.get("miners", []))
+                if miner.get("enabled")
+            ]
+        except ValueError as exc:
+            error_message = f"Invalid AutoTuner configuration: {exc}"
+            self.log_message(error_message, "error")
+            messagebox.showerror("Invalid AutoTuner Settings", error_message)
+            return
 
         self.running = True
         self.threads.clear()
