@@ -146,6 +146,96 @@ class RunLoggerTests(unittest.TestCase):
         self.assertEqual(rows[0]["hashrate"], "2000")
         self.assertEqual(rows[1]["session_id"], "session-1")
 
+    def test_repeated_diagnostic_incidents_are_coalesced_and_daily_summary_written(self):
+        logger = RunLogger(
+            self.temp_dir.name,
+            "miner",
+            "active",
+            incident_coalescing_enabled=True,
+            incident_coalesce_seconds=3600,
+            incident_repeat_snapshot_every=12,
+            daily_summary_enabled=True,
+            daily_summary_interval_seconds=30,
+        )
+        context = {
+            "from": {"frequency_mhz": 940, "voltage_mv": 1205},
+            "to": {"frequency_mhz": 935, "voltage_mv": 1200},
+            "reason": "temperature slope 0.14 exceeded 0.05",
+        }
+        first = logger.dump_incident(
+            "timing_margin_adjustment", context
+        )
+        second = logger.dump_incident(
+            "timing_margin_adjustment",
+            {
+                **context,
+                "reason": "temperature slope 0.16 exceeded 0.05",
+            },
+        )
+        logger.emit(
+            "window_completed",
+            {
+                "observation": {
+                    "point": {
+                        "frequency_mhz": 935,
+                        "voltage_mv": 1200,
+                    },
+                    "median_hashrate_ghs": 1840,
+                    "error_pct": 0.5,
+                    "power_w": 31,
+                    "asic_temp_c": 55,
+                    "vr_temp_c": 69,
+                    "outdoor_temperature_c": 25,
+                }
+            },
+        )
+        logger.close("test_complete")
+
+        root = Path(self.temp_dir.name) / "structured"
+        second_session = RunLogger(
+            self.temp_dir.name,
+            "miner",
+            "active",
+            daily_summary_enabled=True,
+            daily_summary_interval_seconds=30,
+        )
+        second_session.emit(
+            "window_completed",
+            {
+                "observation": {
+                    "point": {
+                        "frequency_mhz": 935,
+                        "voltage_mv": 1200,
+                    },
+                    "median_hashrate_ghs": 1860,
+                    "error_pct": 0.3,
+                    "power_w": 30,
+                    "asic_temp_c": 54,
+                    "vr_temp_c": 68,
+                    "outdoor_temperature_c": 24,
+                }
+            },
+        )
+        second_session.close("second_session_complete")
+
+        self.assertIsNotNone(first)
+        self.assertIsNone(second)
+        self.assertEqual(len(list((root / "incidents").glob("*.json"))), 1)
+        daily = json.loads(
+            next((root / "summaries").glob("daily-*.json")).read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(daily["incidents_coalesced"], 1)
+        self.assertEqual(daily["points"]["935/1200"]["windows"], 2)
+        self.assertEqual(
+            daily["points"]["935/1200"]["hashrate_ghs_mean"], 1850
+        )
+        self.assertEqual(len(daily["session_ids"]), 2)
+        self.assertEqual(
+            logger.health()["incidents_coalesced"], 1
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

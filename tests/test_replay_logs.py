@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from replay_logs import audit_events, load_events
+from replay_logs import audit_events, load_events, replay_policy
 
 
 def event(sequence, event_type, **correlation):
@@ -24,6 +24,49 @@ def event(sequence, event_type, **correlation):
 
 
 class ReplayAuditTests(unittest.TestCase):
+    def test_policy_replay_identifies_repeated_bridge_frontier(self):
+        rows = [event(1, "session_started")]
+        for sequence, source, target in (
+            (2, (935, 1200), (940, 1200)),
+            (3, (940, 1205), (935, 1200)),
+            (4, (935, 1200), (940, 1200)),
+            (5, (940, 1205), (935, 1200)),
+            (6, (935, 1200), (940, 1200)),
+            (7, (940, 1205), (935, 1200)),
+        ):
+            row = event(sequence, "decision")
+            row["payload"] = {
+                "changed": True,
+                "from": {
+                    "frequency_mhz": source[0],
+                    "voltage_mv": source[1],
+                },
+                "to": {
+                    "frequency_mhz": target[0],
+                    "voltage_mv": target[1],
+                },
+                "reason": "timing-margin rollback",
+            }
+            rows.append(row)
+
+        report = replay_policy(
+            rows,
+            desired_min_frequency_mhz=1000,
+            bridge_handoff_failures=2,
+        )
+
+        self.assertTrue(
+            report["policy_invariants"]["frontier_handoff_available"]
+        )
+        self.assertEqual(len(report["frontier_handoffs"]), 1)
+        self.assertEqual(
+            report["frontier_handoffs"][0]["champion"][
+                "frequency_mhz"
+            ],
+            935,
+        )
+        self.assertEqual(report["avoidable_retries_after_handoff"], 1)
+
     def test_complete_journal_is_valid(self):
         rows = [
             event(1, "session_started"),

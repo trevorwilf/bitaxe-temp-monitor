@@ -139,6 +139,230 @@ def audit_events(events: Iterable[dict]) -> dict:
     }
 
 
+def _point(value) -> tuple | None:
+    if not isinstance(value, dict):
+        return None
+    try:
+        return (
+            int(value["frequency_mhz"]),
+            int(value["voltage_mv"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def replay_policy(
+    events: Iterable[dict],
+    *,
+    desired_min_frequency_mhz: int | None = None,
+    bridge_handoff_failures: int = 2,
+    settling_windows: int = 2,
+    limits: dict | None = None,
+) -> dict:
+    """Deterministically analyze a recorded run under the frontier policy.
+
+    This simulator performs no miner I/O.  Recorded decisions remain facts;
+    the report identifies the point at which the new policy would have stopped
+    a repeated bridge loop, and separates post-VCORE settling windows from
+    settled qualification evidence.
+    """
+    rows = sorted(
+        list(events),
+        key=lambda item: (
+            int(item.get("sequence", -1)),
+            str(item.get("_source", "")),
+        ),
+    )
+    bridge_handoff_failures = max(1, int(bridge_handoff_failures))
+    settling_windows = max(0, int(settling_windows))
+    limits = dict(limits or {})
+    transitions = []
+    rollback_counts = Counter()
+    handoffs = []
+    locked_edges = set()
+    voltage_probes = []
+    active_probe = None
+    window_count = 0
+    hard_safety_violations = []
+    soft_slope_only_windows = 0
+
+    def hard_violation(observation: dict) -> list:
+        failed = []
+        checks = (
+            ("asic_temp_c", "max_asic_temperature_c", ">"),
+            ("vr_temp_c", "max_vr_temperature_c", ">"),
+            ("power_w", "max_power_w", ">"),
+        )
+        for field, limit_field, _ in checks:
+            value = observation.get(field)
+            boundary = limits.get(limit_field)
+            try:
+                if (
+                    boundary is not None
+                    and value is not None
+                    and float(value) > float(boundary)
+                ):
+                    failed.append(limit_field)
+            except (TypeError, ValueError):
+                pass
+        try:
+            input_mv = observation.get("min_input_voltage_mv")
+            minimum = limits.get("min_input_voltage_mv")
+            if (
+                minimum is not None
+                and input_mv is not None
+                and float(input_mv) < float(minimum)
+            ):
+                failed.append("min_input_voltage_mv")
+        except (TypeError, ValueError):
+            pass
+        if observation.get("fault_active") is True:
+            failed.append("fault_active")
+        if observation.get("mining_paused") is True:
+            failed.append("mining_paused")
+        return failed
+
+    for row in rows:
+        event_type = str(row.get("event") or "")
+        payload = row.get("payload") or {}
+        if event_type == "timing_margin_probe_requested":
+            point = _point(payload.get("point"))
+            if point is not None:
+                active_probe = {
+                    "point": point,
+                    "started_sequence": row.get("sequence"),
+                    "windows": 0,
+                    "settling_windows": 0,
+                    "qualification_windows": 0,
+                    "soft_slope_only_windows": 0,
+                    "hard_safety_windows": 0,
+                }
+                voltage_probes.append(active_probe)
+        elif event_type == "window_completed":
+            window_count += 1
+            observation = payload.get("observation") or {}
+            point = _point(observation.get("point"))
+            failed = hard_violation(observation)
+            if failed:
+                hard_safety_violations.append(
+                    {
+                        "sequence": row.get("sequence"),
+                        "point": point,
+                        "failed": failed,
+                    }
+                )
+            if active_probe is not None and point == active_probe["point"]:
+                active_probe["windows"] += 1
+                if active_probe["windows"] <= settling_windows:
+                    active_probe["settling_windows"] += 1
+                    if failed:
+                        active_probe["hard_safety_windows"] += 1
+                    else:
+                        try:
+                            asic_slope = float(
+                                observation.get(
+                                    "asic_temp_slope_c_per_min"
+                                )
+                            )
+                        except (TypeError, ValueError):
+                            asic_slope = 0.0
+                        try:
+                            vr_slope = float(
+                                observation.get(
+                                    "vr_temp_slope_c_per_min"
+                                )
+                            )
+                        except (TypeError, ValueError):
+                            vr_slope = 0.0
+                        if asic_slope > 0.05 or vr_slope > 0.05:
+                            active_probe["soft_slope_only_windows"] += 1
+                            soft_slope_only_windows += 1
+                else:
+                    active_probe["qualification_windows"] += 1
+        elif event_type == "decision" and payload.get("changed"):
+            source = _point(payload.get("from"))
+            target = _point(payload.get("to"))
+            if source is None or target is None:
+                continue
+            transition = {
+                "sequence": row.get("sequence"),
+                "from": source,
+                "to": target,
+                "reason": str(payload.get("reason") or ""),
+            }
+            transitions.append(transition)
+            if active_probe is not None and target != active_probe["point"]:
+                active_probe = None
+            if source[0] <= target[0]:
+                continue
+            edge = (target, source)
+            rollback_counts[edge] += 1
+            below_desired = bool(
+                desired_min_frequency_mhz is None
+                or target[0] < int(desired_min_frequency_mhz)
+            )
+            if (
+                below_desired
+                and rollback_counts[edge] >= bridge_handoff_failures
+                and edge not in locked_edges
+            ):
+                locked_edges.add(edge)
+                handoffs.append(
+                    {
+                        "sequence": row.get("sequence"),
+                        "champion": {
+                            "frequency_mhz": target[0],
+                            "voltage_mv": target[1],
+                        },
+                        "blocked_candidate": {
+                            "frequency_mhz": source[0],
+                            "voltage_mv": source[1],
+                        },
+                        "failures": rollback_counts[edge],
+                        "reason": (
+                            "repeated bridge rollback reached the configured "
+                            "reachable-frontier handoff threshold"
+                        ),
+                    }
+                )
+
+    avoidable_retries = 0
+    for edge, count in rollback_counts.items():
+        avoidable_retries += max(0, count - bridge_handoff_failures)
+    return {
+        "window_count": window_count,
+        "setting_changes": len(transitions),
+        "bridge_rollback_counts": [
+            {
+                "champion": {
+                    "frequency_mhz": edge[0][0],
+                    "voltage_mv": edge[0][1],
+                },
+                "blocked_candidate": {
+                    "frequency_mhz": edge[1][0],
+                    "voltage_mv": edge[1][1],
+                },
+                "rollbacks": count,
+            }
+            for edge, count in sorted(rollback_counts.items())
+        ],
+        "frontier_handoffs": handoffs,
+        "avoidable_retries_after_handoff": avoidable_retries,
+        "voltage_probes": voltage_probes,
+        "settling_windows_rescued_from_soft_slope_rejection": (
+            soft_slope_only_windows
+        ),
+        "hard_safety_violations": hard_safety_violations,
+        "policy_invariants": {
+            "frontier_handoff_available": bool(handoffs),
+            "hard_safety_preserved_during_settling": not bool(
+                hard_safety_violations
+            ),
+            "no_device_io_performed": True,
+        },
+    }
+
+
 def discover_parts(value: str) -> List[str]:
     path = Path(value)
     if path.is_dir():
@@ -155,12 +379,28 @@ def main(argv=None) -> int:
         "path",
         help="Event directory, JSONL file, or quoted wildcard for one session's parts.",
     )
+    parser.add_argument(
+        "--policy-replay",
+        action="store_true",
+        help="Add deterministic reachable-frontier and settling-policy analysis.",
+    )
+    parser.add_argument("--desired-min-frequency", type=int, default=None)
+    parser.add_argument("--handoff-failures", type=int, default=2)
+    parser.add_argument("--settling-windows", type=int, default=2)
     args = parser.parse_args(argv)
     paths = discover_parts(args.path)
     if not paths:
         parser.error("no event JSONL files matched")
     try:
-        report = audit_events(load_events(paths))
+        events = load_events(paths)
+        report = audit_events(events)
+        if args.policy_replay:
+            report["policy_replay"] = replay_policy(
+                events,
+                desired_min_frequency_mhz=args.desired_min_frequency,
+                bridge_handoff_failures=args.handoff_failures,
+                settling_windows=args.settling_windows,
+            )
     except (OSError, ValueError) as error:
         print(json.dumps({"valid": False, "errors": [str(error)]}, indent=2))
         return 2

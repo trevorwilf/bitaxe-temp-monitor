@@ -21,9 +21,13 @@ def observation(
     domain_ratio=0.0,
     collapsed=(3,),
     fan=70.0,
+    fan_rpm=7000.0,
+    fan_auto=True,
     power=29.0,
     temp=53.0,
     vr_temp=65.0,
+    temp_slope=0.0,
+    vr_slope=0.0,
     input_mv=5190.0,
     outdoor=23.0,
 ):
@@ -45,12 +49,13 @@ def observation(
         joules_per_th=power * 1000.0 / hashrate,
         asic_temp_c=temp,
         vr_temp_c=vr_temp,
-        asic_temp_slope_c_per_min=0.0,
-        vr_temp_slope_c_per_min=0.0,
+        asic_temp_slope_c_per_min=temp_slope,
+        vr_temp_slope_c_per_min=vr_slope,
         power_slope_w_per_min=0.0,
         min_input_voltage_mv=input_mv,
         fan_speed_pct=fan,
-        fan_rpm=7000.0,
+        fan_rpm=fan_rpm,
+        fan_auto=fan_auto,
         domain_spread_ratio=spread,
         domain_hashrates_ghs=(450.0, 450.0, 450.0, 0.0)
         if collapsed
@@ -93,6 +98,234 @@ def controller(policy=None, store_path="", device_context=None):
 
 
 class TimingMarginDiagnosisTests(unittest.TestCase):
+    def test_voltage_probe_settles_before_strict_multi_window_thermal_gate(self):
+        policy = TimingMarginPolicy(
+            settling_windows=2,
+            confirmation_windows=1,
+            aba_verification_enabled=False,
+        )
+        tuner = controller(policy)
+        probe = tuner.observe(
+            observation(),
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME,
+        )
+        self.assertEqual(probe.point, OperatingPoint(895, 1180))
+
+        candidate = dict(
+            voltage=1180,
+            actual_voltage=1172,
+            hashrate=1750.0,
+            error=0.1,
+            domain_ratio=0.94,
+            collapsed=(),
+            fan=96.0,
+        )
+        first = tuner.observe(
+            observation(**candidate, temp=54.0, temp_slope=0.4),
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME + 180.0,
+        )
+        second = tuner.observe(
+            observation(**candidate, temp=54.5, temp_slope=0.3),
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME + 360.0,
+        )
+        regression_warmup = tuner.observe(
+            observation(**candidate, temp=54.8, temp_slope=0.2),
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME + 540.0,
+        )
+        qualified = tuner.observe(
+            observation(**candidate, temp=54.8, temp_slope=0.0),
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME + 720.0,
+        )
+
+        self.assertEqual(first.action, "hold")
+        self.assertEqual(second.action, "hold")
+        self.assertEqual(regression_warmup.action, "hold")
+        self.assertEqual(qualified.action, "qualified")
+        floor = tuner.status()["learned_voltage_floors"][0]
+        self.assertEqual(floor["voltage_mv"], 1180)
+        self.assertGreaterEqual(len(floor["thermal_history"]), 2)
+
+    def test_settling_never_suppresses_hard_temperature_headroom_gate(self):
+        tuner = controller(
+            TimingMarginPolicy(
+                settling_windows=2,
+                confirmation_windows=1,
+            )
+        )
+        tuner.observe(
+            observation(fan=96.0),
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME,
+        )
+
+        decision = tuner.observe(
+            observation(
+                voltage=1180,
+                actual_voltage=1172,
+                hashrate=1750.0,
+                error=0.1,
+                domain_ratio=0.94,
+                collapsed=(),
+                fan=96.0,
+                temp=60.0,
+                temp_slope=0.1,
+            ),
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME + 180.0,
+        )
+
+        self.assertEqual(decision.action, "rollback_derate")
+        self.assertIn("ASIC requires 6.0C headroom", decision.reason)
+
+    def test_timing_floor_requires_a_b_a_return_and_candidate_restore(self):
+        tuner = controller(
+            TimingMarginPolicy(
+                settling_windows=0,
+                confirmation_windows=1,
+                aba_verification_enabled=True,
+            )
+        )
+        tuner.observe(
+            observation(),
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME,
+        )
+        repaired = observation(
+            voltage=1180,
+            actual_voltage=1172,
+            hashrate=1750.0,
+            error=0.1,
+            domain_ratio=0.94,
+            collapsed=(),
+        )
+
+        return_to_a = tuner.observe(
+            repaired,
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME + 180.0,
+        )
+        self.assertEqual(return_to_a.action, "return_to_baseline")
+        self.assertEqual(return_to_a.point, OperatingPoint(895, 1175))
+
+        restore_b = tuner.observe(
+            observation(),
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME + 360.0,
+        )
+        self.assertEqual(restore_b.action, "restore_candidate")
+        self.assertEqual(restore_b.point, OperatingPoint(895, 1180))
+
+        qualified = tuner.observe(
+            repaired,
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME + 540.0,
+        )
+        self.assertEqual(qualified.action, "qualified")
+        self.assertTrue(
+            tuner.status()["learned_voltage_floors"][0]["aba_verified"]
+        )
+
+    def test_a_b_a_rejects_candidate_when_original_symptom_does_not_return(self):
+        tuner = controller(
+            TimingMarginPolicy(
+                settling_windows=0,
+                confirmation_windows=1,
+                aba_verification_enabled=True,
+            )
+        )
+        tuner.observe(
+            observation(),
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME,
+        )
+        repaired = observation(
+            voltage=1180,
+            actual_voltage=1172,
+            hashrate=1750.0,
+            error=0.1,
+            domain_ratio=0.94,
+            collapsed=(),
+        )
+        tuner.observe(
+            repaired,
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME + 180.0,
+        )
+
+        inconclusive = tuner.observe(
+            observation(
+                hashrate=1750.0,
+                error=0.1,
+                domain_ratio=0.94,
+                collapsed=(),
+            ),
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME + 360.0,
+        )
+
+        self.assertEqual(inconclusive.action, "aba_inconclusive")
+        self.assertEqual(tuner.status()["learned_voltage_floors"], [])
+        self.assertIn("did not reproduce", inconclusive.reason)
+
+    def test_rejected_pair_uses_exponential_cooldown_and_frontier_handoff(self):
+        policy = TimingMarginPolicy(
+            retry_cooldown_seconds=3600,
+            retry_max_cooldown_seconds=86400,
+            retry_backoff_multiplier=4.0,
+            bridge_handoff_failures=2,
+        )
+        tuner = controller(policy)
+        blocked = OperatingPoint(940, 1200)
+        live = observation(
+            frequency=935,
+            voltage=1200,
+            actual_voltage=1193,
+            hashrate=1840,
+            expected=1907,
+            error=0.5,
+            domain_ratio=0.95,
+            collapsed=(),
+        )
+        tuner._reject(blocked, live, "first", BASE_TIME)
+        first = dict(tuner.rejected_pairs["940:1200"])
+        tuner._reject(blocked, live, "second", BASE_TIME + 10)
+        second = dict(tuner.rejected_pairs["940:1200"])
+
+        self.assertEqual(first["cooldown_seconds"], 3600)
+        self.assertEqual(second["cooldown_seconds"], 14400)
+        frontier = tuner.lock_bridge_frontier(
+            live.point,
+            blocked,
+            live,
+            "repeated failure",
+            now=BASE_TIME + 10,
+        )
+        self.assertIsNotNone(frontier)
+        self.assertEqual(frontier["failures"], 2)
+        self.assertEqual(
+            tuner.active_bridge_frontier(live)["champion"],
+            live.point.as_dict(),
+        )
+
     def test_firmware_context_change_isolates_persisted_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "timing.json")
@@ -145,10 +378,64 @@ class TimingMarginDiagnosisTests(unittest.TestCase):
             self.assertIsNone(restored.status()["persistence_warning"])
             with open(path, "r", encoding="utf-8") as handle:
                 rebound = json.load(handle)
-            self.assertEqual(rebound["version"], 3)
+            self.assertEqual(rebound["version"], 5)
             self.assertEqual(
                 rebound["device_context"]["fingerprint"],
                 "verified-firmware",
+            )
+
+    def test_pre_settling_rejections_cannot_lock_new_policy_frontier(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "timing.json")
+            original = controller(store_path=path)
+            original.observe(
+                observation(),
+                active_mode=True,
+                can_adjust=True,
+                now=BASE_TIME,
+            )
+            original.observe(
+                observation(
+                    voltage=1180,
+                    actual_voltage=1172,
+                    temp_slope=0.3,
+                ),
+                active_mode=True,
+                can_adjust=True,
+                now=BASE_TIME + 180.0,
+            )
+            with open(path, "r", encoding="utf-8") as handle:
+                legacy = json.load(handle)
+            legacy["version"] = 4
+            for rejected in legacy["rejected_pairs"].values():
+                rejected.pop("rejection_policy_version", None)
+            legacy["bridge_frontier"] = {
+                "champion": {
+                    "frequency_mhz": 890,
+                    "voltage_mv": 1175,
+                },
+                "blocked_candidate": {
+                    "frequency_mhz": 895,
+                    "voltage_mv": 1175,
+                },
+                "failures": 3,
+            }
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(legacy, handle)
+
+            restored = controller(store_path=path)
+
+            self.assertEqual(restored.status()["rejected_pairs"], [])
+            self.assertIsNone(restored.status()["bridge_frontier"])
+            with open(path, "r", encoding="utf-8") as handle:
+                migrated = json.load(handle)
+            self.assertEqual(migrated["version"], 5)
+            self.assertTrue(
+                all(
+                    item["failures"] == 0
+                    and item["superseded_failures"] >= 1
+                    for item in migrated["rejected_pairs"].values()
+                )
             )
 
     def test_near_zero_domain_justifies_same_frequency_voltage_probe(self):
@@ -185,14 +472,14 @@ class TimingMarginDiagnosisTests(unittest.TestCase):
     def test_voltage_is_never_added_without_independent_headroom(self):
         tuner = controller()
         decision = tuner.observe(
-            observation(fan=96.0),
+            observation(fan=96.0, temp=60.0),
             active_mode=True,
             can_adjust=True,
             now=BASE_TIME,
         )
         self.assertEqual(decision.action, "frequency_derate")
         self.assertEqual(decision.point, OperatingPoint(890, 1175))
-        self.assertIn("fan must remain below", decision.reason)
+        self.assertIn("ASIC requires 6.0C headroom", decision.reason)
         rejected_points = {
             (
                 item["point"]["frequency_mhz"],
@@ -201,6 +488,64 @@ class TimingMarginDiagnosisTests(unittest.TestCase):
             for item in tuner.status()["rejected_pairs"]
         }
         self.assertIn((895, 1175), rejected_points)
+
+    def test_high_fan_duty_uses_small_probe_when_direct_headroom_is_healthy(self):
+        policy = TimingMarginPolicy(
+            voltage_step_mv=20,
+            cooling_pressure_voltage_step_mv=5,
+        )
+        tuner = controller(policy)
+
+        decision = tuner.observe(
+            observation(fan=96.0),
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME,
+        )
+
+        self.assertEqual(decision.action, "voltage_probe")
+        self.assertEqual(decision.point, OperatingPoint(895, 1180))
+        pressure = decision.details["voltage_safety"]["cooling_pressure"]
+        self.assertTrue(pressure["active"])
+        self.assertEqual(pressure["voltage_step_mv"], 5)
+
+    def test_high_fan_duty_requires_healthy_tachometer(self):
+        tuner = controller()
+        decision = tuner.observe(
+            observation(fan=99.0, fan_rpm=0.0),
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME,
+        )
+
+        self.assertEqual(decision.action, "frequency_derate")
+        self.assertIn("healthy fan tachometer", decision.reason)
+
+    def test_cooling_pressure_power_gate_is_95_percent_of_hard_limit(self):
+        tuner = controller()
+        allowed = tuner.observe(
+            observation(fan=96.0, power=41.7),
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME,
+        )
+        self.assertEqual(allowed.action, "voltage_probe")
+        self.assertEqual(
+            allowed.details["voltage_safety"]["effective_limits"][
+                "max_power_fraction"
+            ],
+            0.95,
+        )
+
+        blocked_tuner = controller()
+        blocked = blocked_tuner.observe(
+            observation(fan=96.0, power=41.9),
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME,
+        )
+        self.assertEqual(blocked.action, "frequency_derate")
+        self.assertIn("95% of limit", blocked.reason)
 
     def test_probe_that_loses_headroom_cools_down_origin_and_target(self):
         tuner = controller()
@@ -217,6 +562,7 @@ class TimingMarginDiagnosisTests(unittest.TestCase):
                 voltage=1180,
                 actual_voltage=1172,
                 fan=99.0,
+                temp=60.0,
             ),
             active_mode=True,
             can_adjust=True,
@@ -251,6 +597,7 @@ class TimingMarginDiagnosisTests(unittest.TestCase):
                     voltage=1180,
                     actual_voltage=1172,
                     fan=99.0,
+                    temp=60.0,
                 ),
                 active_mode=True,
                 can_adjust=True,
@@ -321,6 +668,48 @@ class TimingMarginDiagnosisTests(unittest.TestCase):
         self.assertEqual(
             tuner.status()["learned_voltage_floors"][0]["voltage_mv"], 1180
         )
+
+    def test_cooling_pressure_adds_a_probe_confirmation_window(self):
+        tuner = controller()
+        first = tuner.observe(
+            observation(fan=96.0),
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME,
+        )
+        self.assertEqual(first.point, OperatingPoint(895, 1180))
+
+        repaired = observation(
+            voltage=1180,
+            actual_voltage=1172,
+            hashrate=1750.0,
+            error=0.1,
+            domain_ratio=0.94,
+            collapsed=(),
+            fan=96.0,
+        )
+        first_confirmation = tuner.observe(
+            repaired,
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME + 200.0,
+        )
+        second_confirmation = tuner.observe(
+            repaired,
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME + 400.0,
+        )
+        qualified = tuner.observe(
+            repaired,
+            active_mode=True,
+            can_adjust=True,
+            now=BASE_TIME + 600.0,
+        )
+
+        self.assertEqual(first_confirmation.action, "hold")
+        self.assertEqual(second_confirmation.action, "hold")
+        self.assertEqual(qualified.action, "qualified")
 
     def test_requested_voltage_must_change_actual_vcore_before_qualification(self):
         policy = TimingMarginPolicy(
@@ -510,6 +899,45 @@ class TimingMarginDiagnosisTests(unittest.TestCase):
             self.assertTrue(review["allowed"])
             self.assertTrue(review["redirected"])
             self.assertEqual(review["point"], OperatingPoint(890, 1180))
+
+    def test_live_high_fan_point_incrementally_prepares_learned_floor(self):
+        tuner = controller()
+        tuner.learned_floors["885"] = {
+            "frequency_mhz": 885,
+            "voltage_mv": 1190,
+            "qualified_at_epoch": BASE_TIME - 100.0,
+            "expires_at_epoch": BASE_TIME + 3600.0,
+        }
+        live = observation(
+            frequency=880,
+            voltage=1175,
+            actual_voltage=1167,
+            hashrate=1770.87,
+            expected=1819.0,
+            error=0.35,
+            domain_ratio=0.949,
+            collapsed=(),
+            fan=99.645,
+            fan_rpm=11000.0,
+            power=29.014,
+            temp=57.691,
+            vr_temp=69.0,
+            temp_slope=-0.004757,
+            vr_slope=0.0,
+            outdoor=28.6,
+        )
+
+        review = tuner.review_candidate(
+            live,
+            OperatingPoint(885, 1175),
+            now=BASE_TIME,
+        )
+
+        self.assertTrue(review["allowed"])
+        self.assertTrue(review["redirected"])
+        self.assertEqual(review["point"], OperatingPoint(880, 1180))
+        self.assertTrue(review["safety"]["cooling_pressure"]["active"])
+        self.assertTrue(review["safety"]["eligible"])
 
     def test_failed_pair_cooldown_prevents_the_old_frequency_oscillation(self):
         policy = TimingMarginPolicy(

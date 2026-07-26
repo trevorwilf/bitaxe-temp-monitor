@@ -28,6 +28,9 @@ def observation(
     actual_voltage=None,
     temp_slope=0.0,
     vr_slope=0.0,
+    temp=55.0,
+    vr_temp=70.0,
+    fan_rpm=7000.0,
 ):
     if efficiency is None:
         efficiency = power * 1000.0 / hashrate
@@ -49,13 +52,13 @@ def observation(
         error_pct=error,
         power_w=power,
         joules_per_th=efficiency,
-        asic_temp_c=55.0,
-        vr_temp_c=70.0,
+        asic_temp_c=temp,
+        vr_temp_c=vr_temp,
         asic_temp_slope_c_per_min=temp_slope,
         vr_temp_slope_c_per_min=vr_slope,
         min_input_voltage_mv=5000.0,
         fan_speed_pct=fan,
-        fan_rpm=7000.0,
+        fan_rpm=fan_rpm,
         domain_spread_ratio=0.05,
     )
 
@@ -97,6 +100,148 @@ def controller(
 
 
 class FrontierSearchTests(unittest.TestCase):
+    def test_reachable_frontier_below_desired_minimum_enters_hardened_soak(self):
+        policy = OptimizerPolicy(
+            min_frequency_step_mhz=5,
+            coarse_frequency_step_mhz=25,
+            voltage_step_mv=5,
+            challenger_confirmations=1,
+            qualification_windows=1,
+            efficiency_enabled=True,
+            maximum_soak_enabled=True,
+            maximum_soak_require_restart_qualification=True,
+        )
+        tune = HypertuneController(
+            policy,
+            min_frequency=1000,
+            max_frequency=1200,
+            min_voltage=1175,
+            max_voltage=1340,
+            max_temperature=65,
+            max_power=44,
+            max_vr_temperature=89,
+            max_error_pct=1.0,
+            initial_point=OperatingPoint(935, 1200),
+        )
+        live = observation(
+            OperatingPoint(935, 1200),
+            1840,
+            error=0.5,
+            power=31,
+            temp=55,
+            vr_temp=69,
+        )
+
+        adopted = tune.adopt_reachable_frontier(
+            live,
+            blocked_candidate=OperatingPoint(940, 1200),
+            reason="two bounded failures",
+            failure_count=2,
+        )
+
+        self.assertEqual(tune.phase, TunePhase.MAX_CONFIRM)
+        self.assertIn("below the desired search range", adopted.reason)
+        qualified = tune.observe(live, can_optimize=True)
+        self.assertEqual(tune.phase, TunePhase.MAXIMUM_SOAK)
+        self.assertEqual(tune.maximum_champion, OperatingPoint(935, 1200))
+        self.assertIn("parking", qualified.reason)
+
+        released = tune.release_maximum_soak(
+            "restart-qualified hardened profile"
+        )
+        self.assertEqual(tune.phase, TunePhase.EFFICIENCY)
+        self.assertIn("non-inferiority floor", released.reason)
+
+    def test_durable_maximum_resumes_hardening_after_controller_restart(self):
+        policy = OptimizerPolicy(
+            qualification_windows=2,
+            efficiency_enabled=True,
+            maximum_soak_enabled=True,
+            maximum_soak_require_restart_qualification=True,
+        )
+        point = OperatingPoint(940, 1205)
+        tune = HypertuneController(
+            policy,
+            min_frequency=900,
+            max_frequency=1200,
+            min_voltage=1175,
+            max_voltage=1340,
+            max_temperature=65,
+            max_power=44,
+            max_vr_temperature=89,
+            max_error_pct=1.0,
+            initial_point=point,
+        )
+        live = observation(point, 1900, power=32, temp=54, vr_temp=68)
+
+        resumed = tune.resume_hardened_maximum(
+            live,
+            reason="current durable maximum qualification",
+        )
+
+        self.assertEqual(tune.phase, TunePhase.MAXIMUM_SOAK)
+        self.assertEqual(tune.maximum_champion, point)
+        self.assertEqual(tune.champion, point)
+        self.assertGreater(tune.hashrate_floor_ghs, 0)
+        self.assertIn("controller restart", resumed.reason)
+
+    def test_cooling_pressure_power_gate_uses_ninety_five_percent(self):
+        tune = controller()
+        point = OperatingPoint(1000, 1200)
+
+        below_boundary = tune.preflight(
+            observation(point, 2000, fan=96.0, power=47.4)
+        )
+        above_boundary = tune.preflight(
+            observation(point, 2000, fan=96.0, power=47.6)
+        )
+
+        self.assertTrue(below_boundary["eligible"])
+        self.assertEqual(
+            below_boundary["effective_limits"]["max_power_fraction"],
+            0.95,
+        )
+        self.assertFalse(above_boundary["eligible"])
+        self.assertIn("power_guardband", above_boundary["failed_gates"])
+
+    def test_cooling_pressure_clamps_frequency_step_and_adds_confirmation(self):
+        tune = controller(coarse=20, confirmations=1)
+        champion = OperatingPoint(1000, 1200)
+        challenger = OperatingPoint(1005, 1200)
+
+        first = tune.observe(
+            observation(champion, 2000, fan=96.0),
+            can_optimize=True,
+        )
+        self.assertEqual(first.point, challenger)
+        self.assertEqual(
+            first.details["cooling_pressure"]["frequency_step_mhz"],
+            5,
+        )
+
+        tune.observe(
+            observation(challenger, 2025, fan=96.0),
+            can_optimize=True,
+        )
+        repeat = tune.observe(
+            observation(champion, 2000, fan=96.0),
+            can_optimize=True,
+        )
+        self.assertEqual(repeat.point, challenger)
+        self.assertEqual(tune.champion, champion)
+        self.assertEqual(tune.pending_required_wins, 2)
+
+        tune.observe(
+            observation(challenger, 2026, fan=96.0),
+            can_optimize=True,
+        )
+        promoted = tune.observe(
+            observation(champion, 2001, fan=96.0),
+            can_optimize=True,
+        )
+        self.assertEqual(promoted.point, challenger)
+        self.assertEqual(tune.champion, challenger)
+
     def test_positive_frequency_challenger_is_promoted_after_aba(self):
         tune = controller(coarse=10)
         champion = OperatingPoint(1000, 1200)
@@ -343,7 +488,7 @@ class VoltageAndEfficiencyTests(unittest.TestCase):
             )
         return decision
 
-    def test_voltage_probe_requires_diagnosis_and_cooling_reserve(self):
+    def test_voltage_probe_requires_diagnosis_and_direct_cooling_headroom(self):
         tune = controller(coarse=5, qualification=1)
         champion = OperatingPoint(1000, 1200)
 
@@ -355,8 +500,28 @@ class VoltageAndEfficiencyTests(unittest.TestCase):
         decision = self._bracket_frequency(
             saturated, champion, error=0.1, fan=100
         )
-        self.assertIsNone(decision.point)
-        self.assertEqual(saturated.phase, TunePhase.MAX_CONFIRM)
+        self.assertEqual(decision.point, OperatingPoint(1000, 1205))
+        self.assertTrue(
+            decision.details["cooling_pressure"]["active"]
+        )
+
+        rising = controller(coarse=5, qualification=1, efficiency=False)
+        first = rising.observe(
+            observation(champion, 2000, error=0.1, fan=100),
+            can_optimize=True,
+        )
+        self.assertEqual(first.point, OperatingPoint(1005, 1200))
+        rollback = rising.observe(
+            observation(
+                first.point,
+                1980,
+                error=0.3,
+                fan=100,
+                temp_slope=0.10,
+            ),
+            can_optimize=True,
+        )
+        self.assertEqual(rollback.point, champion)
 
         fan_unknown = controller(coarse=5, qualification=1, efficiency=False)
         decision = self._bracket_frequency(
@@ -461,7 +626,7 @@ class VoltageAndEfficiencyTests(unittest.TestCase):
             can_optimize=True,
         )
         self.assertIsNone(decision.point)
-        self.assertIn("still rising", decision.reason)
+        self.assertIn("temperature trend", decision.reason)
 
     def test_missing_critical_telemetry_fails_closed(self):
         tune = controller()

@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -141,6 +141,11 @@ class RunLogger:
         incident_buffer_seconds: int = 1200,
         sample_interval_seconds: float = 5.0,
         capture_samples: bool = False,
+        incident_coalescing_enabled: bool = True,
+        incident_coalesce_seconds: int = 3600,
+        incident_repeat_snapshot_every: int = 12,
+        daily_summary_enabled: bool = True,
+        daily_summary_interval_seconds: int = 300,
         base_dir: Optional[str] = None,
         session_payload: Optional[dict] = None,
         private_values: Optional[list] = None,
@@ -172,6 +177,21 @@ class RunLogger:
         self._closed = False
         self._enabled = True
         self._capture_samples = bool(capture_samples or self.mode in {"observe", "commission"})
+        self._incident_coalescing_enabled = bool(incident_coalescing_enabled)
+        self._incident_coalesce_seconds = max(
+            0, int(incident_coalesce_seconds)
+        )
+        self._incident_repeat_snapshot_every = max(
+            1, int(incident_repeat_snapshot_every)
+        )
+        self._incident_signatures: Dict[str, dict] = {}
+        self._daily_summary_enabled = bool(daily_summary_enabled)
+        self._daily_summary_interval_seconds = max(
+            30, int(daily_summary_interval_seconds)
+        )
+        self._daily_summary_lock = threading.Lock()
+        self._daily_summaries: Dict[str, dict] = {}
+        self._last_daily_summary_enqueue = 0.0
         self._rotate_bytes = max(1024, int(float(rotate_mb) * 1024 * 1024))
         self._retention_days = max(1, int(retention_days))
         ring_size = max(
@@ -186,6 +206,7 @@ class RunLogger:
             "dropped": 0,
             "failures": 0,
             "incidents": 0,
+            "incidents_coalesced": 0,
         }
         self._health_lock = threading.Lock()
         self._last_error: Optional[str] = None
@@ -198,6 +219,7 @@ class RunLogger:
             "events": root / "events",
             "samples": root / "samples",
             "incidents": root / "incidents",
+            "summaries": root / "summaries",
         }
         self._manifest_path = self._directories["sessions"] / f"session-{self.session_id}.json"
         stem = f"{self.miner_key}-{self.session_id}"
@@ -274,7 +296,11 @@ class RunLogger:
             "request_id": request_id,
             "payload": self._sanitize(payload or {}),
         }
-        return event_id if self._enqueue(("events", event), critical=critical) else None
+        enqueued = self._enqueue(("events", event), critical=critical)
+        if enqueued:
+            self._record_daily_event(event)
+            self._maybe_queue_daily_summary()
+        return event_id if enqueued else None
 
     def record_sample(self, telemetry: dict, *, pending_request_id: Optional[str] = None) -> None:
         sample = {
@@ -304,7 +330,89 @@ class RunLogger:
             )
         )
 
-    def dump_incident(self, kind: str, context: Optional[dict] = None) -> Optional[str]:
+    @staticmethod
+    def _normalized_incident_reason(value: Any) -> str:
+        text = str(value or "").lower()
+        text = re.sub(r"\b\d+(?:\.\d+)?\b", "#", text)
+        return re.sub(r"\s+", " ", text).strip()[:500]
+
+    def _incident_signature(self, kind: str, context: dict) -> str:
+        compact = {
+            "kind": str(kind),
+            "from": context.get("from"),
+            "to": context.get("to"),
+            "reason": self._normalized_incident_reason(
+                context.get("reason")
+            ),
+        }
+        return hashlib.sha256(
+            json.dumps(
+                compact, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+        ).hexdigest()[:20]
+
+    def dump_incident(
+        self,
+        kind: str,
+        context: Optional[dict] = None,
+        *,
+        severity: str = "diagnostic",
+    ) -> Optional[str]:
+        safe_context = self._sanitize(context or {})
+        signature = self._incident_signature(str(kind), safe_context)
+        now = time.time()
+        critical_kinds = {
+            "regulator_off",
+            "device_identity_lost",
+            "crash",
+            "recovery_failed",
+            "hard_temperature",
+            "hard_power",
+        }
+        critical = str(severity).lower() in {
+            "critical",
+            "crash",
+            "safety",
+        } or str(kind) in critical_kinds
+        prior = self._incident_signatures.get(signature)
+        occurrence = int((prior or {}).get("count", 0)) + 1
+        if (
+            self._incident_coalescing_enabled
+            and not critical
+            and prior is not None
+            and now - float(prior.get("last_snapshot_epoch") or 0.0)
+            < self._incident_coalesce_seconds
+        ):
+            prior["count"] = occurrence
+            prior["last_seen_epoch"] = now
+            prior["suppressed"] = int(prior.get("suppressed", 0)) + 1
+            self._incident_signatures[signature] = prior
+            if (
+                prior["count"] % self._incident_repeat_snapshot_every
+                != 0
+            ):
+                with self._health_lock:
+                    self._counts["incidents_coalesced"] += 1
+                self.emit(
+                    "incident_coalesced",
+                    {
+                        "kind": str(kind),
+                        "signature": signature,
+                        "occurrence": prior["count"],
+                        "suppressed_since_snapshot": prior["suppressed"],
+                        "severity": str(severity),
+                    },
+                )
+                return None
+        self._incident_signatures[signature] = {
+            "count": occurrence,
+            "first_seen_epoch": float(
+                (prior or {}).get("first_seen_epoch") or now
+            ),
+            "last_seen_epoch": now,
+            "last_snapshot_epoch": now,
+            "suppressed": 0,
+        }
         incident_id = self.new_id("incident")
         incident = {
             "schema_version": SCHEMA_VERSION,
@@ -314,15 +422,245 @@ class RunLogger:
             "miner_key": self.miner_key,
             "mode": self.mode,
             "kind": str(kind),
-            "context": self._sanitize(context or {}),
+            "severity": str(severity),
+            "signature": signature,
+            "occurrence": self._incident_signatures[signature]["count"],
+            "context": safe_context,
             "samples": list(self._incident_ring),
         }
         if self._enqueue(("incident", incident)):
             with self._health_lock:
                 self._counts["incidents"] += 1
-            self.emit("incident_snapshot_requested", {"incident_id": incident_id, "kind": kind})
+            self.emit(
+                "incident_snapshot_requested",
+                {
+                    "incident_id": incident_id,
+                    "kind": kind,
+                    "severity": severity,
+                    "signature": signature,
+                    "occurrence": incident["occurrence"],
+                },
+            )
             return incident_id
         return None
+
+    @staticmethod
+    def _numeric(value: Any) -> Optional[float]:
+        try:
+            result = float(value)
+        except (TypeError, ValueError):
+            return None
+        return result if math.isfinite(result) else None
+
+    def _record_daily_event(self, event: dict) -> None:
+        if not self._daily_summary_enabled:
+            return
+        day = str(event.get("timestamp_utc") or utc_now())[:10]
+        payload = event.get("payload") or {}
+        with self._daily_summary_lock:
+            if day not in self._daily_summaries:
+                self._daily_summaries[day] = self._load_daily_summary(
+                    day, event.get("timestamp_utc")
+                )
+            summary = self._daily_summaries[day]
+            session_ids = list(summary.get("session_ids") or [])
+            if self.session_id not in session_ids:
+                session_ids.append(self.session_id)
+            summary["session_ids"] = session_ids
+            summary["updated_at_utc"] = event.get("timestamp_utc")
+            counts = Counter(summary.get("event_counts") or {})
+            counts[str(event.get("event") or "unknown")] += 1
+            summary["event_counts"] = dict(sorted(counts.items()))
+            event_type = str(event.get("event") or "")
+            if event_type == "decision" and payload.get("changed"):
+                summary["setting_changes"] += 1
+            if event_type == "incident_snapshot_requested":
+                summary["incidents"] += 1
+            if event_type == "incident_coalesced":
+                summary["incidents_coalesced"] += 1
+            if event_type != "window_completed":
+                return
+            observation = payload.get("observation") or {}
+            point = observation.get("point") or {}
+            try:
+                point_key = (
+                    f"{int(point['frequency_mhz'])}/"
+                    f"{int(point['voltage_mv'])}"
+                )
+            except (KeyError, TypeError, ValueError):
+                return
+            row = summary["points"].setdefault(
+                point_key,
+                {
+                    "windows": 0,
+                    "hashrate_ghs_sum": 0.0,
+                    "hashrate_ghs_min": None,
+                    "hashrate_ghs_max": None,
+                    "error_pct_sum": 0.0,
+                    "error_samples": 0,
+                    "power_w_sum": 0.0,
+                    "power_samples": 0,
+                    "asic_temp_c_max": None,
+                    "vr_temp_c_max": None,
+                    "outdoor_temperature_c_min": None,
+                    "outdoor_temperature_c_max": None,
+                },
+            )
+            row["windows"] += 1
+            metric_map = {
+                "hashrate": self._numeric(
+                    observation.get("median_hashrate_ghs")
+                ),
+                "error": self._numeric(observation.get("error_pct")),
+                "power": self._numeric(observation.get("power_w")),
+                "asic": self._numeric(observation.get("asic_temp_c")),
+                "vr": self._numeric(observation.get("vr_temp_c")),
+                "outdoor": self._numeric(
+                    observation.get("outdoor_temperature_c")
+                ),
+            }
+            if metric_map["hashrate"] is not None:
+                value = metric_map["hashrate"]
+                row["hashrate_ghs_sum"] += value
+                row["hashrate_ghs_min"] = (
+                    value
+                    if row["hashrate_ghs_min"] is None
+                    else min(row["hashrate_ghs_min"], value)
+                )
+                row["hashrate_ghs_max"] = (
+                    value
+                    if row["hashrate_ghs_max"] is None
+                    else max(row["hashrate_ghs_max"], value)
+                )
+            if metric_map["error"] is not None:
+                row["error_pct_sum"] += metric_map["error"]
+                row["error_samples"] += 1
+            if metric_map["power"] is not None:
+                row["power_w_sum"] += metric_map["power"]
+                row["power_samples"] += 1
+            for metric, destination in (
+                ("asic", "asic_temp_c_max"),
+                ("vr", "vr_temp_c_max"),
+            ):
+                value = metric_map[metric]
+                if value is not None:
+                    row[destination] = (
+                        value
+                        if row[destination] is None
+                        else max(row[destination], value)
+                    )
+            outdoor = metric_map["outdoor"]
+            if outdoor is not None:
+                row["outdoor_temperature_c_min"] = (
+                    outdoor
+                    if row["outdoor_temperature_c_min"] is None
+                    else min(row["outdoor_temperature_c_min"], outdoor)
+                )
+                row["outdoor_temperature_c_max"] = (
+                    outdoor
+                    if row["outdoor_temperature_c_max"] is None
+                    else max(row["outdoor_temperature_c_max"], outdoor)
+                )
+
+    def _load_daily_summary(
+        self, day: str, timestamp_utc: Optional[str]
+    ) -> dict:
+        """Load and normalize today's aggregate across controller sessions."""
+        default = {
+            "schema_version": SCHEMA_VERSION,
+            "date_utc": day,
+            "miner_key": self.miner_key,
+            "mode": self.mode,
+            "session_ids": [self.session_id],
+            "updated_at_utc": timestamp_utc,
+            "event_counts": {},
+            "setting_changes": 0,
+            "incidents": 0,
+            "incidents_coalesced": 0,
+            "points": {},
+        }
+        path = (
+            self._directories["summaries"]
+            / f"daily-{self.miner_key}-{day}.json"
+        )
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                stored = json.load(handle)
+            if (
+                not isinstance(stored, dict)
+                or stored.get("date_utc") != day
+                or stored.get("miner_key") != self.miner_key
+            ):
+                return default
+        except (OSError, ValueError, TypeError):
+            return default
+        result = {**default, **stored}
+        result["event_counts"] = dict(stored.get("event_counts") or {})
+        result["points"] = dict(stored.get("points") or {})
+        for row in result["points"].values():
+            windows = max(0, int(row.get("windows") or 0))
+            error_samples = max(0, int(row.get("error_samples") or 0))
+            power_samples = max(0, int(row.get("power_samples") or 0))
+            row.setdefault(
+                "hashrate_ghs_sum",
+                (self._numeric(row.get("hashrate_ghs_mean")) or 0.0)
+                * windows,
+            )
+            row.setdefault(
+                "error_pct_sum",
+                (self._numeric(row.get("error_pct_mean")) or 0.0)
+                * error_samples,
+            )
+            row.setdefault(
+                "power_w_sum",
+                (self._numeric(row.get("power_w_mean")) or 0.0)
+                * power_samples,
+            )
+        return result
+
+    def _daily_summary_payload(self, day: str) -> Optional[dict]:
+        with self._daily_summary_lock:
+            raw = self._daily_summaries.get(day)
+            if raw is None:
+                return None
+            result = json.loads(json.dumps(raw))
+        for row in result.get("points", {}).values():
+            windows = max(1, int(row.get("windows") or 0))
+            error_samples = max(0, int(row.get("error_samples") or 0))
+            power_samples = max(0, int(row.get("power_samples") or 0))
+            row["hashrate_ghs_mean"] = round(
+                float(row.pop("hashrate_ghs_sum", 0.0)) / windows, 6
+            )
+            error_sum = float(row.pop("error_pct_sum", 0.0))
+            power_sum = float(row.pop("power_w_sum", 0.0))
+            row["error_pct_mean"] = (
+                round(error_sum / error_samples, 6)
+                if error_samples
+                else None
+            )
+            row["power_w_mean"] = (
+                round(power_sum / power_samples, 6)
+                if power_samples
+                else None
+            )
+        return result
+
+    def _maybe_queue_daily_summary(self, *, force: bool = False) -> None:
+        if not self._daily_summary_enabled or self._closed:
+            return
+        now = time.monotonic()
+        if (
+            not force
+            and now - self._last_daily_summary_enqueue
+            < self._daily_summary_interval_seconds
+        ):
+            return
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        payload = self._daily_summary_payload(day)
+        if payload is not None and self._enqueue(
+            ("daily_summary", payload)
+        ):
+            self._last_daily_summary_enqueue = now
 
     def health(self) -> dict:
         with self._health_lock:
@@ -365,6 +703,7 @@ class RunLogger:
             {"reason": reason, **(final_payload or {})},
             critical=True,
         )
+        self._maybe_queue_daily_summary(force=True)
         self._closed = True
         try:
             # A short bounded wait gives the writer a chance to free one slot;
@@ -418,6 +757,12 @@ class RunLogger:
                 stream, record = item
                 if stream == "incident":
                     path = self._directories["incidents"] / f"incident-{record['incident_id']}.json"
+                    self._atomic_json(path, record)
+                elif stream == "daily_summary":
+                    path = (
+                        self._directories["summaries"]
+                        / f"daily-{self.miner_key}-{record['date_utc']}.json"
+                    )
                     self._atomic_json(path, record)
                 elif stream == "csv":
                     self._write_csv(record)
@@ -530,7 +875,13 @@ class RunLogger:
 
     def _prune_old_files(self) -> None:
         cutoff = datetime.now(timezone.utc) - timedelta(days=self._retention_days)
-        for category in ("sessions", "events", "samples", "incidents"):
+        for category in (
+            "sessions",
+            "events",
+            "samples",
+            "incidents",
+            "summaries",
+        ):
             directory = self._directories[category]
             for path in directory.iterdir():
                 if not path.is_file() or path == self._manifest_path:

@@ -17,11 +17,16 @@ def run_web_server(web_app):
 if __name__ == "__main__":
     # If the first argument is "headless", launch only the web UI
     if len(sys.argv) > 1 and sys.argv[1].lower() == "headless":
-        from headless import app as web_app, start_daily_reset_watcher
+        from headless import (
+            app as web_app,
+            start_daily_reset_watcher,
+            start_headless_autotune_supervisor,
+        )
 
         print(f"Starting Web UI in headless mode on http://{WEB_HOST}:{WEB_PORT} ...")
-        # No GUI in this mode, so the web process owns the daily-reset watcher.
+        # No GUI in this mode, so the web process owns its maintenance workers.
         start_daily_reset_watcher()
+        start_headless_autotune_supervisor()
         run_web_server(web_app)
     else:
         from gui import BitaxeAutotuningApp

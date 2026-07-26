@@ -997,6 +997,51 @@ remained running, structured logging reported zero drops/failures, and a 10-seco
 process sample used approximately 50 MB working memory and negligible aggregate CPU.
 No miner crash or restart was caused by this acceptance sequence.
 
+## Implementation update — adaptive cooling pressure
+
+The original policy treated fan duty as if it were an independent hardware safety
+measurement: a 90% fan command stopped the legacy bridge and a nearly 100% command
+blocked timing-margin VCORE work. That is too coarse for AxeOS. Its fan controller
+uses ASIC temperature as a PID input and fan duty as the PID output, with the
+configured target temperature as the setpoint. High duty therefore says the
+temperature controller is asking for substantial cooling; it does not say that the
+ASIC, voltage regulator, or power limit has already been reached.
+
+The replacement policy classifies fan duty at or above 90% as **cooling pressure**:
+
+- Upward frequency and VCORE requests are capped at 5 MHz and 5 mV respectively.
+- A winning A-B-A challenger, repaired timing-margin point, and final qualification
+  need one additional independent confirmation window.
+- Direct gates become stricter: at least 6 C ASIC and 10 C regulator headroom,
+  no more than +0.05 C/min ASIC or regulator temperature trend, no more than 95% of
+  the configured power limit, and a valid fan tachometer above 500 RPM.
+- Learned VCORE floors are prepared incrementally at the current frequency rather
+  than applied in one jump. A high-pressure timing-margin trial retains the smaller
+  step and extra confirmation requirement for its full sequence.
+- Fan duty alone no longer authorizes or prohibits a write. A rising temperature,
+  inadequate direct guardband, power pressure, missing slope, or stalled fan still
+  blocks exploration and preserves normal rollback/recovery authority.
+
+This allows the garage miner to continue searching when it is stable around the
+53 C AxeOS target with a high fan command, while making each experiment smaller and
+more expensive in evidence. The controls are global defaults and remain eligible for
+per-device policy overrides, so another Bitaxe can use a different threshold, steps,
+guardbands, or confirmation burden without sharing this unit's learned state.
+
+The policy is grounded in the official AxeOS fan-controller implementation and the
+Bitaxe Gamma hardware guidance:
+
+- [AxeOS fan controller task](https://github.com/bitaxeorg/ESP-Miner/blob/master/main/tasks/fan_controller_task.c)
+- [Bitaxe Gamma hardware repository](https://github.com/bitaxeorg/bitaxeGamma)
+
+The 95% power gate is an upward-exploration ceiling, not the hard safety limit. With
+this miner's configured 44 W maximum, new frequency and VCORE candidates are allowed
+only below 41.8 W. Operation above that soft gate may continue, but no upward
+experiment is authorized; exceeding 44 W still invokes frequency-first safety
+derating. This retains 2.2 W for step and measurement uncertainty without imposing
+the earlier 35.2 W ceiling that could have bracketed the search before the desired
+2.2–2.4 TH/s region.
+
 ## Implementation update — fleet-safe device and firmware isolation
 
 The controller now treats one physical miner, rather than one nickname or IP address,
@@ -1076,3 +1121,182 @@ pending automatic requalification, attempt number, retry time, and reason.
 Automated coverage includes the complete process-restart path from a matching
 crash-invalidated receipt through a newly persisted 530 MHz receipt, bounded retry
 timing, strict invalidation matching, and the router-outage/no-miner-reboot case.
+
+## Implementation update — unattended controller and worker startup
+
+Post-crash automation is only useful while the controller is alive. The Windows
+deployment previously depended on a manually launched `python main.py headless`
+process, and a controller restart brought back the web UI without automatically
+starting the enabled miner workers.
+
+Headless deployments can now explicitly enable
+`headless_autostart_autotune`. At process launch, a single supervisor starts all
+enabled miners through the same validated, lock-protected path used by the web API.
+It checks every five minutes and restarts a worker set only when no tuning worker is
+alive. It does not interrupt an active worker, duplicate a session, bypass
+Commission authorization, or replace the worker's own Bitaxe crash recovery.
+
+The Windows deployment includes `scripts/run-headless.ps1` and
+`scripts/install-windows-task.ps1`. The current-user scheduled task starts at logon,
+uses the selected Python interpreter and repository working directory, prevents
+duplicate task instances, and keeps a launcher watchdog alive to retry the
+controller one minute after unexpected exit. The launcher continuously verifies
+the local controller health endpoint, so an already-running manual controller is
+never duplicated and the scheduled watchdog can take over if it later disappears.
+
+Live validation later showed that Windows reports an externally terminated task as
+an operator stop (`0xC000013A`) and does not apply `RestartOnFailure`. The installed
+task therefore also has an indefinite one-minute trigger. `IgnoreNew` makes it
+inert while the watchdog is running, but it recreates a missing watchdog after an
+operator-classified termination.
+
+## Implementation update — environment-aware hardened recovery profiles
+
+The optimizer's original `maximum` and `efficient` records answered a short-horizon
+search question, but they were not strong enough to authorize crash recovery. A
+single 3°C environmental anchor and several A-B-A windows did not establish a full
+operating-temperature range, uninterrupted runtime, reboot survival, or the absence
+of a later attributed failure. In particular, the real 900 MHz / 1,180 mV history
+contained both many healthy windows and a regulator-off crash. Any design that only
+counted successful samples would have learned the wrong lesson.
+
+A second, slower accreditation layer now records exact operating points in
+`logs/hardened-profiles-<MAC>.json`. The top-level file is bound to stable physical
+MAC identity. Within it, firmware-capability fingerprint and cooling-profile label
+create isolated contexts, so evidence is retained across upgrades without being
+silently transferred to changed firmware, hardware, or cooling.
+
+Each point advances independently through candidate, optimizer-qualified,
+soak-qualified, restart-qualified, recovery-certified, and environment-hardened
+levels. The ledger retains:
+
+- lifetime and since-failure window/runtime counters;
+- longest continuous eligible soak and distinct UTC days;
+- capped recent distributions for median/p10 hashrate, error, power, efficiency,
+  ASIC/VR temperature, fan demand, input voltage, yield, and domain health;
+- modeled-outdoor temperature, humidity, dew-point, ASIC/VR rise, and bucket
+  coverage;
+- optimizer maximum/efficient qualifications;
+- attributed failures with telemetry and environmental context;
+- planned restart attempts, exact settings persistence, and post-restart soak;
+- post-crash restoration attempts and sustained recovery soak.
+
+Hardening eligibility deliberately uses hard operating limits rather than the
+optimizer's exploration guardbands. This allows a thermally flat high-fan point to
+accumulate reliability evidence while still rejecting bad readback, paused mining,
+firmware faults, nonpositive lower-tail hashrate, unacceptable error/yield,
+collapsed or weak domains, low input voltage, and ASIC/VR/power limit violations.
+Several immediately recent clean windows are required before any already-accredited
+profile can be tested or selected.
+
+An attributed crash preserves lifetime audit and failure history but clears the
+selection-facing recent performance distribution, modeled-weather envelope,
+since-failure soak, and clean-window sequence. The old optimizer qualification then
+predates the failure and cannot authorize restoration. A short router-only outage
+whose reconnect proves unchanged firmware uptime and the exact same requested point
+pauses evidence but preserves the streak; the outage duration itself is not counted.
+Longer gaps or changed settings break the streak. This permits a full thermal-cycle
+soak despite the known daily router reboot without confusing it with Bitaxe reboot
+survival. Only a real firmware uptime reset can enter reboot evidence.
+
+Automatic planned restart tests are opt-in globally and may be overridden per
+device. They only run after Active is holding a soak-qualified exact point with all
+ordinary control gates clear. A successful restart HTTP response earns nothing by
+itself: the worker must observe reduced firmware uptime, reconcile to the exact same
+frequency/VCORE, and then collect the configured healthy post-restart soak. The
+current garage deployment explicitly enables these tests; the distribution default
+remains off to avoid surprising other operators with intentional mining
+interruptions.
+
+A real crash creates a durable restoration request after recording the failed
+point. Safe recovery remains unchanged: firmware defaults/configured safe pair,
+restart, sustained verification, cooldown, adaptive constraint, and bounded
+recommissioning all remain authoritative. Only afterward may the new selector choose
+the highest conservative lower-tail hashrate among profiles that:
+
+- are not the exact failed point;
+- meet the configured accreditation level;
+- match MAC, capability fingerprint, firmware, and cooling context;
+- remain within current recovery frequency and voltage caps;
+- have fresh evidence and recent clean windows; and
+- contain live modeled weather inside the observed range after removing the
+  guardband from both ends.
+
+The restoration planner prepares VCORE in small steps before increasing clock,
+reduces clock before lowering VCORE when descending, and routes every proposed point
+through the existing timing-margin and adaptive recovery authorization gates. Once
+the target is reached, it is held through a separate recovery soak. Passing that soak
+creates recovery certification; failing it leaves the conservative recovery and
+ordinary optimizer path in control.
+
+Live and offline inspection are available through the dashboard,
+`GET /api/autotune/status`, and
+`GET /api/hardened-profiles/<MAC-or-device-id>`. Persistence remains advisory:
+registry write or schema errors appear in status but cannot throw into mining,
+thermal protection, or crash recovery.
+
+## Implementation update — closed-loop reachable frontier and hardened maximum
+
+The remaining live-control failure was not a lack of telemetry. It was a policy
+deadlock between the post-recovery bridge and the optimizer's configured
+1,000 MHz lower search bound. The controller could prove that 935 MHz / 1,200 mV
+was healthy, fail a bounded 940 MHz timing-margin experiment, derate to 935 MHz,
+and then forget the significance of that failure. After the one-hour exact-pair
+cooldown it repeated the same experiment. Because 935 MHz was below the configured
+optimizer range, none of this evidence could become a maximum candidate.
+
+The bridge and optimizer now share an explicit persisted frontier contract:
+
+- timing-margin rejection history uses adaptive cooldown up to 24 hours;
+- two repeated bounded failures immediately above the same healthy bridge point
+  lock that point as the reachable frontier;
+- firmware fingerprint and ASIC/outdoor temperature context travel with the lock;
+- a material environment change releases it for a meaningful retest;
+- otherwise the optimizer accepts the below-floor point and runs its ordinary
+  maximum confirmation there.
+
+This is intentionally not a permanent reduction of the configured target range.
+The 1,000–1,200 MHz range remains the desired exploration range. The handoff merely
+lets today's physically reachable local maximum graduate instead of keeping the
+machine in an unproductive recovery loop.
+
+Voltage timing-margin trials also gained explicit transient and causal controls.
+The first two post-change evidence windows are thermal settling windows. Hard
+temperature, VR, power, input-voltage, fault, pause, tachometer, VCORE, and readback
+gates remain immediate. Only the tight steady-state slope threshold is replaced
+temporarily by separate runaway thresholds. Qualification then requires settled
+multi-window regression plus productive domains, acceptable errors, verified
+actual VCORE movement, and hashrate yield. Finally, the controller returns to the
+original VCORE and restores the candidate once. Only a reproduced B response after
+that A return becomes a learned floor. This prevents a weather/workload drift from
+being misclassified as a voltage repair.
+
+Migration deliberately does not count old immediate-slope rejections toward the
+new frontier threshold. Those records are retained as superseded audit evidence
+with their cooldown disabled; conservative voltage floors remain. Otherwise the
+very false transient this policy fixes could immediately lock and harden the lower
+935 MHz point before the corrected 940 MHz trial ever ran.
+
+A confirmed maximum now enters a separate `maximum_soak` phase. The point is held
+while the MAC-bound hardening registry accumulates the configured soak, day
+coverage, and planned restart evidence. Normal telemetry, safety, fault detection,
+and crash recovery continue. Efficiency descent is released only after the
+required accreditation, using the larger of observed noise and the configured
+0.5% non-inferiority margin as its TH/s floor. Durable maximum qualification is
+used to resume this phase after a controller process restart.
+
+Operational evidence was made cheaper and easier to audit:
+
+- identical noncritical diagnostic incidents are signature-coalesced for one hour,
+  with every twelfth repeat still receiving a full snapshot;
+- critical crash, regulator, identity, recovery, and hard-safety incidents always
+  receive a full bundle;
+- restart-safe UTC daily summaries aggregate exact operating points, performance,
+  error, power, ASIC/VR maxima, outdoor range, settings changes, and incidents;
+- `replay_logs.py --policy-replay` deterministically identifies where historical
+  bridge loops would have handed off and which voltage windows are settling
+  evidence, without writing to the miner.
+
+All new policy values are validated configuration fields and are exposed in the
+Global Settings UI. Live status now identifies a parked maximum, a reachable
+frontier, timing-margin stage, learned floors, and active cooldown count.

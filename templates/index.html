@@ -90,13 +90,14 @@
                     <th>Search</th>
                     <th>Timing Margin</th>
                     <th>Environment</th>
+                    <th>Hardened Profiles</th>
                     <th>Recovery</th>
                     <th>Outdoor Weather</th>
                     <th>Latest Decision</th>
                 </tr>
             </thead>
             <tbody>
-                <tr><td colspan="12" class="text-gray-400">Autotuner is stopped.</td></tr>
+                <tr><td colspan="13" class="text-gray-400">Autotuner is stopped.</td></tr>
             </tbody>
         </table>
     </div>
@@ -226,7 +227,7 @@
         if (entries.length === 0) {
             const row = document.createElement('tr');
             const cell = document.createElement('td');
-            cell.colSpan = 12;
+            cell.colSpan = 13;
             cell.className = 'text-gray-400';
             cell.textContent = payload?.active
                 ? 'Autotuner is starting; waiting for qualified miner observations.'
@@ -242,6 +243,7 @@
                 const logger = state.logger || {};
                 const recovery = state.recovery || {};
                 const timing = state.timing_margin || {};
+                const hardening = state.hardened_profiles || {};
                 const weather = state.weather || {};
                 const capabilityAssessment = state.capability || {};
                 const capability = capabilityAssessment.capability || {};
@@ -250,22 +252,38 @@
                     : ((logger.failures || logger.dropped)
                         ? `log warning: ${logger.failures || 0} failures / ${logger.dropped || 0} dropped`
                         : `log healthy (${logger.queue_depth || 0} queued, ${logger.disk_used_pct ?? '-'}% disk used)`);
+                const frontier = state.frontier_adoption || {};
+                const maximumSoak = state.maximum_soak || {};
                 const searchText = challenger
                     ? `${state.challenger_kind || 'probe'} → ${challenger.frequency_mhz} MHz / ${challenger.voltage_mv} mV`
+                    : maximumSoak.active
+                    ? `hardening maximum at ${champion.frequency_mhz ?? '-'} MHz / ${champion.voltage_mv ?? '-'} mV`
+                    : frontier.point
+                    ? `reachable frontier ${frontier.point.frequency_mhz ?? '-'} MHz / ${frontier.point.voltage_mv ?? '-'} mV`
                     : `${state.search_step_mhz ?? '-'} MHz step`;
                 const recoveryText = recovery.policy_mode
                     ? `${recovery.policy_mode} / ${recovery.state || '-'} / cap ${recovery.runtime_max_frequency_mhz ?? '-'} MHz / ${(recovery.constraints || []).length} constraint(s)`
                     : '-';
                 const timingTrial = timing.active_trial || {};
                 const timingTarget = timingTrial.target || {};
+                const timingFrontier = timing.bridge_frontier || {};
+                const timingFrontierPoint = timingFrontier.point || {};
                 const timingText = timing.enabled === false
                     ? 'disabled'
                     : `${timing.phase || '-'}${timingTarget.frequency_mhz
                         ? ` → ${timingTarget.frequency_mhz} MHz / ${timingTarget.voltage_mv} mV`
-                        : ''} / ${(timing.learned_voltage_floors || []).length} floor(s) / ${(timing.rejected_pairs || []).length} cooldown(s)`;
+                        : ''} / ${(timing.learned_voltage_floors || []).length} floor(s) / ${(timing.rejected_pairs || []).length} cooldown(s)${timingFrontierPoint.frequency_mhz
+                        ? ` / frontier ${timingFrontierPoint.frequency_mhz} MHz`
+                        : ''}`;
                 const weatherText = weather.valid
                     ? `${Number(weather.temperature_c).toFixed(1)}°C / ${Number(weather.relative_humidity_pct).toFixed(0)}% RH / age ${Math.round(Number(weather.age_seconds || 0) / 60)}m`
                     : (weather.configured ? `unavailable${weather.error ? ` (${weather.error})` : ''}` : 'location not configured');
+                const hardenedCurrent = hardening.current_profile || {};
+                const hardenedBest = hardening.best_profile || {};
+                const hardenedPoint = hardenedCurrent.point || hardenedBest.point || {};
+                const hardenedText = hardening.enabled === false
+                    ? 'disabled'
+                    : `${hardening.profile_count || 0} profile(s) / ${(hardenedCurrent.level || hardenedBest.level || 'collecting')} / ${hardenedPoint.frequency_mhz ?? '-'} MHz / ${hardenedPoint.voltage_mv ?? '-'} mV`;
                 const values = [
                     `${host} / ${state.device_id || '-'}`,
                     `${state.mode || logger.mode || '-'} / ${loggerState}`,
@@ -280,6 +298,7 @@
                     searchText,
                     timingText,
                     state.environment_bucket || '-',
+                    hardenedText,
                     recoveryText,
                     weatherText,
                     (timing.last_reason && timing.phase && timing.phase !== 'idle')
@@ -291,7 +310,7 @@
                 values.forEach((value, index) => {
                     const cell = document.createElement('td');
                     cell.textContent = value;
-                    if ([0, 1, 2, 4, 5, 6, 7, 9, 10].includes(index)) cell.className = 'mono';
+                    if ([0, 1, 2, 4, 5, 6, 7, 9, 10, 11].includes(index)) cell.className = 'mono';
                     row.appendChild(cell);
                 });
                 fragment.appendChild(row);
@@ -705,6 +724,7 @@
                     <p>Qualification Windows: <input type="number" id="gs-hypertune_qualification_windows" value="${escapeHtml(configData.hypertune_qualification_windows ?? 3)}"></p>
                     <p>Hashrate Noise Floor (%): <input type="number" min="0" step="0.1" id="gs-hypertune_noise_floor_pct" value="${escapeHtml(configData.hypertune_noise_floor_pct ?? 0.5)}"></p>
                     <p>Efficiency Hash Tolerance (%): <input type="number" min="0" step="0.1" id="gs-hypertune_efficiency_hashrate_tolerance_pct" value="${escapeHtml(configData.hypertune_efficiency_hashrate_tolerance_pct ?? 0)}"></p>
+                    <p>Efficiency Non-Inferiority Margin (%): <input type="number" min="0" step="0.1" id="gs-hypertune_efficiency_noninferiority_margin_pct" value="${escapeHtml(configData.hypertune_efficiency_noninferiority_margin_pct ?? 0.5)}"></p>
                     <p>Leading Error Warning (%): <input type="number" min="0" step="0.01" id="gs-hypertune_error_warning_pct" value="${escapeHtml(configData.hypertune_error_warning_pct ?? 0.05)}"></p>
                     <p>ASIC Temperature Guardband (°C): <input type="number" min="0" step="0.1" id="gs-hypertune_temperature_guardband_c" value="${escapeHtml(configData.hypertune_temperature_guardband_c ?? 2)}"></p>
                     <p>VR Temperature Guardband (°C): <input type="number" min="0" step="0.1" id="gs-hypertune_vr_temperature_guardband_c" value="${escapeHtml(configData.hypertune_vr_temperature_guardband_c ?? 2)}"></p>
@@ -714,6 +734,9 @@
                     <p>Structured Log Rotation (MB): <input type="number" min="0.001" step="0.1" id="gs-hypertune_log_rotate_mb" value="${escapeHtml(configData.hypertune_log_rotate_mb ?? 25)}"></p>
                     <p>Structured Log Retention (days): <input type="number" id="gs-hypertune_log_retention_days" value="${escapeHtml(configData.hypertune_log_retention_days ?? 30)}"></p>
                     <p>Incident Buffer (sec): <input type="number" id="gs-hypertune_incident_buffer_seconds" value="${escapeHtml(configData.hypertune_incident_buffer_seconds ?? 1200)}"></p>
+                    <p>Incident Coalesce Window (sec): <input type="number" min="0" id="gs-hypertune_incident_coalesce_seconds" value="${escapeHtml(configData.hypertune_incident_coalesce_seconds ?? 3600)}"></p>
+                    <p>Repeated Incident Snapshot Every: <input type="number" min="1" id="gs-hypertune_incident_repeat_snapshot_every" value="${escapeHtml(configData.hypertune_incident_repeat_snapshot_every ?? 12)}"></p>
+                    <p>Daily Summary Flush Interval (sec): <input type="number" min="30" id="gs-hypertune_daily_summary_interval_seconds" value="${escapeHtml(configData.hypertune_daily_summary_interval_seconds ?? 300)}"></p>
                     <p>Setting Verify Timeout (sec): <input type="number" id="gs-hypertune_setting_verify_timeout_seconds" value="${escapeHtml(configData.hypertune_setting_verify_timeout_seconds ?? 30)}"></p>
                     <p>Commission Baseline Windows: <input type="number" id="gs-hypertune_commission_baseline_windows" value="${escapeHtml(configData.hypertune_commission_baseline_windows ?? 2)}"></p>
                     <p>Commission Reversible Step (MHz): <input type="number" id="gs-hypertune_commission_frequency_step_mhz" value="${escapeHtml(configData.hypertune_commission_frequency_step_mhz ?? 5)}"></p>
@@ -723,16 +746,33 @@
                     <p>Auto Recommission Max Retry (sec): <input type="number" min="60" id="gs-hypertune_auto_recommission_max_retry_seconds" value="${escapeHtml(configData.hypertune_auto_recommission_max_retry_seconds ?? 21600)}"></p>
                     <p>Commission Receipt Max Age (hours): <input type="number" id="gs-hypertune_commission_receipt_max_age_hours" value="${escapeHtml(configData.hypertune_commission_receipt_max_age_hours ?? 168)}"></p>
                     <p>Active Bridge Step (MHz): <input type="number" id="gs-hypertune_bridge_frequency_step_mhz" value="${escapeHtml(configData.hypertune_bridge_frequency_step_mhz ?? 5)}"></p>
+                    <p class="col-span-2 font-semibold">Adaptive cooling pressure (high fan duty)</p>
+                    <p>Cooling-Pressure Threshold (% fan): <input type="number" min="0" max="100" step="0.1" id="gs-hypertune_cooling_pressure_fan_pct" value="${escapeHtml(configData.hypertune_cooling_pressure_fan_pct ?? configData.hypertune_timing_max_fan_pct ?? 90)}"></p>
+                    <p>Pressure Frequency Step (MHz): <input type="number" min="1" id="gs-hypertune_cooling_pressure_frequency_step_mhz" value="${escapeHtml(configData.hypertune_cooling_pressure_frequency_step_mhz ?? 5)}"></p>
+                    <p>Pressure VCORE Step (mV): <input type="number" min="1" id="gs-hypertune_cooling_pressure_voltage_step_mv" value="${escapeHtml(configData.hypertune_cooling_pressure_voltage_step_mv ?? 5)}"></p>
+                    <p>Extra Pressure Confirmations: <input type="number" min="0" id="gs-hypertune_cooling_pressure_extra_confirmations" value="${escapeHtml(configData.hypertune_cooling_pressure_extra_confirmations ?? 1)}"></p>
+                    <p>Pressure ASIC Guardband (°C): <input type="number" min="0" step="0.1" id="gs-hypertune_cooling_pressure_temperature_guardband_c" value="${escapeHtml(configData.hypertune_cooling_pressure_temperature_guardband_c ?? 6)}"></p>
+                    <p>Pressure VR Guardband (°C): <input type="number" min="0" step="0.1" id="gs-hypertune_cooling_pressure_vr_temperature_guardband_c" value="${escapeHtml(configData.hypertune_cooling_pressure_vr_temperature_guardband_c ?? 10)}"></p>
+                    <p>Pressure Max ASIC Slope (°C/min): <input type="number" min="0" step="0.01" id="gs-hypertune_cooling_pressure_max_temperature_slope_c_per_min" value="${escapeHtml(configData.hypertune_cooling_pressure_max_temperature_slope_c_per_min ?? 0.05)}"></p>
+                    <p>Pressure Max VR Slope (°C/min): <input type="number" min="0" step="0.01" id="gs-hypertune_cooling_pressure_max_vr_temperature_slope_c_per_min" value="${escapeHtml(configData.hypertune_cooling_pressure_max_vr_temperature_slope_c_per_min ?? 0.05)}"></p>
+                    <p>Pressure Max Power Fraction: <input type="number" min="0.01" max="1" step="0.01" id="gs-hypertune_cooling_pressure_max_power_fraction" value="${escapeHtml(configData.hypertune_cooling_pressure_max_power_fraction ?? 0.95)}"></p>
+                    <p>Pressure Minimum Fan Tach (RPM): <input type="number" min="0" step="1" id="gs-hypertune_cooling_pressure_min_fan_rpm" value="${escapeHtml(configData.hypertune_cooling_pressure_min_fan_rpm ?? 500)}"></p>
                     <p class="col-span-2 font-semibold">Domain-aware timing-margin diagnosis (bounded VCORE recovery)</p>
                     <p>Timing VCORE Step (mV): <input type="number" min="1" id="gs-hypertune_timing_voltage_step_mv" value="${escapeHtml(configData.hypertune_timing_voltage_step_mv ?? 5)}"></p>
                     <p>Maximum Probe Boost (mV): <input type="number" min="1" id="gs-hypertune_timing_max_voltage_boost_mv" value="${escapeHtml(configData.hypertune_timing_max_voltage_boost_mv ?? 25)}"></p>
                     <p>Probe Confirmation Windows: <input type="number" min="1" id="gs-hypertune_timing_confirmation_windows" value="${escapeHtml(configData.hypertune_timing_confirmation_windows ?? 2)}"></p>
                     <p>No-Improvement Steps Allowed: <input type="number" min="0" id="gs-hypertune_timing_max_no_improvement_steps" value="${escapeHtml(configData.hypertune_timing_max_no_improvement_steps ?? 2)}"></p>
                     <p>Failed-Pair Cooldown (sec): <input type="number" min="0" id="gs-hypertune_timing_retry_cooldown_seconds" value="${escapeHtml(configData.hypertune_timing_retry_cooldown_seconds ?? 3600)}"></p>
+                    <p>Maximum Failed-Pair Cooldown (sec): <input type="number" min="0" id="gs-hypertune_timing_retry_max_cooldown_seconds" value="${escapeHtml(configData.hypertune_timing_retry_max_cooldown_seconds ?? 86400)}"></p>
+                    <p>Failed-Pair Backoff Multiplier: <input type="number" min="1" step="0.1" id="gs-hypertune_timing_retry_backoff_multiplier" value="${escapeHtml(configData.hypertune_timing_retry_backoff_multiplier ?? 4)}"></p>
+                    <p>Frontier Handoff Failures: <input type="number" min="1" id="gs-hypertune_bridge_frontier_handoff_failures" value="${escapeHtml(configData.hypertune_bridge_frontier_handoff_failures ?? 2)}"></p>
+                    <p>VCORE Thermal Settling Windows: <input type="number" min="0" id="gs-hypertune_timing_settling_windows" value="${escapeHtml(configData.hypertune_timing_settling_windows ?? 2)}"></p>
+                    <p>Settling Max ASIC Slope (°C/min): <input type="number" min="0" step="0.01" id="gs-hypertune_timing_settling_max_temperature_slope_c_per_min" value="${escapeHtml(configData.hypertune_timing_settling_max_temperature_slope_c_per_min ?? 0.75)}"></p>
+                    <p>Settling Max VR Slope (°C/min): <input type="number" min="0" step="0.01" id="gs-hypertune_timing_settling_max_vr_temperature_slope_c_per_min" value="${escapeHtml(configData.hypertune_timing_settling_max_vr_temperature_slope_c_per_min ?? 1)}"></p>
+                    <p>Thermal Regression Windows: <input type="number" min="2" id="gs-hypertune_timing_thermal_regression_windows" value="${escapeHtml(configData.hypertune_timing_thermal_regression_windows ?? 4)}"></p>
                     <p>Minimum Domain Ratio: <input type="number" min="0" max="1" step="0.01" id="gs-hypertune_timing_min_domain_ratio" value="${escapeHtml(configData.hypertune_timing_min_domain_ratio ?? 0.5)}"></p>
                     <p>Collapsed Domain Ratio: <input type="number" min="0" max="1" step="0.01" id="gs-hypertune_timing_collapse_domain_ratio" value="${escapeHtml(configData.hypertune_timing_collapse_domain_ratio ?? 0.2)}"></p>
-                    <p>Maximum Probe Power Fraction: <input type="number" min="0.01" max="1" step="0.01" id="gs-hypertune_timing_max_power_fraction" value="${escapeHtml(configData.hypertune_timing_max_power_fraction ?? 0.9)}"></p>
-                    <p>Maximum Probe Fan (%): <input type="number" min="0" max="100" step="0.1" id="gs-hypertune_timing_max_fan_pct" value="${escapeHtml(configData.hypertune_timing_max_fan_pct ?? 90)}"></p>
+                    <p>Maximum Probe Power Fraction: <input type="number" min="0.01" max="1" step="0.01" id="gs-hypertune_timing_max_power_fraction" value="${escapeHtml(configData.hypertune_timing_max_power_fraction ?? 0.95)}"></p>
                     <p>Timing ASIC Guardband (°C): <input type="number" min="0" step="0.1" id="gs-hypertune_timing_temperature_guardband_c" value="${escapeHtml(configData.hypertune_timing_temperature_guardband_c ?? 4)}"></p>
                     <p>Timing VR Guardband (°C): <input type="number" min="0" step="0.1" id="gs-hypertune_timing_vr_temperature_guardband_c" value="${escapeHtml(configData.hypertune_timing_vr_temperature_guardband_c ?? 4)}"></p>
                     <p>Minimum Actual VCORE Delta (mV): <input type="number" min="0" step="0.1" id="gs-hypertune_timing_min_actual_voltage_delta_mv" value="${escapeHtml(configData.hypertune_timing_min_actual_voltage_delta_mv ?? 2)}"></p>
@@ -743,6 +783,32 @@
                     <p>Exact Longitude (optional): <input type="number" min="-180" max="180" step="0.000001" id="gs-weather_longitude" value="${escapeHtml(configData.weather_longitude ?? '')}"></p>
                     <p>Weather Poll Interval (sec): <input type="number" min="300" id="gs-weather_poll_seconds" value="${escapeHtml(configData.weather_poll_seconds ?? 900)}"></p>
                     <p>Weather Maximum Age (sec): <input type="number" min="900" id="gs-weather_max_age_seconds" value="${escapeHtml(configData.weather_max_age_seconds ?? 3600)}"></p>
+                    <p class="col-span-2 font-semibold">Known-good profile hardening and post-crash restoration</p>
+                    <p>Minimum Eligible Windows: <input type="number" min="1" id="gs-hardened_profile_min_eligible_windows" value="${escapeHtml(configData.hardened_profile_min_eligible_windows ?? 120)}"></p>
+                    <p>Recent Healthy Windows: <input type="number" min="1" id="gs-hardened_profile_min_recent_eligible_windows" value="${escapeHtml(configData.hardened_profile_min_recent_eligible_windows ?? 3)}"></p>
+                    <p>Continuous Soak (hours): <input type="number" min="0" step="0.5" id="gs-hardened_profile_soak_hours" value="${escapeHtml(configData.hardened_profile_soak_hours ?? 24)}"></p>
+                    <p>Distinct UTC Days: <input type="number" min="1" id="gs-hardened_profile_required_distinct_days" value="${escapeHtml(configData.hardened_profile_required_distinct_days ?? 2)}"></p>
+                    <p>Required Planned Restarts: <input type="number" min="0" id="gs-hardened_profile_required_restart_tests" value="${escapeHtml(configData.hardened_profile_required_restart_tests ?? 2)}"></p>
+                    <p>Post-Restart Soak (sec): <input type="number" min="0" id="gs-hardened_profile_post_restart_soak_seconds" value="${escapeHtml(configData.hardened_profile_post_restart_soak_seconds ?? 900)}"></p>
+                    <p>Restart Reconnect Timeout (sec): <input type="number" min="30" id="gs-hardened_profile_restart_reconnect_timeout_seconds" value="${escapeHtml(configData.hardened_profile_restart_reconnect_timeout_seconds ?? 600)}"></p>
+                    <p>Restart-Test Interval (sec): <input type="number" min="0" id="gs-hardened_profile_restart_test_interval_seconds" value="${escapeHtml(configData.hardened_profile_restart_test_interval_seconds ?? 21600)}"></p>
+                    <p>Maximum Router/API Gap (sec): <input type="number" min="0" id="gs-hardened_profile_max_network_gap_seconds" value="${escapeHtml(configData.hardened_profile_max_network_gap_seconds ?? 900)}"></p>
+                    <p>Failure Probation (sec): <input type="number" min="0" id="gs-hardened_profile_failure_probation_seconds" value="${escapeHtml(configData.hardened_profile_failure_probation_seconds ?? 86400)}"></p>
+                    <p>Post-Recovery Soak (sec): <input type="number" min="0" id="gs-hardened_profile_recovery_soak_seconds" value="${escapeHtml(configData.hardened_profile_recovery_soak_seconds ?? 1800)}"></p>
+                    <p>Weather Guardband (°C): <input type="number" min="0" step="0.1" id="gs-hardened_profile_weather_guardband_c" value="${escapeHtml(configData.hardened_profile_weather_guardband_c ?? 2)}"></p>
+                    <p>Environment-Hardened Span (°C): <input type="number" min="0" step="0.1" id="gs-hardened_profile_min_weather_span_c" value="${escapeHtml(configData.hardened_profile_min_weather_span_c ?? 10)}"></p>
+                    <p>Maximum Evidence Age (days): <input type="number" min="0" step="1" id="gs-hardened_profile_max_age_days" value="${escapeHtml(configData.hardened_profile_max_age_days ?? 90)}"></p>
+                    <p>Restore Clock Step (MHz): <input type="number" min="1" id="gs-hardened_profile_restore_step_mhz" value="${escapeHtml(configData.hardened_profile_restore_step_mhz ?? 25)}"></p>
+                    <p>Restore VCORE Step (mV): <input type="number" min="1" id="gs-hardened_profile_restore_voltage_step_mv" value="${escapeHtml(configData.hardened_profile_restore_voltage_step_mv ?? 10)}"></p>
+                    <p>Minimum Expected Yield Ratio: <input type="number" min="0" max="1" step="0.01" id="gs-hardened_profile_min_expected_yield_ratio" value="${escapeHtml(configData.hardened_profile_min_expected_yield_ratio ?? 0.85)}"></p>
+                    <p>Minimum Domain Ratio: <input type="number" min="0" max="1" step="0.01" id="gs-hardened_profile_min_domain_ratio" value="${escapeHtml(configData.hardened_profile_min_domain_ratio ?? 0.5)}"></p>
+                    <p>Minimum Restore Level:
+                        <select id="gs-hardened_profile_restore_min_level">
+                            <option value="restart_qualified" ${(configData.hardened_profile_restore_min_level ?? 'restart_qualified') === 'restart_qualified' ? 'selected' : ''}>Restart qualified</option>
+                            <option value="recovery_certified" ${configData.hardened_profile_restore_min_level === 'recovery_certified' ? 'selected' : ''}>Recovery certified</option>
+                            <option value="environment_hardened" ${configData.hardened_profile_restore_min_level === 'environment_hardened' ? 'selected' : ''}>Environment hardened</option>
+                        </select>
+                    </p>
                     <p>Hash rate Drop Threshold (%): <input type="number" step="0.1" id="gs-hashrate_drop_threshold_pct" value="${escapeHtml(dropThreshold)}"></p>
                     <p>Hash rate Drop consecutive sample sets: <input type="number" id="gs-hashrate_drop_consecutive_sample_sets" value="${escapeHtml(dropSets)}"></p>
                     <p>Daily Reset Time (HH:MM): <input type="text" id="gs-daily_reset_time" value="${escapeHtml(configData.daily_reset_time ?? '03:00')}"></p>
@@ -782,13 +848,24 @@
                     <label class="flex items-center font-semibold"><input type="checkbox" id="gs-crash_recovery_enabled" ${configData.crash_recovery_enabled !== false ? 'checked' : ''}> Enable Fault-Aware Crash Recovery</label>
                     <label class="flex items-center"><input type="checkbox" id="gs-recovery_safe_start_enabled" ${configData.recovery_safe_start_enabled !== false ? 'checked' : ''}> Start at Recovery Profile, Then Ramp</label>
                     <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hypertune_enabled" ${configData.hypertune_enabled !== false ? 'checked' : ''}> Enable Reversible Frontier Hypertuning</label>
+                    <label class="flex items-center font-semibold"><input type="checkbox" id="gs-headless_autostart_autotune" ${configData.headless_autostart_autotune ? 'checked' : ''}> Start Enabled Miners When Headless Controller Starts</label>
+                    <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hypertune_cooling_pressure_enabled" ${configData.hypertune_cooling_pressure_enabled !== false ? 'checked' : ''}> Use Adaptive Cooling-Pressure Steps</label>
                     <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hypertune_timing_margin_enabled" ${configData.hypertune_timing_margin_enabled !== false ? 'checked' : ''}> Enable Domain-Aware Timing-Margin Recovery</label>
                     <label class="flex items-center"><input type="checkbox" id="gs-hypertune_efficiency_enabled" ${configData.hypertune_efficiency_enabled !== false ? 'checked' : ''}> Optimize Efficiency After Maximum TH/s</label>
+                    <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hypertune_maximum_soak_enabled" ${configData.hypertune_maximum_soak_enabled !== false ? 'checked' : ''}> Harden Maximum Before Efficiency Search</label>
+                    <label class="flex items-center"><input type="checkbox" id="gs-hypertune_maximum_soak_require_restart_qualification" ${configData.hypertune_maximum_soak_require_restart_qualification !== false ? 'checked' : ''}> Require Restart Qualification Before Efficiency Search</label>
                     <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hypertune_structured_logging_enabled" ${configData.hypertune_structured_logging_enabled !== false ? 'checked' : ''}> Enable Structured Session Logging</label>
+                    <label class="flex items-center"><input type="checkbox" id="gs-hypertune_incident_coalescing_enabled" ${configData.hypertune_incident_coalescing_enabled !== false ? 'checked' : ''}> Coalesce Repeated Diagnostic Incidents</label>
+                    <label class="flex items-center"><input type="checkbox" id="gs-hypertune_daily_summary_enabled" ${configData.hypertune_daily_summary_enabled !== false ? 'checked' : ''}> Write Compact Daily Evidence Summaries</label>
+                    <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hypertune_timing_aba_verification_enabled" ${configData.hypertune_timing_aba_verification_enabled !== false ? 'checked' : ''}> Require A-B-A Voltage Verification</label>
                     <label class="flex items-center"><input type="checkbox" id="gs-hypertune_capture_active_samples" ${configData.hypertune_capture_active_samples ? 'checked' : ''}> Persist Every Poll in Active Mode</label>
                     <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hypertune_require_commission_for_active" ${configData.hypertune_require_commission_for_active !== false ? 'checked' : ''}> Require Passed Commission Receipt for Active</label>
                     <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hypertune_auto_recommission_after_crash" ${configData.hypertune_auto_recommission_after_crash !== false ? 'checked' : ''}> Automatically Requalify Active After a Verified Crash</label>
                     <label class="flex items-center font-semibold"><input type="checkbox" id="gs-weather_tracking_enabled" ${configData.weather_tracking_enabled !== false ? 'checked' : ''}> Track Outdoor Weather Context</label>
+                    <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hardened_profiles_enabled" ${configData.hardened_profiles_enabled !== false ? 'checked' : ''}> Accredit Known-Good Profiles</label>
+                    <label class="flex items-center"><input type="checkbox" id="gs-hardened_profile_auto_restart_tests_enabled" ${configData.hardened_profile_auto_restart_tests_enabled ? 'checked' : ''}> Automatically Run Planned Restart Tests</label>
+                    <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hardened_profile_require_weather_match" ${configData.hardened_profile_require_weather_match !== false ? 'checked' : ''}> Require Guarded Weather Match for Restore</label>
+                    <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hardened_profile_restore_enabled" ${configData.hardened_profile_restore_enabled !== false ? 'checked' : ''}> Restore Hardened Profiles After Crashes</label>
                 </div>
             `;
 
@@ -816,6 +893,9 @@
             'hypertune_event_queue_size',
             'hypertune_log_retention_days',
             'hypertune_incident_buffer_seconds',
+            'hypertune_incident_coalesce_seconds',
+            'hypertune_incident_repeat_snapshot_every',
+            'hypertune_daily_summary_interval_seconds',
             'hypertune_setting_verify_timeout_seconds',
             'hypertune_commission_baseline_windows',
             'hypertune_commission_frequency_step_mhz',
@@ -825,11 +905,30 @@
             'hypertune_auto_recommission_max_retry_seconds',
             'hypertune_commission_receipt_max_age_hours',
             'hypertune_bridge_frequency_step_mhz',
+            'hypertune_cooling_pressure_frequency_step_mhz',
+            'hypertune_cooling_pressure_voltage_step_mv',
+            'hypertune_cooling_pressure_extra_confirmations',
             'hypertune_timing_voltage_step_mv',
             'hypertune_timing_max_voltage_boost_mv',
             'hypertune_timing_confirmation_windows',
             'hypertune_timing_max_no_improvement_steps',
-            'hypertune_timing_retry_cooldown_seconds'
+            'hypertune_timing_retry_cooldown_seconds',
+            'hypertune_timing_retry_max_cooldown_seconds',
+            'hypertune_bridge_frontier_handoff_failures',
+            'hypertune_timing_settling_windows',
+            'hypertune_timing_thermal_regression_windows',
+            'hardened_profile_min_eligible_windows',
+            'hardened_profile_min_recent_eligible_windows',
+            'hardened_profile_required_distinct_days',
+            'hardened_profile_required_restart_tests',
+            'hardened_profile_post_restart_soak_seconds',
+            'hardened_profile_restart_reconnect_timeout_seconds',
+            'hardened_profile_restart_test_interval_seconds',
+            'hardened_profile_max_network_gap_seconds',
+            'hardened_profile_failure_probation_seconds',
+            'hardened_profile_recovery_soak_seconds',
+            'hardened_profile_restore_step_mhz',
+            'hardened_profile_restore_voltage_step_mv'
         ];
         hypertuneIntegerKeys.forEach((key) => {
             configData[key] = parseInt(document.getElementById(`gs-${key}`).value);
@@ -837,18 +936,34 @@
         const hypertuneFloatKeys = [
             'hypertune_noise_floor_pct',
             'hypertune_efficiency_hashrate_tolerance_pct',
+            'hypertune_efficiency_noninferiority_margin_pct',
             'hypertune_error_warning_pct',
             'hypertune_temperature_guardband_c',
             'hypertune_vr_temperature_guardband_c',
             'hypertune_max_temperature_slope_c_per_min',
             'hypertune_max_vr_temperature_slope_c_per_min',
+            'hypertune_cooling_pressure_fan_pct',
+            'hypertune_cooling_pressure_temperature_guardband_c',
+            'hypertune_cooling_pressure_vr_temperature_guardband_c',
+            'hypertune_cooling_pressure_max_temperature_slope_c_per_min',
+            'hypertune_cooling_pressure_max_vr_temperature_slope_c_per_min',
+            'hypertune_cooling_pressure_max_power_fraction',
+            'hypertune_cooling_pressure_min_fan_rpm',
             'hypertune_timing_min_domain_ratio',
             'hypertune_timing_collapse_domain_ratio',
             'hypertune_timing_max_power_fraction',
-            'hypertune_timing_max_fan_pct',
+            'hypertune_timing_retry_backoff_multiplier',
+            'hypertune_timing_settling_max_temperature_slope_c_per_min',
+            'hypertune_timing_settling_max_vr_temperature_slope_c_per_min',
             'hypertune_timing_temperature_guardband_c',
             'hypertune_timing_vr_temperature_guardband_c',
             'hypertune_timing_min_actual_voltage_delta_mv',
+            'hardened_profile_soak_hours',
+            'hardened_profile_weather_guardband_c',
+            'hardened_profile_min_weather_span_c',
+            'hardened_profile_max_age_days',
+            'hardened_profile_min_expected_yield_ratio',
+            'hardened_profile_min_domain_ratio',
             'hypertune_log_rotate_mb'
         ];
         hypertuneFloatKeys.forEach((key) => {
@@ -898,19 +1013,31 @@
         const weatherLongitude = document.getElementById('gs-weather_longitude').value.trim();
         configData.weather_latitude = weatherLatitude === '' ? '' : parseFloat(weatherLatitude);
         configData.weather_longitude = weatherLongitude === '' ? '' : parseFloat(weatherLongitude);
+        configData.hardened_profile_restore_min_level = document.getElementById('gs-hardened_profile_restore_min_level').value;
         configData.enforce_safe_pairing = document.getElementById('gs-enforce_safe_pairing').checked;
         configData.daily_reset_enabled = document.getElementById('gs-daily_reset_enabled').checked;
         configData.flatline_detection_enabled = document.getElementById('gs-flatline_detection_enabled').checked;
         configData.crash_recovery_enabled = document.getElementById('gs-crash_recovery_enabled').checked;
         configData.recovery_safe_start_enabled = document.getElementById('gs-recovery_safe_start_enabled').checked;
         configData.hypertune_enabled = document.getElementById('gs-hypertune_enabled').checked;
+        configData.headless_autostart_autotune = document.getElementById('gs-headless_autostart_autotune').checked;
+        configData.hypertune_cooling_pressure_enabled = document.getElementById('gs-hypertune_cooling_pressure_enabled').checked;
         configData.hypertune_timing_margin_enabled = document.getElementById('gs-hypertune_timing_margin_enabled').checked;
         configData.hypertune_efficiency_enabled = document.getElementById('gs-hypertune_efficiency_enabled').checked;
+        configData.hypertune_maximum_soak_enabled = document.getElementById('gs-hypertune_maximum_soak_enabled').checked;
+        configData.hypertune_maximum_soak_require_restart_qualification = document.getElementById('gs-hypertune_maximum_soak_require_restart_qualification').checked;
         configData.hypertune_structured_logging_enabled = document.getElementById('gs-hypertune_structured_logging_enabled').checked;
+        configData.hypertune_incident_coalescing_enabled = document.getElementById('gs-hypertune_incident_coalescing_enabled').checked;
+        configData.hypertune_daily_summary_enabled = document.getElementById('gs-hypertune_daily_summary_enabled').checked;
+        configData.hypertune_timing_aba_verification_enabled = document.getElementById('gs-hypertune_timing_aba_verification_enabled').checked;
         configData.hypertune_capture_active_samples = document.getElementById('gs-hypertune_capture_active_samples').checked;
         configData.hypertune_require_commission_for_active = document.getElementById('gs-hypertune_require_commission_for_active').checked;
         configData.hypertune_auto_recommission_after_crash = document.getElementById('gs-hypertune_auto_recommission_after_crash').checked;
         configData.weather_tracking_enabled = document.getElementById('gs-weather_tracking_enabled').checked;
+        configData.hardened_profiles_enabled = document.getElementById('gs-hardened_profiles_enabled').checked;
+        configData.hardened_profile_auto_restart_tests_enabled = document.getElementById('gs-hardened_profile_auto_restart_tests_enabled').checked;
+        configData.hardened_profile_require_weather_match = document.getElementById('gs-hardened_profile_require_weather_match').checked;
+        configData.hardened_profile_restore_enabled = document.getElementById('gs-hardened_profile_restore_enabled').checked;
 
         try {
             await apiCall('/api/settings', {
@@ -932,6 +1059,7 @@
                     hypertune_qualification_windows: configData.hypertune_qualification_windows,
                     hypertune_noise_floor_pct: configData.hypertune_noise_floor_pct,
                     hypertune_efficiency_hashrate_tolerance_pct: configData.hypertune_efficiency_hashrate_tolerance_pct,
+                    hypertune_efficiency_noninferiority_margin_pct: configData.hypertune_efficiency_noninferiority_margin_pct,
                     hypertune_error_warning_pct: configData.hypertune_error_warning_pct,
                     hypertune_temperature_guardband_c: configData.hypertune_temperature_guardband_c,
                     hypertune_vr_temperature_guardband_c: configData.hypertune_vr_temperature_guardband_c,
@@ -941,6 +1069,11 @@
                     hypertune_log_rotate_mb: configData.hypertune_log_rotate_mb,
                     hypertune_log_retention_days: configData.hypertune_log_retention_days,
                     hypertune_incident_buffer_seconds: configData.hypertune_incident_buffer_seconds,
+                    hypertune_incident_coalescing_enabled: configData.hypertune_incident_coalescing_enabled,
+                    hypertune_incident_coalesce_seconds: configData.hypertune_incident_coalesce_seconds,
+                    hypertune_incident_repeat_snapshot_every: configData.hypertune_incident_repeat_snapshot_every,
+                    hypertune_daily_summary_enabled: configData.hypertune_daily_summary_enabled,
+                    hypertune_daily_summary_interval_seconds: configData.hypertune_daily_summary_interval_seconds,
                     hypertune_setting_verify_timeout_seconds: configData.hypertune_setting_verify_timeout_seconds,
                     hypertune_commission_baseline_windows: configData.hypertune_commission_baseline_windows,
                     hypertune_commission_frequency_step_mhz: configData.hypertune_commission_frequency_step_mhz,
@@ -950,15 +1083,33 @@
                     hypertune_auto_recommission_max_retry_seconds: configData.hypertune_auto_recommission_max_retry_seconds,
                     hypertune_commission_receipt_max_age_hours: configData.hypertune_commission_receipt_max_age_hours,
                     hypertune_bridge_frequency_step_mhz: configData.hypertune_bridge_frequency_step_mhz,
+                    hypertune_cooling_pressure_enabled: configData.hypertune_cooling_pressure_enabled,
+                    hypertune_cooling_pressure_fan_pct: configData.hypertune_cooling_pressure_fan_pct,
+                    hypertune_cooling_pressure_frequency_step_mhz: configData.hypertune_cooling_pressure_frequency_step_mhz,
+                    hypertune_cooling_pressure_voltage_step_mv: configData.hypertune_cooling_pressure_voltage_step_mv,
+                    hypertune_cooling_pressure_extra_confirmations: configData.hypertune_cooling_pressure_extra_confirmations,
+                    hypertune_cooling_pressure_temperature_guardband_c: configData.hypertune_cooling_pressure_temperature_guardband_c,
+                    hypertune_cooling_pressure_vr_temperature_guardband_c: configData.hypertune_cooling_pressure_vr_temperature_guardband_c,
+                    hypertune_cooling_pressure_max_temperature_slope_c_per_min: configData.hypertune_cooling_pressure_max_temperature_slope_c_per_min,
+                    hypertune_cooling_pressure_max_vr_temperature_slope_c_per_min: configData.hypertune_cooling_pressure_max_vr_temperature_slope_c_per_min,
+                    hypertune_cooling_pressure_max_power_fraction: configData.hypertune_cooling_pressure_max_power_fraction,
+                    hypertune_cooling_pressure_min_fan_rpm: configData.hypertune_cooling_pressure_min_fan_rpm,
                     hypertune_timing_voltage_step_mv: configData.hypertune_timing_voltage_step_mv,
                     hypertune_timing_max_voltage_boost_mv: configData.hypertune_timing_max_voltage_boost_mv,
                     hypertune_timing_max_no_improvement_steps: configData.hypertune_timing_max_no_improvement_steps,
                     hypertune_timing_confirmation_windows: configData.hypertune_timing_confirmation_windows,
                     hypertune_timing_retry_cooldown_seconds: configData.hypertune_timing_retry_cooldown_seconds,
+                    hypertune_timing_retry_max_cooldown_seconds: configData.hypertune_timing_retry_max_cooldown_seconds,
+                    hypertune_timing_retry_backoff_multiplier: configData.hypertune_timing_retry_backoff_multiplier,
+                    hypertune_bridge_frontier_handoff_failures: configData.hypertune_bridge_frontier_handoff_failures,
+                    hypertune_timing_settling_windows: configData.hypertune_timing_settling_windows,
+                    hypertune_timing_settling_max_temperature_slope_c_per_min: configData.hypertune_timing_settling_max_temperature_slope_c_per_min,
+                    hypertune_timing_settling_max_vr_temperature_slope_c_per_min: configData.hypertune_timing_settling_max_vr_temperature_slope_c_per_min,
+                    hypertune_timing_thermal_regression_windows: configData.hypertune_timing_thermal_regression_windows,
+                    hypertune_timing_aba_verification_enabled: configData.hypertune_timing_aba_verification_enabled,
                     hypertune_timing_min_domain_ratio: configData.hypertune_timing_min_domain_ratio,
                     hypertune_timing_collapse_domain_ratio: configData.hypertune_timing_collapse_domain_ratio,
                     hypertune_timing_max_power_fraction: configData.hypertune_timing_max_power_fraction,
-                    hypertune_timing_max_fan_pct: configData.hypertune_timing_max_fan_pct,
                     hypertune_timing_temperature_guardband_c: configData.hypertune_timing_temperature_guardband_c,
                     hypertune_timing_vr_temperature_guardband_c: configData.hypertune_timing_vr_temperature_guardband_c,
                     hypertune_timing_min_actual_voltage_delta_mv: configData.hypertune_timing_min_actual_voltage_delta_mv,
@@ -997,14 +1148,40 @@
                     weather_longitude: configData.weather_longitude,
                     weather_poll_seconds: configData.weather_poll_seconds,
                     weather_max_age_seconds: configData.weather_max_age_seconds,
+                    hardened_profiles_enabled: configData.hardened_profiles_enabled,
+                    hardened_profile_min_eligible_windows: configData.hardened_profile_min_eligible_windows,
+                    hardened_profile_min_recent_eligible_windows: configData.hardened_profile_min_recent_eligible_windows,
+                    hardened_profile_soak_hours: configData.hardened_profile_soak_hours,
+                    hardened_profile_required_distinct_days: configData.hardened_profile_required_distinct_days,
+                    hardened_profile_required_restart_tests: configData.hardened_profile_required_restart_tests,
+                    hardened_profile_post_restart_soak_seconds: configData.hardened_profile_post_restart_soak_seconds,
+                    hardened_profile_restart_reconnect_timeout_seconds: configData.hardened_profile_restart_reconnect_timeout_seconds,
+                    hardened_profile_auto_restart_tests_enabled: configData.hardened_profile_auto_restart_tests_enabled,
+                    hardened_profile_restart_test_interval_seconds: configData.hardened_profile_restart_test_interval_seconds,
+                    hardened_profile_max_network_gap_seconds: configData.hardened_profile_max_network_gap_seconds,
+                    hardened_profile_failure_probation_seconds: configData.hardened_profile_failure_probation_seconds,
+                    hardened_profile_recovery_soak_seconds: configData.hardened_profile_recovery_soak_seconds,
+                    hardened_profile_weather_guardband_c: configData.hardened_profile_weather_guardband_c,
+                    hardened_profile_min_weather_span_c: configData.hardened_profile_min_weather_span_c,
+                    hardened_profile_require_weather_match: configData.hardened_profile_require_weather_match,
+                    hardened_profile_max_age_days: configData.hardened_profile_max_age_days,
+                    hardened_profile_restore_enabled: configData.hardened_profile_restore_enabled,
+                    hardened_profile_restore_step_mhz: configData.hardened_profile_restore_step_mhz,
+                    hardened_profile_restore_voltage_step_mv: configData.hardened_profile_restore_voltage_step_mv,
+                    hardened_profile_restore_min_level: configData.hardened_profile_restore_min_level,
+                    hardened_profile_min_expected_yield_ratio: configData.hardened_profile_min_expected_yield_ratio,
+                    hardened_profile_min_domain_ratio: configData.hardened_profile_min_domain_ratio,
                     enforce_safe_pairing: configData.enforce_safe_pairing,
                     daily_reset_enabled: configData.daily_reset_enabled,
                     flatline_detection_enabled: configData.flatline_detection_enabled,
                     crash_recovery_enabled: configData.crash_recovery_enabled,
                     recovery_safe_start_enabled: configData.recovery_safe_start_enabled,
                     hypertune_enabled: configData.hypertune_enabled,
+                    headless_autostart_autotune: configData.headless_autostart_autotune,
                     hypertune_timing_margin_enabled: configData.hypertune_timing_margin_enabled,
                     hypertune_efficiency_enabled: configData.hypertune_efficiency_enabled,
+                    hypertune_maximum_soak_enabled: configData.hypertune_maximum_soak_enabled,
+                    hypertune_maximum_soak_require_restart_qualification: configData.hypertune_maximum_soak_require_restart_qualification,
                     hypertune_structured_logging_enabled: configData.hypertune_structured_logging_enabled,
                     hypertune_capture_active_samples: configData.hypertune_capture_active_samples,
                     hypertune_require_commission_for_active: configData.hypertune_require_commission_for_active,

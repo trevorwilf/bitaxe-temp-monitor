@@ -417,6 +417,10 @@ def get_default_config():
         # remains the smallest physical clock step; the optimizer shrinks from the
         # coarse step to that value after a marginal-gain reversal.
         "hypertune_enabled": True,
+        # A headless deployment can opt into starting all enabled miners whenever
+        # its controller process starts. Keep the library default off so opening
+        # the web UI alone never begins writing settings unexpectedly.
+        "headless_autostart_autotune": False,
         # New installations begin with passive evidence collection. Commission
         # performs bounded lower-frequency reversibility checks; active enables
         # full maximum-TH and efficiency exploration.
@@ -429,6 +433,14 @@ def get_default_config():
         "hypertune_qualification_windows": 3,
         "hypertune_noise_floor_pct": 0.5,
         "hypertune_efficiency_hashrate_tolerance_pct": 0.0,
+        # A zero business tolerance still needs a statistical non-inferiority
+        # margin so ordinary pool/share noise cannot make efficiency comparison
+        # mathematically impossible.
+        "hypertune_efficiency_noninferiority_margin_pct": 0.5,
+        # Park the maximum until the per-device hardening registry has completed
+        # its soak and planned restart qualification.
+        "hypertune_maximum_soak_enabled": True,
+        "hypertune_maximum_soak_require_restart_qualification": True,
         "hypertune_error_warning_pct": 0.05,
         "hypertune_temperature_guardband_c": 2.0,
         "hypertune_vr_temperature_guardband_c": 2.0,
@@ -440,6 +452,11 @@ def get_default_config():
         "hypertune_log_rotate_mb": 25.0,
         "hypertune_log_retention_days": 30,
         "hypertune_incident_buffer_seconds": 1200,
+        "hypertune_incident_coalescing_enabled": True,
+        "hypertune_incident_coalesce_seconds": 3600,
+        "hypertune_incident_repeat_snapshot_every": 12,
+        "hypertune_daily_summary_enabled": True,
+        "hypertune_daily_summary_interval_seconds": 300,
         "hypertune_setting_verify_timeout_seconds": 30,
         "hypertune_commission_baseline_windows": 2,
         "hypertune_commission_frequency_step_mhz": 5,
@@ -458,6 +475,20 @@ def get_default_config():
         "hypertune_auto_recommission_max_retry_seconds": 21600,
         "hypertune_commission_receipt_max_age_hours": 168,
         "hypertune_bridge_frequency_step_mhz": 5,
+        # AxeOS fan duty is the temperature PID's cooling demand, not a direct
+        # ASIC safety limit.  At high demand, continue exploring only in small
+        # steps with stricter direct telemetry gates and more evidence.
+        "hypertune_cooling_pressure_enabled": True,
+        "hypertune_cooling_pressure_fan_pct": 90.0,
+        "hypertune_cooling_pressure_frequency_step_mhz": 5,
+        "hypertune_cooling_pressure_voltage_step_mv": 5,
+        "hypertune_cooling_pressure_extra_confirmations": 1,
+        "hypertune_cooling_pressure_temperature_guardband_c": 6.0,
+        "hypertune_cooling_pressure_vr_temperature_guardband_c": 10.0,
+        "hypertune_cooling_pressure_max_temperature_slope_c_per_min": 0.05,
+        "hypertune_cooling_pressure_max_vr_temperature_slope_c_per_min": 0.05,
+        "hypertune_cooling_pressure_max_power_fraction": 0.95,
+        "hypertune_cooling_pressure_min_fan_rpm": 500.0,
         # Domain-aware timing-margin diagnosis. Instability evidence (ASIC
         # errors, domain collapse, or poor yield) is evaluated separately from
         # the hard thermal/electrical gates which authorize a bounded VCORE
@@ -471,6 +502,9 @@ def get_default_config():
         "hypertune_timing_domain_trigger_windows": 1,
         "hypertune_timing_yield_trigger_windows": 2,
         "hypertune_timing_retry_cooldown_seconds": 3600,
+        "hypertune_timing_retry_max_cooldown_seconds": 86400,
+        "hypertune_timing_retry_backoff_multiplier": 4.0,
+        "hypertune_bridge_frontier_handoff_failures": 2,
         "hypertune_timing_evidence_ttl_seconds": 86400,
         "hypertune_timing_learned_floor_ttl_seconds": 2592000,
         "hypertune_timing_max_records": 500,
@@ -483,10 +517,47 @@ def get_default_config():
         "hypertune_timing_material_hashrate_improvement_pct": 0.50,
         "hypertune_timing_temperature_guardband_c": 4.0,
         "hypertune_timing_vr_temperature_guardband_c": 4.0,
-        "hypertune_timing_max_power_fraction": 0.90,
+        "hypertune_timing_max_power_fraction": 0.95,
         "hypertune_timing_max_fan_pct": 90.0,
         "hypertune_timing_min_actual_voltage_delta_mv": 2.0,
         "hypertune_timing_environment_retry_delta_c": 5.0,
+        # VCORE changes receive a thermal-settling interval. Hard safety and
+        # runaway-slope gates remain active; strict steady-state slope
+        # qualification begins only after settling.
+        "hypertune_timing_settling_windows": 2,
+        "hypertune_timing_settling_max_temperature_slope_c_per_min": 0.75,
+        "hypertune_timing_settling_max_vr_temperature_slope_c_per_min": 1.0,
+        "hypertune_timing_thermal_regression_windows": 4,
+        "hypertune_timing_aba_verification_enabled": True,
+        # Long-horizon, per-device accreditation. A frontier winner is only a
+        # candidate until it has survived a continuous soak, independent days,
+        # planned restart verification, and (for automatic restoration) a
+        # guarded modeled-weather match.
+        "hardened_profiles_enabled": True,
+        "hardened_profile_min_eligible_windows": 120,
+        "hardened_profile_min_recent_eligible_windows": 3,
+        "hardened_profile_soak_hours": 24.0,
+        "hardened_profile_required_distinct_days": 2,
+        "hardened_profile_required_restart_tests": 2,
+        "hardened_profile_post_restart_soak_seconds": 900,
+        "hardened_profile_restart_reconnect_timeout_seconds": 600,
+        # Automatic restart tests are deliberately opt-in for new installs.
+        # They are enabled in this deployment's config after explicit approval.
+        "hardened_profile_auto_restart_tests_enabled": False,
+        "hardened_profile_restart_test_interval_seconds": 21600,
+        "hardened_profile_max_network_gap_seconds": 900,
+        "hardened_profile_failure_probation_seconds": 86400,
+        "hardened_profile_recovery_soak_seconds": 1800,
+        "hardened_profile_weather_guardband_c": 2.0,
+        "hardened_profile_min_weather_span_c": 10.0,
+        "hardened_profile_require_weather_match": True,
+        "hardened_profile_max_age_days": 90.0,
+        "hardened_profile_restore_enabled": True,
+        "hardened_profile_restore_step_mhz": 25,
+        "hardened_profile_restore_voltage_step_mv": 10,
+        "hardened_profile_restore_min_level": "restart_qualified",
+        "hardened_profile_min_expected_yield_ratio": 0.85,
+        "hardened_profile_min_domain_ratio": 0.50,
         # Hashrate-drop based undervoltage detection (configurable)
         "hashrate_drop_threshold_pct": 1.0,
         "hashrate_drop_consecutive_sample_sets": 5,
@@ -581,6 +652,9 @@ _INTEGER_SETTINGS = {
     "hypertune_event_queue_size": (10, 1000000),
     "hypertune_log_retention_days": (1, 3650),
     "hypertune_incident_buffer_seconds": (60, 86400),
+    "hypertune_incident_coalesce_seconds": (0, 604800),
+    "hypertune_incident_repeat_snapshot_every": (1, 100000),
+    "hypertune_daily_summary_interval_seconds": (30, 86400),
     "hypertune_setting_verify_timeout_seconds": (5, 600),
     "hypertune_commission_baseline_windows": (1, 100),
     "hypertune_commission_frequency_step_mhz": (1, 1000),
@@ -590,6 +664,9 @@ _INTEGER_SETTINGS = {
     "hypertune_auto_recommission_max_retry_seconds": (60, 2592000),
     "hypertune_commission_receipt_max_age_hours": (1, 8760),
     "hypertune_bridge_frequency_step_mhz": (1, 100),
+    "hypertune_cooling_pressure_frequency_step_mhz": (1, 100),
+    "hypertune_cooling_pressure_voltage_step_mv": (1, 250),
+    "hypertune_cooling_pressure_extra_confirmations": (0, 20),
     "hypertune_timing_voltage_step_mv": (1, 250),
     "hypertune_timing_max_voltage_boost_mv": (1, 500),
     "hypertune_timing_max_no_improvement_steps": (0, 20),
@@ -598,9 +675,25 @@ _INTEGER_SETTINGS = {
     "hypertune_timing_domain_trigger_windows": (1, 20),
     "hypertune_timing_yield_trigger_windows": (1, 20),
     "hypertune_timing_retry_cooldown_seconds": (0, 2592000),
+    "hypertune_timing_retry_max_cooldown_seconds": (0, 2592000),
+    "hypertune_bridge_frontier_handoff_failures": (1, 100),
+    "hypertune_timing_settling_windows": (0, 100),
+    "hypertune_timing_thermal_regression_windows": (2, 100),
     "hypertune_timing_evidence_ttl_seconds": (60, 2592000),
     "hypertune_timing_learned_floor_ttl_seconds": (60, 31536000),
     "hypertune_timing_max_records": (10, 100000),
+    "hardened_profile_min_eligible_windows": (1, 1000000),
+    "hardened_profile_min_recent_eligible_windows": (1, 1000),
+    "hardened_profile_required_distinct_days": (1, 3660),
+    "hardened_profile_required_restart_tests": (0, 100),
+    "hardened_profile_post_restart_soak_seconds": (0, 86400),
+    "hardened_profile_restart_reconnect_timeout_seconds": (30, 7200),
+    "hardened_profile_restart_test_interval_seconds": (0, 2592000),
+    "hardened_profile_max_network_gap_seconds": (0, 86400),
+    "hardened_profile_failure_probation_seconds": (0, 31536000),
+    "hardened_profile_recovery_soak_seconds": (0, 86400),
+    "hardened_profile_restore_step_mhz": (1, 1000),
+    "hardened_profile_restore_voltage_step_mv": (1, 1000),
     "hashrate_drop_consecutive_sample_sets": (1, 1000),
     "flatline_hashrate_repeat_count": (2, 1000),
     "recovery_zero_hash_seconds": (5, 3600),
@@ -633,11 +726,19 @@ _FLOAT_SETTINGS = {
     "recovery_min_hashrate_ratio": (0.05, 1.0),
     "hypertune_noise_floor_pct": (0.0, 25.0),
     "hypertune_efficiency_hashrate_tolerance_pct": (0.0, 25.0),
+    "hypertune_efficiency_noninferiority_margin_pct": (0.0, 25.0),
     "hypertune_error_warning_pct": (0.0, 100.0),
     "hypertune_temperature_guardband_c": (0.0, 50.0),
     "hypertune_vr_temperature_guardband_c": (0.0, 50.0),
     "hypertune_max_temperature_slope_c_per_min": (0.0, 100.0),
     "hypertune_max_vr_temperature_slope_c_per_min": (0.0, 100.0),
+    "hypertune_cooling_pressure_fan_pct": (0.0, 100.0),
+    "hypertune_cooling_pressure_temperature_guardband_c": (0.0, 50.0),
+    "hypertune_cooling_pressure_vr_temperature_guardband_c": (0.0, 50.0),
+    "hypertune_cooling_pressure_max_temperature_slope_c_per_min": (0.0, 100.0),
+    "hypertune_cooling_pressure_max_vr_temperature_slope_c_per_min": (0.0, 100.0),
+    "hypertune_cooling_pressure_max_power_fraction": (0.01, 1.0),
+    "hypertune_cooling_pressure_min_fan_rpm": (0.0, 100000.0),
     "hypertune_timing_min_domain_ratio": (0.0, 1.0),
     "hypertune_timing_collapse_domain_ratio": (0.0, 1.0),
     "hypertune_timing_collapse_window_fraction": (0.0, 1.0),
@@ -651,6 +752,15 @@ _FLOAT_SETTINGS = {
     "hypertune_timing_max_fan_pct": (0.0, 100.0),
     "hypertune_timing_min_actual_voltage_delta_mv": (0.0, 100.0),
     "hypertune_timing_environment_retry_delta_c": (0.0, 50.0),
+    "hypertune_timing_retry_backoff_multiplier": (1.0, 100.0),
+    "hypertune_timing_settling_max_temperature_slope_c_per_min": (0.0, 100.0),
+    "hypertune_timing_settling_max_vr_temperature_slope_c_per_min": (0.0, 100.0),
+    "hardened_profile_soak_hours": (0.0, 8760.0),
+    "hardened_profile_weather_guardband_c": (0.0, 50.0),
+    "hardened_profile_min_weather_span_c": (0.0, 100.0),
+    "hardened_profile_max_age_days": (0.0, 3650.0),
+    "hardened_profile_min_expected_yield_ratio": (0.0, 1.0),
+    "hardened_profile_min_domain_ratio": (0.0, 1.0),
     "hypertune_log_rotate_mb": (0.001, 10240.0),
     "weather_latitude": (-90.0, 90.0),
     "weather_longitude": (-180.0, 180.0),
@@ -663,12 +773,23 @@ _BOOLEAN_SETTINGS = {
     "crash_recovery_enabled",
     "recovery_safe_start_enabled",
     "hypertune_enabled",
+    "headless_autostart_autotune",
     "hypertune_efficiency_enabled",
+    "hypertune_maximum_soak_enabled",
+    "hypertune_maximum_soak_require_restart_qualification",
     "hypertune_structured_logging_enabled",
     "hypertune_capture_active_samples",
+    "hypertune_incident_coalescing_enabled",
+    "hypertune_daily_summary_enabled",
     "hypertune_require_commission_for_active",
     "hypertune_auto_recommission_after_crash",
+    "hypertune_cooling_pressure_enabled",
     "hypertune_timing_margin_enabled",
+    "hypertune_timing_aba_verification_enabled",
+    "hardened_profiles_enabled",
+    "hardened_profile_auto_restart_tests_enabled",
+    "hardened_profile_require_weather_match",
+    "hardened_profile_restore_enabled",
     "weather_tracking_enabled",
 }
 
@@ -720,9 +841,10 @@ PER_DEVICE_POLICY_KEYS = frozenset(
             | {
                 "hypertune_cooling_profile",
                 "recovery_policy_mode",
+                "hardened_profile_restore_min_level",
             }
         )
-        if key.startswith("hypertune_")
+        if key.startswith(("hypertune_", "hardened_"))
     }
 )
 
@@ -746,6 +868,7 @@ def validate_global_settings(settings):
             "weather_postal_code",
             "weather_country_code",
             "recovery_policy_mode",
+            "hardened_profile_restore_min_level",
         }
     )
     unknown = set(settings) - allowed
@@ -792,6 +915,20 @@ def validate_global_settings(settings):
             if not isinstance(settings[key], bool):
                 raise ValueError(f"{key} must be true or false.")
             validated[key] = settings[key]
+
+    retry_base = validated.get("hypertune_timing_retry_cooldown_seconds")
+    retry_maximum = validated.get(
+        "hypertune_timing_retry_max_cooldown_seconds"
+    )
+    if (
+        retry_base is not None
+        and retry_maximum is not None
+        and retry_maximum < retry_base
+    ):
+        raise ValueError(
+            "hypertune_timing_retry_max_cooldown_seconds must be greater "
+            "than or equal to hypertune_timing_retry_cooldown_seconds."
+        )
 
     if "daily_reset_time" in settings:
         value = str(settings["daily_reset_time"] or "").strip()
@@ -872,6 +1009,21 @@ def validate_global_settings(settings):
                 "recovery_policy_mode must be legacy, shadow, or adaptive."
             )
         validated["recovery_policy_mode"] = value
+
+    if "hardened_profile_restore_min_level" in settings:
+        value = str(
+            settings["hardened_profile_restore_min_level"] or ""
+        ).strip().lower()
+        if value not in {
+            "restart_qualified",
+            "recovery_certified",
+            "environment_hardened",
+        }:
+            raise ValueError(
+                "hardened_profile_restore_min_level must be "
+                "restart_qualified, recovery_certified, or environment_hardened."
+            )
+        validated["hardened_profile_restore_min_level"] = value
 
     return validated
 

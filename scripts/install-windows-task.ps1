@@ -1,0 +1,83 @@
+[CmdletBinding()]
+param(
+    [string]$TaskName = "Bitaxe Temp Monitor Headless",
+    [string]$PythonExe = "",
+    [ValidateRange(1, 60)]
+    [int]$RecoveryPollMinutes = 1,
+    [switch]$DoNotStart
+)
+
+$ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
+
+$repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
+$launcher = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "run-headless.ps1")).Path
+
+if ([string]::IsNullOrWhiteSpace($PythonExe)) {
+    $pythonCommand = Get-Command python.exe -ErrorAction SilentlyContinue
+    if ($null -eq $pythonCommand) {
+        throw "python.exe was not found. Pass -PythonExe with the interpreter path."
+    }
+    $PythonExe = $pythonCommand.Source
+}
+$PythonExe = (Resolve-Path -LiteralPath $PythonExe).Path
+
+$powerShellExe = (Get-Command powershell.exe -ErrorAction Stop).Source
+$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+$actionArguments = (
+    '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass ' +
+    '-File "' + $launcher + '" -PythonExe "' + $PythonExe + '"'
+)
+
+$action = New-ScheduledTaskAction `
+    -Execute $powerShellExe `
+    -Argument $actionArguments `
+    -WorkingDirectory $repoRoot
+$logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $identity
+# RestartOnFailure is not invoked when Windows classifies a termination as an
+# operator stop (for example STATUS_CONTROL_C_EXIT). This indefinite trigger is
+# the outermost watchdog. IgnoreNew makes every tick a no-op while the long-lived
+# launcher task is healthy.
+$recoveryTrigger = New-ScheduledTaskTrigger `
+    -Once `
+    -At (Get-Date).AddMinutes($RecoveryPollMinutes) `
+    -RepetitionInterval (New-TimeSpan -Minutes $RecoveryPollMinutes)
+$principal = New-ScheduledTaskPrincipal `
+    -UserId $identity `
+    -LogonType Interactive `
+    -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -StartWhenAvailable `
+    -RestartCount 999 `
+    -RestartInterval (New-TimeSpan -Minutes 1) `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) `
+    -MultipleInstances IgnoreNew
+
+$task = New-ScheduledTask `
+    -Action $action `
+    -Trigger @($logonTrigger, $recoveryTrigger) `
+    -Principal $principal `
+    -Settings $settings `
+    -Description (
+        "Runs the Bitaxe headless controller at logon, restarts it after " +
+        "unexpected exits, and recovers an externally stopped watchdog. " +
+        "Miner autostart remains controlled by config.json."
+    )
+
+Register-ScheduledTask -TaskName $TaskName -InputObject $task -Force | Out-Null
+
+if (-not $DoNotStart) {
+    Start-ScheduledTask -TaskName $TaskName
+}
+
+Write-Output "Installed scheduled task '$TaskName' for $identity."
+Write-Output "Controller: $repoRoot"
+Write-Output "Python: $PythonExe"
+if ($DoNotStart) {
+    Write-Output "The task is installed but was not started."
+}
+else {
+    Write-Output "The task was started."
+}

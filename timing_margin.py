@@ -27,7 +27,10 @@ from hypertune import OperatingPoint, TuningObservation
 class TimingMarginPhase(str, Enum):
     IDLE = "idle"
     PROBE = "voltage_probe"
+    SETTLING = "voltage_settling"
     CONFIRM = "voltage_confirm"
+    RETURN = "voltage_return"
+    RESTORE = "voltage_restore"
     DERATE = "frequency_derate"
     QUALIFIED = "voltage_qualified"
     HOLD = "hold"
@@ -44,6 +47,9 @@ class TimingMarginPolicy:
     domain_trigger_windows: int = 1
     yield_trigger_windows: int = 2
     retry_cooldown_seconds: int = 3600
+    retry_max_cooldown_seconds: int = 86400
+    retry_backoff_multiplier: float = 4.0
+    bridge_handoff_failures: int = 2
     evidence_ttl_seconds: int = 86400
     learned_floor_ttl_seconds: int = 2592000
     min_domain_ratio: float = 0.50
@@ -57,11 +63,29 @@ class TimingMarginPolicy:
     vr_temperature_guardband_c: float = 4.0
     max_temperature_slope_c_per_min: float = 0.25
     max_vr_temperature_slope_c_per_min: float = 0.25
-    max_power_fraction: float = 0.90
+    max_power_fraction: float = 0.95
+    # Retained as a compatibility fallback for older configurations.  Fan duty
+    # at or above this threshold now activates adaptive cooling-pressure policy;
+    # it is not, by itself, a reason to prohibit a VCORE experiment.
     max_fan_pct: float = 90.0
+    cooling_pressure_enabled: bool = True
+    cooling_pressure_fan_pct: float = 90.0
+    cooling_pressure_voltage_step_mv: int = 5
+    cooling_pressure_extra_confirmations: int = 1
+    cooling_pressure_temperature_guardband_c: float = 6.0
+    cooling_pressure_vr_temperature_guardband_c: float = 10.0
+    cooling_pressure_max_temperature_slope_c_per_min: float = 0.05
+    cooling_pressure_max_vr_temperature_slope_c_per_min: float = 0.05
+    cooling_pressure_max_power_fraction: float = 0.95
+    cooling_pressure_min_fan_rpm: float = 500.0
     min_input_voltage_mv: float = 4750.0
     min_actual_voltage_delta_mv: float = 2.0
     environment_retry_delta_c: float = 5.0
+    settling_windows: int = 0
+    settling_max_temperature_slope_c_per_min: float = 0.75
+    settling_max_vr_temperature_slope_c_per_min: float = 1.0
+    thermal_regression_windows: int = 4
+    aba_verification_enabled: bool = False
     max_records: int = 500
 
     @classmethod
@@ -109,6 +133,15 @@ class TimingMarginPolicy:
             ),
             retry_cooldown_seconds=integer(
                 "hypertune_timing_retry_cooldown_seconds", 3600
+            ),
+            retry_max_cooldown_seconds=integer(
+                "hypertune_timing_retry_max_cooldown_seconds", 86400
+            ),
+            retry_backoff_multiplier=number(
+                "hypertune_timing_retry_backoff_multiplier", 4.0, 1.0
+            ),
+            bridge_handoff_failures=integer(
+                "hypertune_bridge_frontier_handoff_failures", 2, 1
             ),
             evidence_ttl_seconds=integer(
                 "hypertune_timing_evidence_ttl_seconds", 86400, 60
@@ -170,11 +203,52 @@ class TimingMarginPolicy:
             ),
             max_power_fraction=min(
                 1.0,
-                number("hypertune_timing_max_power_fraction", 0.90, 0.01),
+                number("hypertune_timing_max_power_fraction", 0.95, 0.01),
             ),
             max_fan_pct=min(
                 100.0,
                 number("hypertune_timing_max_fan_pct", 90.0),
+            ),
+            cooling_pressure_enabled=bool(
+                config.get("hypertune_cooling_pressure_enabled", True)
+            ),
+            cooling_pressure_fan_pct=min(
+                100.0,
+                number(
+                    "hypertune_cooling_pressure_fan_pct",
+                    number("hypertune_timing_max_fan_pct", 90.0),
+                ),
+            ),
+            cooling_pressure_voltage_step_mv=integer(
+                "hypertune_cooling_pressure_voltage_step_mv", 5, 1
+            ),
+            cooling_pressure_extra_confirmations=integer(
+                "hypertune_cooling_pressure_extra_confirmations", 1
+            ),
+            cooling_pressure_temperature_guardband_c=number(
+                "hypertune_cooling_pressure_temperature_guardband_c", 6.0
+            ),
+            cooling_pressure_vr_temperature_guardband_c=number(
+                "hypertune_cooling_pressure_vr_temperature_guardband_c", 10.0
+            ),
+            cooling_pressure_max_temperature_slope_c_per_min=number(
+                "hypertune_cooling_pressure_max_temperature_slope_c_per_min",
+                0.05,
+            ),
+            cooling_pressure_max_vr_temperature_slope_c_per_min=number(
+                "hypertune_cooling_pressure_max_vr_temperature_slope_c_per_min",
+                0.05,
+            ),
+            cooling_pressure_max_power_fraction=min(
+                1.0,
+                number(
+                    "hypertune_cooling_pressure_max_power_fraction",
+                    0.95,
+                    0.01,
+                ),
+            ),
+            cooling_pressure_min_fan_rpm=number(
+                "hypertune_cooling_pressure_min_fan_rpm", 500.0
             ),
             min_input_voltage_mv=number(
                 "recovery_min_input_voltage_mv", 4750.0
@@ -184,6 +258,23 @@ class TimingMarginPolicy:
             ),
             environment_retry_delta_c=number(
                 "hypertune_timing_environment_retry_delta_c", 5.0
+            ),
+            settling_windows=integer(
+                "hypertune_timing_settling_windows", 2
+            ),
+            settling_max_temperature_slope_c_per_min=number(
+                "hypertune_timing_settling_max_temperature_slope_c_per_min",
+                0.75,
+            ),
+            settling_max_vr_temperature_slope_c_per_min=number(
+                "hypertune_timing_settling_max_vr_temperature_slope_c_per_min",
+                1.0,
+            ),
+            thermal_regression_windows=integer(
+                "hypertune_timing_thermal_regression_windows", 4, 2
+            ),
+            aba_verification_enabled=bool(
+                config.get("hypertune_timing_aba_verification_enabled", True)
             ),
             max_records=integer("hypertune_timing_max_records", 500, 10),
         )
@@ -210,7 +301,8 @@ class TimingMarginDecision:
 class TimingMarginController:
     """Diagnose and repair low timing margin without bypassing hard safety."""
 
-    STATE_VERSION = 3
+    STATE_VERSION = 5
+    REJECTION_POLICY_VERSION = 2
 
     def __init__(
         self,
@@ -251,6 +343,7 @@ class TimingMarginController:
         self.records: Dict[str, dict] = {}
         self.learned_floors: Dict[str, dict] = {}
         self.rejected_pairs: Dict[str, dict] = {}
+        self.bridge_frontier: Optional[dict] = None
         self.active_trial: Optional[dict] = None
         self.derating: Optional[dict] = None
         self.last_reason = "waiting for timing-margin evidence"
@@ -259,14 +352,15 @@ class TimingMarginController:
         self.last_decision: Optional[dict] = None
         self.persistence_warning: Optional[str] = None
         self._legacy_context_loaded = False
+        self._state_upgrade_loaded = False
         self.trial_sequence = 0
         self._load()
         self._prune(time.time())
-        if self._legacy_context_loaded:
+        if self._legacy_context_loaded or self._state_upgrade_loaded:
             # Bind successfully parsed legacy evidence to the currently verified
             # firmware capability immediately. Waiting for the next observation
-            # would leave a restart window in which the same unbound evidence
-            # could be accepted under a changed firmware context.
+            # would leave a restart window in which old/unbound evidence could
+            # be accepted without the current schema and capability context.
             self._persist()
 
     def update_policy(self, policy: TimingMarginPolicy) -> None:
@@ -413,25 +507,78 @@ class TimingMarginController:
         return False
 
     def voltage_safety(
-        self, observation: TuningObservation, candidate_voltage_mv: Optional[int] = None
+        self,
+        observation: TuningObservation,
+        candidate_voltage_mv: Optional[int] = None,
+        *,
+        settling: bool = False,
+        asic_slope_override: Optional[float] = None,
+        vr_slope_override: Optional[float] = None,
     ) -> dict:
         gates = []
 
         def gate(name: str, passed: bool, detail: str) -> None:
             gates.append({"name": name, "passed": bool(passed), "detail": detail})
 
+        cooling_pressure = self._cooling_pressure(observation)
+        pressure_active = bool(cooling_pressure["active"])
         candidate_voltage = int(
             candidate_voltage_mv
             if candidate_voltage_mv is not None
-            else observation.point.voltage_mv + self.policy.voltage_step_mv
+            else observation.point.voltage_mv
+            + int(cooling_pressure["voltage_step_mv"])
         )
         asic_temp = self._finite(observation.asic_temp_c)
         vr_temp = self._finite(observation.vr_temp_c)
         power = self._finite(observation.power_w)
-        fan = self._finite(observation.fan_speed_pct)
         input_mv = self._finite(observation.min_input_voltage_mv)
-        asic_slope = self._finite(observation.asic_temp_slope_c_per_min)
-        vr_slope = self._finite(observation.vr_temp_slope_c_per_min)
+        asic_slope = self._finite(
+            asic_slope_override
+            if asic_slope_override is not None
+            else observation.asic_temp_slope_c_per_min
+        )
+        vr_slope = self._finite(
+            vr_slope_override
+            if vr_slope_override is not None
+            else observation.vr_temp_slope_c_per_min
+        )
+        asic_guardband = (
+            max(
+                self.policy.temperature_guardband_c,
+                self.policy.cooling_pressure_temperature_guardband_c,
+            )
+            if pressure_active
+            else self.policy.temperature_guardband_c
+        )
+        vr_guardband = (
+            max(
+                self.policy.vr_temperature_guardband_c,
+                self.policy.cooling_pressure_vr_temperature_guardband_c,
+            )
+            if pressure_active
+            else self.policy.vr_temperature_guardband_c
+        )
+        max_asic_slope = (
+            min(
+                self.policy.max_temperature_slope_c_per_min,
+                self.policy.cooling_pressure_max_temperature_slope_c_per_min,
+            )
+            if pressure_active
+            else self.policy.max_temperature_slope_c_per_min
+        )
+        max_vr_slope = (
+            min(
+                self.policy.max_vr_temperature_slope_c_per_min,
+                self.policy.cooling_pressure_max_vr_temperature_slope_c_per_min,
+            )
+            if pressure_active
+            else self.policy.max_vr_temperature_slope_c_per_min
+        )
+        max_power_fraction = (
+            self.policy.cooling_pressure_max_power_fraction
+            if pressure_active
+            else self.policy.max_power_fraction
+        )
 
         gate("telemetry_valid", observation.valid, "observation must be valid")
         gate(
@@ -453,46 +600,80 @@ class TimingMarginController:
             "asic_temperature_headroom",
             asic_temp is not None
             and asic_temp
-            <= self.max_temperature_c - self.policy.temperature_guardband_c,
-            f"ASIC requires {self.policy.temperature_guardband_c:.1f}C headroom",
+            <= self.max_temperature_c - asic_guardband,
+            f"ASIC requires {asic_guardband:.1f}C headroom",
+        )
+        effective_asic_slope_limit = (
+            self.policy.settling_max_temperature_slope_c_per_min
+            if settling
+            else max_asic_slope
         )
         gate(
-            "asic_temperature_trend",
+            (
+                "asic_temperature_runaway"
+                if settling
+                else "asic_temperature_trend"
+            ),
             asic_slope is not None
-            and asic_slope <= self.policy.max_temperature_slope_c_per_min,
-            "ASIC temperature trend must be known and bounded",
+            and asic_slope <= effective_asic_slope_limit,
+            (
+                "ASIC settling trend must remain below the runaway limit "
+                f"{effective_asic_slope_limit:.3f}C/min"
+                if settling
+                else
+                "ASIC temperature trend must be at or below "
+                f"{effective_asic_slope_limit:.3f}C/min"
+            ),
         )
         if self.max_vr_temperature_c is not None:
             gate(
                 "vr_temperature_headroom",
                 vr_temp is not None
                 and vr_temp
-                <= self.max_vr_temperature_c
-                - self.policy.vr_temperature_guardband_c,
-                f"VR requires {self.policy.vr_temperature_guardband_c:.1f}C headroom",
+                <= self.max_vr_temperature_c - vr_guardband,
+                f"VR requires {vr_guardband:.1f}C headroom",
+            )
+            effective_vr_slope_limit = (
+                self.policy.settling_max_vr_temperature_slope_c_per_min
+                if settling
+                else max_vr_slope
             )
             gate(
-                "vr_temperature_trend",
+                (
+                    "vr_temperature_runaway"
+                    if settling
+                    else "vr_temperature_trend"
+                ),
                 vr_slope is not None
-                and vr_slope <= self.policy.max_vr_temperature_slope_c_per_min,
-                "VR temperature trend must be known and bounded",
+                and vr_slope <= effective_vr_slope_limit,
+                (
+                    "VR settling trend must remain below the runaway limit "
+                    f"{effective_vr_slope_limit:.3f}C/min"
+                    if settling
+                    else
+                    "VR temperature trend must be at or below "
+                    f"{effective_vr_slope_limit:.3f}C/min"
+                ),
             )
         gate(
             "power_headroom",
             power is not None
-            and power <= self.max_power_w * self.policy.max_power_fraction,
-            f"power must remain at or below {self.policy.max_power_fraction * 100:.0f}% of limit",
+            and power <= self.max_power_w * max_power_fraction,
+            f"power must remain at or below {max_power_fraction * 100:.0f}% of limit",
         )
         gate(
             "input_voltage_reserve",
             input_mv is not None and input_mv >= self.policy.min_input_voltage_mv,
             f"input voltage must remain at or above {self.policy.min_input_voltage_mv:.0f}mV",
         )
-        gate(
-            "fan_reserve",
-            fan is not None and fan < self.policy.max_fan_pct,
-            f"fan must remain below {self.policy.max_fan_pct:.1f}%",
-        )
+        if pressure_active:
+            fan_rpm = self._finite(observation.fan_rpm)
+            gate(
+                "fan_physical_health",
+                fan_rpm is not None
+                and fan_rpm >= self.policy.cooling_pressure_min_fan_rpm,
+                "high-duty cooling requires healthy fan tachometer evidence",
+            )
         gate(
             "actual_vcore_telemetry",
             self._finite(observation.actual_voltage_mv) is not None
@@ -505,9 +686,86 @@ class TimingMarginController:
             "candidate_voltage_mv": candidate_voltage,
             "gates": gates,
             "failed_gates": failed,
+            "cooling_pressure": cooling_pressure,
+            "effective_limits": {
+                "asic_guardband_c": asic_guardband,
+                "vr_guardband_c": vr_guardband,
+                "max_asic_slope_c_per_min": max_asic_slope,
+                "max_vr_slope_c_per_min": max_vr_slope,
+                "settling": bool(settling),
+                "effective_asic_slope_limit_c_per_min": (
+                    effective_asic_slope_limit
+                ),
+                "effective_vr_slope_limit_c_per_min": (
+                    (
+                        self.policy.settling_max_vr_temperature_slope_c_per_min
+                        if settling
+                        else max_vr_slope
+                    )
+                    if self.max_vr_temperature_c is not None
+                    else None
+                ),
+                "max_power_fraction": max_power_fraction,
+            },
         }
         self.last_safety = result
         return result
+
+    @classmethod
+    def _thermal_regression_slope(
+        cls,
+        history: list,
+        field_name: str,
+    ) -> Optional[float]:
+        """Return a multi-window least-squares slope in degrees C per minute."""
+        points = []
+        for item in history:
+            timestamp = cls._finite(item.get("timestamp_epoch"))
+            value = cls._finite(item.get(field_name))
+            if timestamp is not None and value is not None:
+                points.append((timestamp, value))
+        if len(points) < 2:
+            return None
+        origin = points[0][0]
+        xs = [(timestamp - origin) / 60.0 for timestamp, _ in points]
+        ys = [value for _, value in points]
+        x_mean = sum(xs) / len(xs)
+        y_mean = sum(ys) / len(ys)
+        denominator = sum((value - x_mean) ** 2 for value in xs)
+        if denominator <= 0:
+            return None
+        return sum(
+            (x_value - x_mean) * (y_value - y_mean)
+            for x_value, y_value in zip(xs, ys)
+        ) / denominator
+
+    def _cooling_pressure(self, observation: TuningObservation) -> dict:
+        fan = self._finite(observation.fan_speed_pct)
+        active = bool(
+            self.policy.cooling_pressure_enabled
+            and fan is not None
+            and fan >= self.policy.cooling_pressure_fan_pct
+        )
+        voltage_step = self.policy.voltage_step_mv
+        confirmations = self.policy.confirmation_windows
+        if active:
+            voltage_step = max(
+                1,
+                min(
+                    voltage_step,
+                    self.policy.cooling_pressure_voltage_step_mv,
+                ),
+            )
+            confirmations += self.policy.cooling_pressure_extra_confirmations
+        return {
+            "active": active,
+            "fan_speed_pct": self._round(fan, 3),
+            "fan_auto": observation.fan_auto,
+            "fan_rpm": self._round(observation.fan_rpm, 3),
+            "threshold_pct": self.policy.cooling_pressure_fan_pct,
+            "voltage_step_mv": voltage_step,
+            "confirmation_windows": confirmations,
+        }
 
     def _environment_changed(
         self, rejected: dict, observation: TuningObservation
@@ -547,17 +805,110 @@ class TimingMarginController:
     ) -> None:
         key = self._point_key(point)
         existing = dict(self.rejected_pairs.get(key) or {})
+        existing_policy_version = int(
+            existing.get("rejection_policy_version", 1)
+        )
+        failures = (
+            int(existing.get("failures", 0))
+            if existing_policy_version == self.REJECTION_POLICY_VERSION
+            else 0
+        ) + 1
+        cooldown_seconds = min(
+            max(
+                self.policy.retry_cooldown_seconds,
+                self.policy.retry_cooldown_seconds
+                * (
+                    self.policy.retry_backoff_multiplier
+                    ** max(0, failures - 1)
+                ),
+            ),
+            self.policy.retry_max_cooldown_seconds,
+        )
         self.rejected_pairs[key] = {
             "point": point.as_dict(),
-            "failures": int(existing.get("failures", 0)) + 1,
+            "failures": failures,
+            "rejection_policy_version": self.REJECTION_POLICY_VERSION,
             "reason": reason,
             "rejected_at_epoch": now,
-            "cooldown_until_epoch": now + self.policy.retry_cooldown_seconds,
+            "cooldown_seconds": cooldown_seconds,
+            "cooldown_until_epoch": now + cooldown_seconds,
             "asic_temp_c": self._round(observation.asic_temp_c, 3),
             "outdoor_temperature_c": self._round(
                 observation.outdoor_temperature_c, 3
             ),
         }
+
+    def lock_bridge_frontier(
+        self,
+        champion: OperatingPoint,
+        blocked_candidate: OperatingPoint,
+        observation: TuningObservation,
+        reason: str,
+        *,
+        now: Optional[float] = None,
+    ) -> Optional[dict]:
+        """Persist a local bridge frontier after repeated bounded failures."""
+        now = time.time() if now is None else float(now)
+        rejected = self.rejected_pairs.get(self._point_key(blocked_candidate))
+        if not rejected:
+            return None
+        if (
+            int(rejected.get("rejection_policy_version", 1))
+            != self.REJECTION_POLICY_VERSION
+        ):
+            return None
+        failures = int(rejected.get("failures", 0))
+        if failures < self.policy.bridge_handoff_failures:
+            return None
+        self.bridge_frontier = {
+            "champion": champion.as_dict(),
+            "blocked_candidate": blocked_candidate.as_dict(),
+            "failures": failures,
+            "rejection_policy_version": self.REJECTION_POLICY_VERSION,
+            "reason": str(reason),
+            "locked_at_epoch": now,
+            "asic_temp_c": self._round(observation.asic_temp_c, 3),
+            "outdoor_temperature_c": self._round(
+                observation.outdoor_temperature_c, 3
+            ),
+            "firmware_fingerprint": self.device_context.get("fingerprint"),
+        }
+        self.last_reason = (
+            f"Reachable bridge frontier locked at {champion.frequency_mhz}MHz/"
+            f"{champion.voltage_mv}mV below repeatedly failed "
+            f"{blocked_candidate.frequency_mhz}MHz/"
+            f"{blocked_candidate.voltage_mv}mV."
+        )
+        self._persist()
+        return dict(self.bridge_frontier)
+
+    def active_bridge_frontier(
+        self,
+        observation: TuningObservation,
+    ) -> Optional[dict]:
+        """Return a still-comparable persisted frontier for the current point."""
+        frontier = self.bridge_frontier
+        if not isinstance(frontier, dict):
+            return None
+        champion = frontier.get("champion") or {}
+        try:
+            point = OperatingPoint(
+                int(champion["frequency_mhz"]),
+                int(champion["voltage_mv"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+        if point != observation.point:
+            return None
+        if self._environment_changed(frontier, observation):
+            self.bridge_frontier = None
+            self.last_reason = (
+                "Reachable bridge frontier was released after a material "
+                "environment change."
+            )
+            self._persist()
+            return None
+        return dict(frontier)
 
     def _snapshot(self, observation: TuningObservation, signals: dict) -> dict:
         return {
@@ -600,6 +951,41 @@ class TimingMarginController:
             )
         return ", ".join(issues) or "timing-margin degradation"
 
+    def _issue_categories(self, signals: dict) -> set:
+        categories = set()
+        if signals.get("domain_unhealthy") or signals.get(
+            "domain_collapsed"
+        ):
+            categories.add("domain")
+        if signals.get("high_error"):
+            categories.add("error")
+        if signals.get("yield_low"):
+            categories.add("yield")
+        return categories
+
+    def _snapshot_issue_categories(self, snapshot: dict) -> set:
+        categories = set()
+        if snapshot.get("collapsed_domain_indexes"):
+            categories.add("domain")
+        domain_ratio = self._finite(snapshot.get("domain_ratio"))
+        if (
+            domain_ratio is not None
+            and domain_ratio < self.policy.min_domain_ratio
+        ):
+            categories.add("domain")
+        error = self._finite(snapshot.get("error_pct"))
+        if error is not None and error > self.max_error_pct:
+            categories.add("error")
+        expected_yield = self._finite(
+            snapshot.get("expected_yield_ratio")
+        )
+        if (
+            expected_yield is not None
+            and expected_yield < self.policy.min_expected_yield_ratio
+        ):
+            categories.add("yield")
+        return categories
+
     def _decision(
         self,
         handled: bool,
@@ -626,9 +1012,11 @@ class TimingMarginController:
         signals: dict,
         now: float,
     ) -> TimingMarginDecision:
+        cooling_pressure = self._cooling_pressure(observation)
+        voltage_step = int(cooling_pressure["voltage_step_mv"])
         target_voltage = min(
             self.max_voltage,
-            observation.point.voltage_mv + self.policy.voltage_step_mv,
+            observation.point.voltage_mv + voltage_step,
         )
         safety = self.voltage_safety(observation, target_voltage)
         target = OperatingPoint(observation.point.frequency_mhz, target_voltage)
@@ -672,18 +1060,33 @@ class TimingMarginController:
             ),
             "origin": observation.point.as_dict(),
             "target": target.as_dict(),
+            "candidate_point": target.as_dict(),
+            "stage": "candidate",
             "baseline": self._snapshot(observation, signals),
             "started_at_epoch": now,
             "boost_mv": target_voltage - observation.point.voltage_mv,
             "confirmations": 0,
+            "required_confirmations": int(
+                cooling_pressure["confirmation_windows"]
+            ),
+            "cooling_pressure": cooling_pressure,
             "no_improvement_steps": 0,
             "attempted_voltages_mv": [target_voltage],
+            "settling_windows_remaining": self.policy.settling_windows,
+            "thermal_history": [],
+            "aba_verified": False,
         }
         self.phase = TimingMarginPhase.PROBE
         reason = (
             f"Timing-margin diagnosis ({self._issue_text(signals)}) has independent "
             f"thermal/electrical headroom. Testing the same {target.frequency_mhz}MHz "
-            f"at {target.voltage_mv}mV (+{self.policy.voltage_step_mv}mV); frequency "
+            f"at {target.voltage_mv}mV (+{voltage_step}mV)"
+            + (
+                " under adaptive cooling-pressure limits"
+                if cooling_pressure["active"]
+                else ""
+            )
+            + "; frequency "
             "is held constant to isolate VCORE."
         )
         return self._decision(
@@ -761,6 +1164,125 @@ class TimingMarginController:
             "candidate": self._snapshot(observation, signals),
         }
 
+    def _rollback_trial(
+        self,
+        trial: dict,
+        observation: TuningObservation,
+        now: float,
+        reason: str,
+        *,
+        safety: Optional[dict] = None,
+        comparison: Optional[dict] = None,
+    ) -> TimingMarginDecision:
+        origin_data = trial.get("origin") or {}
+        origin = OperatingPoint(
+            int(origin_data.get("frequency_mhz", observation.point.frequency_mhz)),
+            int(origin_data.get("voltage_mv", self.min_voltage)),
+        )
+        fallback = OperatingPoint(
+            max(
+                self.min_frequency,
+                observation.point.frequency_mhz - self.frequency_step_mhz,
+            ),
+            origin.voltage_mv,
+        )
+        self._reject(observation.point, observation, reason, now)
+        if origin != observation.point:
+            self._reject(
+                origin,
+                observation,
+                f"Low-margin origin is cooling down after its diagnostic probe. "
+                f"{reason}",
+                now,
+            )
+        trial_id = trial.get("trial_id")
+        self.active_trial = None
+        self.derating = {
+            "reason": reason,
+            "origin_voltage_mv": fallback.voltage_mv,
+            "origin_point": origin.as_dict(),
+            "started_at_epoch": now,
+        }
+        self.phase = TimingMarginPhase.DERATE
+        return self._decision(
+            True,
+            "rollback_derate",
+            fallback,
+            reason,
+            trial_id=trial_id,
+            voltage_safety=safety,
+            comparison=comparison,
+        )
+
+    def _qualify_trial(
+        self,
+        trial: dict,
+        observation: TuningObservation,
+        comparison: dict,
+        now: float,
+    ) -> TimingMarginDecision:
+        floor_key = str(observation.point.frequency_mhz)
+        previous_floor = self.learned_floors.get(floor_key) or {}
+        self.learned_floors[floor_key] = {
+            "frequency_mhz": observation.point.frequency_mhz,
+            "voltage_mv": max(
+                observation.point.voltage_mv,
+                int(previous_floor.get("voltage_mv", self.min_voltage)),
+            ),
+            "qualified_at_epoch": now,
+            "expires_at_epoch": now
+            + self.policy.learned_floor_ttl_seconds,
+            "asic_temp_c": self._round(observation.asic_temp_c, 3),
+            "outdoor_temperature_c": self._round(
+                observation.outdoor_temperature_c, 3
+            ),
+            "trial_id": trial.get("trial_id"),
+            "aba_verified": bool(trial.get("aba_verified")),
+            "thermal_history": list(trial.get("thermal_history") or []),
+        }
+        origin_data = trial.get("origin") or {}
+        origin = OperatingPoint(
+            int(origin_data.get("frequency_mhz", observation.point.frequency_mhz)),
+            int(origin_data.get("voltage_mv", self.min_voltage)),
+        )
+        self._reject(
+            origin,
+            observation,
+            f"replaced by qualified {observation.point.voltage_mv}mV timing floor",
+            now,
+        )
+        if (
+            isinstance(self.bridge_frontier, dict)
+            and int(
+                (self.bridge_frontier.get("blocked_candidate") or {}).get(
+                    "frequency_mhz", -1
+                )
+            )
+            == observation.point.frequency_mhz
+        ):
+            self.bridge_frontier = None
+        trial_id = trial.get("trial_id")
+        self.active_trial = None
+        self.derating = None
+        self.phase = TimingMarginPhase.QUALIFIED
+        return self._decision(
+            True,
+            "qualified",
+            None,
+            f"Timing-margin trial {trial_id} qualified "
+            f"{observation.point.frequency_mhz}MHz/"
+            f"{observation.point.voltage_mv}mV with productive domains, "
+            "acceptable errors, settled thermal evidence"
+            + (
+                ", and an A-B-A drift check."
+                if trial.get("aba_verified")
+                else "."
+            ),
+            trial_id=trial_id,
+            comparison=comparison,
+            learned_floor=self.learned_floors[floor_key],
+        )
+
     def _observe_trial(
         self,
         observation: TuningObservation,
@@ -785,52 +1307,170 @@ class TimingMarginController:
                 expected=target.as_dict(),
             )
 
-        safety = self.voltage_safety(observation, target.voltage_mv)
-        if not safety["eligible"]:
-            origin = trial.get("origin") or {}
-            origin_point = OperatingPoint(
-                int(origin.get("frequency_mhz", observation.point.frequency_mhz)),
-                int(origin.get("voltage_mv", self.min_voltage)),
+        stage = str(trial.get("stage") or "candidate")
+        origin_data = trial.get("origin") or {}
+        origin = OperatingPoint(
+            int(origin_data.get("frequency_mhz", observation.point.frequency_mhz)),
+            int(origin_data.get("voltage_mv", self.min_voltage)),
+        )
+        candidate_data = trial.get("candidate_point") or target.as_dict()
+        candidate = OperatingPoint(
+            int(candidate_data.get("frequency_mhz", target.frequency_mhz)),
+            int(candidate_data.get("voltage_mv", target.voltage_mv)),
+        )
+
+        if stage == "return_baseline":
+            safety = self.voltage_safety(
+                observation,
+                origin.voltage_mv,
+                settling=True,
             )
-            fallback = OperatingPoint(
-                max(
-                    self.min_frequency,
-                    observation.point.frequency_mhz - self.frequency_step_mhz,
-                ),
-                origin_point.voltage_mv,
-            )
-            reason = (
-                "Timing-margin voltage trial lost safety headroom; rolling voltage "
-                f"back and derating to {fallback.frequency_mhz}MHz/"
-                f"{fallback.voltage_mv}mV. "
-                + "; ".join(safety["failed_gates"])
-            )
-            self._reject(observation.point, observation, reason, now)
-            if origin_point != observation.point:
-                self._reject(
-                    origin_point,
-                    observation,
-                    f"Low-margin origin is cooling down after its diagnostic "
-                    f"probe lost safety headroom. {reason}",
-                    now,
+            if not safety["eligible"]:
+                reason = (
+                    "A-B-A baseline return encountered a hard safety failure; "
+                    "derating before any learned floor is accepted. "
+                    + "; ".join(safety["failed_gates"])
                 )
-            self.active_trial = None
-            self.derating = {
-                "reason": reason,
-                "origin_voltage_mv": fallback.voltage_mv,
-                "origin_point": origin_point.as_dict(),
-                "started_at_epoch": now,
-            }
-            self.phase = TimingMarginPhase.DERATE
+                return self._rollback_trial(
+                    trial, observation, now, reason, safety=safety
+                )
+            returned_snapshot = self._snapshot(observation, signals)
+            baseline_issues = self._snapshot_issue_categories(
+                trial.get("baseline") or {}
+            )
+            returned_issues = self._issue_categories(signals)
+            reproduced_issues = sorted(baseline_issues & returned_issues)
+            if not reproduced_issues:
+                trial_id = trial.get("trial_id")
+                self.active_trial = None
+                self.derating = None
+                self.phase = TimingMarginPhase.HOLD
+                return self._decision(
+                    True,
+                    "aba_inconclusive",
+                    None,
+                    "A-B-A baseline return did not reproduce any original "
+                    "timing-margin symptom. The VCORE candidate is not being "
+                    "learned because its apparent improvement may have been "
+                    "environmental or workload drift.",
+                    trial_id=trial_id,
+                    baseline_issue_categories=sorted(baseline_issues),
+                    returned_issue_categories=sorted(returned_issues),
+                    baseline_after=returned_snapshot,
+                )
+            trial["return_baseline"] = returned_snapshot
+            trial["reproduced_issue_categories"] = reproduced_issues
+            trial["aba_verified"] = True
+            trial["stage"] = "restore_candidate"
+            trial["target"] = candidate.as_dict()
+            trial["settling_windows_remaining"] = min(
+                1, self.policy.settling_windows
+            )
+            trial["thermal_history"] = []
+            self.active_trial = trial
+            self.phase = TimingMarginPhase.RESTORE
             return self._decision(
                 True,
-                "rollback_derate",
-                fallback,
-                reason,
+                "restore_candidate",
+                candidate,
+                f"A-B-A drift baseline captured at {origin.frequency_mhz}MHz/"
+                f"{origin.voltage_mv}mV; restoring the qualified candidate "
+                f"{candidate.frequency_mhz}MHz/{candidate.voltage_mv}mV for "
+                "a final hard-safety verification.",
+                trial_id=trial.get("trial_id"),
+                baseline_after=trial["return_baseline"],
+                reproduced_issue_categories=reproduced_issues,
+            )
+
+        settling_remaining = max(
+            0, int(trial.get("settling_windows_remaining", 0))
+        )
+        history = list(trial.get("thermal_history") or [])
+        if settling_remaining <= 0:
+            history.append(
+                {
+                    "timestamp_epoch": now,
+                    "asic_temp_c": self._round(observation.asic_temp_c, 6),
+                    "vr_temp_c": self._round(observation.vr_temp_c, 6),
+                }
+            )
+            history = history[-self.policy.thermal_regression_windows :]
+        regression_asic = self._thermal_regression_slope(
+            history, "asic_temp_c"
+        )
+        regression_vr = self._thermal_regression_slope(
+            history, "vr_temp_c"
+        )
+        regression_required = self.policy.settling_windows > 0
+        relaxed_for_settling = bool(
+            settling_remaining > 0
+            or (regression_required and len(history) < 2)
+        )
+        safety = self.voltage_safety(
+            observation,
+            target.voltage_mv,
+            settling=relaxed_for_settling,
+            asic_slope_override=regression_asic,
+            vr_slope_override=regression_vr,
+        )
+        trial["thermal_history"] = history
+        trial["thermal_regression"] = {
+            "asic_slope_c_per_min": self._round(regression_asic, 6),
+            "vr_slope_c_per_min": self._round(regression_vr, 6),
+            "sample_count": len(history),
+        }
+        if not safety["eligible"]:
+            reason = (
+                "Timing-margin voltage trial lost "
+                + (
+                    "hard safety headroom during thermal settling"
+                    if relaxed_for_settling
+                    else "settled thermal/electrical safety headroom"
+                )
+                + "; rolling voltage back and derating. "
+                + "; ".join(safety["failed_gates"])
+            )
+            return self._rollback_trial(
+                trial, observation, now, reason, safety=safety
+            )
+
+        if settling_remaining > 0:
+            trial["settling_windows_remaining"] = settling_remaining - 1
+            if trial["settling_windows_remaining"] == 0:
+                trial["thermal_history"] = []
+            self.active_trial = trial
+            self.phase = TimingMarginPhase.SETTLING
+            return self._decision(
+                True,
+                "hold",
+                None,
+                f"Timing-margin voltage trial is thermally settling at "
+                f"{observation.point.frequency_mhz}MHz/"
+                f"{observation.point.voltage_mv}mV; "
+                f"{trial['settling_windows_remaining']} stabilization "
+                "window(s) remain. Hard safety gates remain active.",
+                trial_id=trial.get("trial_id"),
+                voltage_safety=safety,
+            )
+        if regression_required and len(history) < 2:
+            self.active_trial = trial
+            self.phase = TimingMarginPhase.SETTLING
+            return self._decision(
+                True,
+                "hold",
+                None,
+                f"Timing-margin voltage trial completed its configured settling "
+                f"interval at {observation.point.frequency_mhz}MHz/"
+                f"{observation.point.voltage_mv}mV; collecting one additional "
+                "window so steady-state thermal slope is based on multiple "
+                "completed windows.",
+                trial_id=trial.get("trial_id"),
                 voltage_safety=safety,
             )
 
-        baseline_actual = self._finite((trial.get("baseline") or {}).get("actual_voltage_mv"))
+        baseline_actual = self._finite(
+            (trial.get("baseline") or {}).get("actual_voltage_mv")
+        )
         actual_delta = (
             observation.actual_voltage_mv - baseline_actual
             if baseline_actual is not None
@@ -845,16 +1485,42 @@ class TimingMarginController:
         )
         comparison["actual_voltage_delta_mv"] = self._round(actual_delta, 3)
         comparison["actual_voltage_change_verified"] = actual_applied
-        # A response cannot be attributed to VCORE when readback shows that the
-        # requested voltage step was not physically applied.
+        comparison["thermal_regression"] = dict(
+            trial.get("thermal_regression") or {}
+        )
+        comparison["baseline_after"] = trial.get("return_baseline")
         if not actual_applied:
             successful = False
             partial = False
 
+        if stage == "restore_candidate":
+            if successful and actual_applied:
+                return self._qualify_trial(
+                    trial, observation, comparison, now
+                )
+            reason = (
+                "A-B-A candidate restore did not reproduce the qualified "
+                "all-domain response; rolling back and derating."
+            )
+            return self._rollback_trial(
+                trial,
+                observation,
+                now,
+                reason,
+                safety=safety,
+                comparison=comparison,
+            )
+
         if successful and actual_applied:
             trial["confirmations"] = int(trial.get("confirmations", 0)) + 1
+            required_confirmations = int(
+                trial.get(
+                    "required_confirmations",
+                    self.policy.confirmation_windows,
+                )
+            )
             self.phase = TimingMarginPhase.CONFIRM
-            if trial["confirmations"] < self.policy.confirmation_windows:
+            if trial["confirmations"] < required_confirmations:
                 self.active_trial = trial
                 return self._decision(
                     True,
@@ -862,56 +1528,33 @@ class TimingMarginController:
                     None,
                     f"Timing-margin probe restored a qualified all-domain response; "
                     f"confirming window {trial['confirmations']}/"
-                    f"{self.policy.confirmation_windows} at "
+                    f"{required_confirmations} at "
                     f"{observation.point.frequency_mhz}MHz/"
                     f"{observation.point.voltage_mv}mV.",
                     trial_id=trial.get("trial_id"),
                     comparison=comparison,
                 )
-
-            floor_key = str(observation.point.frequency_mhz)
-            previous_floor = self.learned_floors.get(floor_key) or {}
-            self.learned_floors[floor_key] = {
-                "frequency_mhz": observation.point.frequency_mhz,
-                "voltage_mv": max(
-                    observation.point.voltage_mv,
-                    int(previous_floor.get("voltage_mv", self.min_voltage)),
-                ),
-                "qualified_at_epoch": now,
-                "expires_at_epoch": now
-                + self.policy.learned_floor_ttl_seconds,
-                "asic_temp_c": self._round(observation.asic_temp_c, 3),
-                "outdoor_temperature_c": self._round(
-                    observation.outdoor_temperature_c, 3
-                ),
-                "trial_id": trial.get("trial_id"),
-            }
-            origin_data = trial.get("origin") or {}
-            origin = OperatingPoint(
-                int(origin_data.get("frequency_mhz", observation.point.frequency_mhz)),
-                int(origin_data.get("voltage_mv", self.min_voltage)),
-            )
-            self._reject(
-                origin,
-                observation,
-                f"replaced by qualified {observation.point.voltage_mv}mV timing floor",
-                now,
-            )
-            trial_id = trial.get("trial_id")
-            self.active_trial = None
-            self.phase = TimingMarginPhase.QUALIFIED
-            return self._decision(
-                True,
-                "qualified",
-                None,
-                f"Timing-margin trial {trial_id} qualified "
-                f"{observation.point.frequency_mhz}MHz/"
-                f"{observation.point.voltage_mv}mV with productive domains and "
-                "acceptable errors. The learned VCORE floor will guide subsequent "
-                "bridge and optimizer candidates.",
-                trial_id=trial_id,
-                comparison=comparison,
-                learned_floor=self.learned_floors[floor_key],
+            if self.policy.aba_verification_enabled:
+                trial["candidate_point"] = observation.point.as_dict()
+                trial["candidate_comparison"] = comparison
+                trial["stage"] = "return_baseline"
+                trial["target"] = origin.as_dict()
+                self.active_trial = trial
+                self.phase = TimingMarginPhase.RETURN
+                return self._decision(
+                    True,
+                    "return_to_baseline",
+                    origin,
+                    f"Timing-margin candidate passed settled confirmation at "
+                    f"{observation.point.frequency_mhz}MHz/"
+                    f"{observation.point.voltage_mv}mV; returning once to "
+                    f"{origin.voltage_mv}mV for an A-B-A drift check before "
+                    "learning the voltage floor.",
+                    trial_id=trial.get("trial_id"),
+                    comparison=comparison,
+                )
+            return self._qualify_trial(
+                trial, observation, comparison, now
             )
 
         if partial:
@@ -921,13 +1564,36 @@ class TimingMarginController:
                 trial.get("no_improvement_steps", 0)
             ) + 1
 
-        origin = trial.get("origin") or {}
-        origin_voltage = int(origin.get("voltage_mv", self.min_voltage))
+        origin_voltage = origin.voltage_mv
         current_boost = observation.point.voltage_mv - origin_voltage
-        next_voltage = observation.point.voltage_mv + self.policy.voltage_step_mv
+        current_pressure = self._cooling_pressure(observation)
+        pressure_during_trial = bool(
+            (trial.get("cooling_pressure") or {}).get("active")
+            or current_pressure["active"]
+        )
+        voltage_step = self.policy.voltage_step_mv
+        if pressure_during_trial:
+            voltage_step = max(
+                1,
+                min(
+                    voltage_step,
+                    self.policy.cooling_pressure_voltage_step_mv,
+                ),
+            )
+            trial["required_confirmations"] = max(
+                int(
+                    trial.get(
+                        "required_confirmations",
+                        self.policy.confirmation_windows,
+                    )
+                ),
+                self.policy.confirmation_windows
+                + self.policy.cooling_pressure_extra_confirmations,
+            )
+        next_voltage = observation.point.voltage_mv + voltage_step
         can_continue = (
             next_voltage <= self.max_voltage
-            and current_boost + self.policy.voltage_step_mv
+            and current_boost + voltage_step
             <= self.policy.max_probe_boost_mv
             and (
                 partial
@@ -936,16 +1602,28 @@ class TimingMarginController:
             )
         )
         if can_continue:
-            next_safety = self.voltage_safety(observation, next_voltage)
+            next_safety = self.voltage_safety(
+                observation,
+                next_voltage,
+                settling=True,
+            )
             can_continue = next_safety["eligible"]
         else:
             next_safety = safety
 
         if can_continue:
-            next_point = OperatingPoint(observation.point.frequency_mhz, next_voltage)
+            next_point = OperatingPoint(
+                observation.point.frequency_mhz, next_voltage
+            )
             trial["target"] = next_point.as_dict()
+            trial["candidate_point"] = next_point.as_dict()
+            trial["stage"] = "candidate"
             trial["boost_mv"] = next_voltage - origin_voltage
             trial["confirmations"] = 0
+            trial["settling_windows_remaining"] = (
+                self.policy.settling_windows
+            )
+            trial["thermal_history"] = []
             trial.setdefault("attempted_voltages_mv", []).append(next_voltage)
             self.active_trial = trial
             self.phase = TimingMarginPhase.PROBE
@@ -959,9 +1637,10 @@ class TimingMarginController:
                 "voltage_probe",
                 next_point,
                 f"Timing-margin probe {qualifier}. Testing another "
-                f"{self.policy.voltage_step_mv}mV step at the same "
+                f"{voltage_step}mV step at the same "
                 f"{next_point.frequency_mhz}MHz ({next_point.voltage_mv}mV total, "
-                f"+{trial['boost_mv']}mV from baseline).",
+                f"+{trial['boost_mv']}mV from baseline) with a fresh thermal "
+                "settling interval.",
                 trial_id=trial.get("trial_id"),
                 comparison=comparison,
                 voltage_safety=next_safety,
@@ -970,42 +1649,14 @@ class TimingMarginController:
         reason = (
             f"Bounded timing-margin voltage diagnosis did not produce a qualified "
             f"all-domain result within +{current_boost}mV. The failed pair is "
-            "cooling down and frequency will be reduced without further VCORE."
+            "entering adaptive cooldown and frequency will be reduced."
         )
-        origin_point = OperatingPoint(
-            int(origin.get("frequency_mhz", observation.point.frequency_mhz)),
-            origin_voltage,
-        )
-        self._reject(origin_point, observation, reason, now)
-        if observation.point != origin_point:
-            self._reject(
-                observation.point,
-                observation,
-                f"Ineffective timing-margin probe is cooling down. {reason}",
-                now,
-            )
-        fallback = OperatingPoint(
-            max(
-                self.min_frequency,
-                observation.point.frequency_mhz - self.frequency_step_mhz,
-            ),
-            origin_voltage,
-        )
-        trial_id = trial.get("trial_id")
-        self.active_trial = None
-        self.derating = {
-            "reason": reason,
-            "origin_voltage_mv": origin_voltage,
-            "origin_point": origin_point.as_dict(),
-            "started_at_epoch": now,
-        }
-        self.phase = TimingMarginPhase.DERATE
-        return self._decision(
-            True,
-            "rollback_derate",
-            fallback,
+        return self._rollback_trial(
+            trial,
+            observation,
+            now,
             reason,
-            trial_id=trial_id,
+            safety=safety,
             comparison=comparison,
         )
 
@@ -1167,7 +1818,15 @@ class TimingMarginController:
         now = time.time() if now is None else float(now)
         floor = self.minimum_voltage_for_frequency(candidate.frequency_mhz, now)
         if candidate.voltage_mv < floor:
-            safety = self.voltage_safety(observation, floor)
+            cooling_pressure = self._cooling_pressure(observation)
+            prepared_voltage = floor
+            if cooling_pressure["active"]:
+                prepared_voltage = min(
+                    floor,
+                    observation.point.voltage_mv
+                    + int(cooling_pressure["voltage_step_mv"]),
+                )
+            safety = self.voltage_safety(observation, prepared_voltage)
             if safety["eligible"]:
                 # Prepare voltage at the current frequency first so only one
                 # independent variable changes in this evidence window.
@@ -1175,11 +1834,17 @@ class TimingMarginController:
                     "allowed": True,
                     "redirected": True,
                     "point": OperatingPoint(
-                        observation.point.frequency_mhz, floor
+                        observation.point.frequency_mhz, prepared_voltage
                     ),
                     "reason": (
-                        f"Preparing learned {floor}mV timing floor before entering "
-                        f"{candidate.frequency_mhz}MHz."
+                        f"Incrementally preparing learned {floor}mV timing floor "
+                        f"at {prepared_voltage}mV before entering "
+                        f"{candidate.frequency_mhz}MHz"
+                        + (
+                            " under adaptive cooling-pressure limits."
+                            if cooling_pressure["active"]
+                            else "."
+                        )
                     ),
                     "safety": safety,
                 }
@@ -1275,6 +1940,11 @@ class TimingMarginController:
             "current_point": self.current_point.as_dict(),
             "active_trial": active,
             "derating": dict(self.derating) if self.derating else None,
+            "bridge_frontier": (
+                dict(self.bridge_frontier)
+                if self.bridge_frontier is not None
+                else None
+            ),
             "last_reason": self.last_reason,
             "last_signal": self.last_signal,
             "last_voltage_safety": self.last_safety,
@@ -1315,6 +1985,7 @@ class TimingMarginController:
             <= max(
                 self.policy.evidence_ttl_seconds,
                 self.policy.retry_cooldown_seconds,
+                self.policy.retry_max_cooldown_seconds,
             )
         }
 
@@ -1325,6 +1996,7 @@ class TimingMarginController:
             "records": self.records,
             "learned_floors": self.learned_floors,
             "rejected_pairs": self.rejected_pairs,
+            "bridge_frontier": self.bridge_frontier,
             "active_trial": self.active_trial,
             "derating": self.derating,
             "phase": self.phase.value,
@@ -1380,6 +2052,11 @@ class TimingMarginController:
                 payload = json.load(handle)
             if not isinstance(payload, dict):
                 raise ValueError("timing-margin state must be an object")
+            try:
+                saved_version = int(payload.get("version", 1))
+            except (TypeError, ValueError):
+                saved_version = 1
+            self._state_upgrade_loaded = saved_version < self.STATE_VERSION
             saved_context = payload.get("device_context")
             saved_fingerprint = (
                 saved_context.get("fingerprint")
@@ -1405,6 +2082,53 @@ class TimingMarginController:
             self.records = dict(payload.get("records") or {})
             self.learned_floors = dict(payload.get("learned_floors") or {})
             self.rejected_pairs = dict(payload.get("rejected_pairs") or {})
+            loaded_frontier = payload.get("bridge_frontier")
+            self.bridge_frontier = (
+                dict(loaded_frontier)
+                if isinstance(loaded_frontier, dict)
+                else None
+            )
+            # The prior rejection policy applied the tight steady-state slope
+            # gate immediately after a VCORE change. Settling-aware policy v2
+            # cannot treat those failures as causal frontier evidence. Preserve
+            # their reason for audit, but retire their cooldown and count so the
+            # corrected bounded trial receives fresh evidence.
+            migrated_rejections = False
+            for item in self.rejected_pairs.values():
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    policy_version = int(
+                        item.get("rejection_policy_version", 1)
+                    )
+                except (TypeError, ValueError):
+                    policy_version = 1
+                if policy_version >= self.REJECTION_POLICY_VERSION:
+                    continue
+                item["superseded_failures"] = int(
+                    item.get("failures", 0)
+                )
+                item["failures"] = 0
+                item["cooldown_seconds"] = 0
+                item["cooldown_until_epoch"] = 0.0
+                item["superseded_by_rejection_policy_version"] = (
+                    self.REJECTION_POLICY_VERSION
+                )
+                migrated_rejections = True
+            if isinstance(self.bridge_frontier, dict):
+                try:
+                    frontier_policy_version = int(
+                        self.bridge_frontier.get(
+                            "rejection_policy_version", 1
+                        )
+                    )
+                except (TypeError, ValueError):
+                    frontier_policy_version = 1
+                if frontier_policy_version < self.REJECTION_POLICY_VERSION:
+                    self.bridge_frontier = None
+                    migrated_rejections = True
+            if migrated_rejections:
+                self._state_upgrade_loaded = True
             self.trial_sequence = max(0, int(payload.get("trial_sequence", 0)))
             self.last_reason = str(
                 payload.get("last_reason")
@@ -1425,9 +2149,29 @@ class TimingMarginController:
                     origin_voltage = int(origin["voltage_mv"])
                     target_frequency = int(target["frequency_mhz"])
                     target_voltage = int(target["voltage_mv"])
+                    candidate_payload = trial.get("candidate_point") or target
+                    candidate_frequency = int(
+                        candidate_payload["frequency_mhz"]
+                    )
+                    candidate_voltage = int(candidate_payload["voltage_mv"])
                 except (KeyError, TypeError, ValueError):
                     origin_frequency = origin_voltage = -1
                     target_frequency = target_voltage = -1
+                    candidate_frequency = candidate_voltage = -1
+                stage = str(trial.get("stage") or "candidate")
+                target_valid = bool(
+                    target_frequency == origin_frequency
+                    and (
+                        (
+                            stage == "return_baseline"
+                            and target_voltage == origin_voltage
+                        )
+                        or (
+                            stage != "return_baseline"
+                            and origin_voltage < target_voltage <= self.max_voltage
+                        )
+                    )
+                )
                 trial_valid = bool(
                     started is not None
                     and 0.0 <= now - started <= maximum_age
@@ -1435,19 +2179,43 @@ class TimingMarginController:
                     <= origin_frequency
                     <= self.max_frequency
                     and self.min_voltage <= origin_voltage <= self.max_voltage
-                    and target_frequency == origin_frequency
-                    and origin_voltage < target_voltage <= self.max_voltage
-                    and target_voltage - origin_voltage
+                    and target_valid
+                    and candidate_frequency == origin_frequency
+                    and origin_voltage < candidate_voltage <= self.max_voltage
+                    and candidate_voltage - origin_voltage
                     <= self.policy.max_probe_boost_mv
                     and isinstance(trial.get("baseline"), dict)
                 )
                 if trial_valid:
                     self.active_trial = dict(trial)
+                    # State version 3 did not persist the richer trial-stage
+                    # evidence.  Preserve the in-flight diagnosis while
+                    # requiring the newly configured settling/verification
+                    # behavior after an upgrade.
+                    self.active_trial.setdefault("stage", stage)
+                    self.active_trial.setdefault(
+                        "candidate_point", candidate_payload
+                    )
+                    self.active_trial.setdefault(
+                        "settling_windows_remaining",
+                        self.policy.settling_windows,
+                    )
+                    self.active_trial.setdefault("thermal_history", [])
+                    self.active_trial.setdefault("aba_verified", False)
                     requested_phase = str(payload.get("phase") or "")
-                    self.phase = (
-                        TimingMarginPhase.CONFIRM
-                        if requested_phase == TimingMarginPhase.CONFIRM.value
-                        else TimingMarginPhase.PROBE
+                    phase_map = {
+                        phase.value: phase
+                        for phase in (
+                            TimingMarginPhase.PROBE,
+                            TimingMarginPhase.SETTLING,
+                            TimingMarginPhase.CONFIRM,
+                            TimingMarginPhase.RETURN,
+                            TimingMarginPhase.RESTORE,
+                        )
+                    }
+                    self.phase = phase_map.get(
+                        requested_phase,
+                        TimingMarginPhase.PROBE,
                     )
 
             derating = payload.get("derating")

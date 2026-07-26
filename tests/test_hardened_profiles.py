@@ -1,0 +1,422 @@
+import json
+import os
+import tempfile
+import unittest
+from types import SimpleNamespace
+
+from hardened_profiles import HardenedProfileRegistry, HardeningPolicy
+
+
+DEVICE_CONTEXT = {
+    "capability_id": "bitaxe-gamma-600",
+    "asic_model": "BM1370",
+    "board_version": "601",
+    "firmware_version": "v2.14.2",
+    "firmware_major": 2,
+    "asic_count": 1,
+    "fingerprint": "firmware-context-a",
+}
+
+
+def observation(
+    *,
+    hashrate=2100.0,
+    p10=2050.0,
+    error=0.2,
+    power=35.0,
+    asic_temp=58.0,
+    vr_temp=70.0,
+    outdoor=30.0,
+    humidity=30.0,
+    frequency=1000.0,
+    voltage=1250.0,
+    valid=True,
+    fault=False,
+    paused=False,
+    domain_ratio=0.92,
+    collapsed=(),
+    yield_ratio=0.95,
+):
+    return SimpleNamespace(
+        valid=valid,
+        mining_paused=paused,
+        fault_active=fault,
+        median_hashrate_ghs=hashrate,
+        p10_hashrate_ghs=p10,
+        hashrate_mad_ghs=20.0,
+        actual_frequency_mhz=frequency,
+        actual_voltage_mv=voltage,
+        asic_temp_c=asic_temp,
+        vr_temp_c=vr_temp,
+        power_w=power,
+        error_pct=error,
+        min_input_voltage_mv=5200.0,
+        expected_yield_ratio=yield_ratio,
+        domain_min_median_ratio=domain_ratio,
+        collapsed_domain_indexes=collapsed,
+        joules_per_th=power / (hashrate / 1000.0),
+        fan_speed_pct=80.0,
+        fan_rpm=5000.0,
+        outdoor_temperature_c=outdoor,
+        outdoor_humidity_pct=humidity,
+        outdoor_dew_point_c=10.0,
+        asic_outdoor_delta_c=asic_temp - outdoor,
+        vr_outdoor_delta_c=vr_temp - outdoor,
+        weather_valid_ratio=1.0 if outdoor is not None else 0.0,
+    )
+
+
+class HardenedProfileRegistryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.temp.name, "hardened.json")
+        self.policy = HardeningPolicy(
+            min_eligible_windows=2,
+            min_recent_eligible_windows=1,
+            soak_seconds=120.0,
+            required_distinct_days=1,
+            required_restart_tests=1,
+            post_restart_soak_seconds=60.0,
+            restart_reconnect_timeout_seconds=120.0,
+            auto_restart_tests_enabled=True,
+            restart_test_interval_seconds=0.0,
+            max_network_gap_seconds=300.0,
+            failure_probation_seconds=0.0,
+            recovery_soak_seconds=60.0,
+            weather_guardband_c=2.0,
+            min_weather_span_c=4.0,
+            max_profile_age_seconds=86400.0,
+            restore_min_level="restart_qualified",
+        )
+        self.registry = HardenedProfileRegistry(
+            self.path,
+            "mac:1cdbd455a8dc",
+            DEVICE_CONTEXT,
+            "garage-summer",
+            self.policy,
+        )
+        self.point = {"frequency_mhz": 1000, "voltage_mv": 1250}
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def record(
+        self,
+        *,
+        now,
+        outdoor=30.0,
+        window_id=None,
+        point=None,
+        obs=None,
+    ):
+        point = point or self.point
+        obs = obs or observation(
+            outdoor=outdoor,
+            frequency=point["frequency_mhz"],
+            voltage=point["voltage_mv"],
+        )
+        return self.registry.observe(
+            point,
+            obs,
+            window_seconds=60.0,
+            session_id="session-a",
+            window_id=window_id or f"window-{now}",
+            environment_bucket=f"outdoor-{round(outdoor):+03d}C",
+            max_asic_temp_c=65.0,
+            max_vr_temp_c=89.0,
+            max_power_w=44.0,
+            max_error_pct=1.0,
+            min_input_voltage_mv=4750.0,
+            now=now,
+        )
+
+    def soak_qualify(self):
+        self.record(now=1000.0, outdoor=27.0)
+        self.record(now=1060.0, outdoor=33.0)
+        return self.registry.mark_optimizer_qualified(
+            self.point,
+            "maximum",
+            summary={"robust_hashrate_ghs": 2100.0},
+            environment_bucket="outdoor-+30C",
+            session_id="session-a",
+            now=1061.0,
+        )
+
+    def restart_qualify(self):
+        self.soak_qualify()
+        test_id = self.registry.begin_restart_test(
+            self.point,
+            source="test",
+            now=1070.0,
+        )
+        self.assertIsNotNone(test_id)
+        self.registry.note_planned_reconnect(
+            self.point,
+            self.point,
+            session_id="session-a",
+            now=1080.0,
+        )
+        result = self.record(now=1140.0, outdoor=30.0)
+        self.assertEqual(result["profile"]["level"], "restart_qualified")
+        return result
+
+    def test_persists_environment_and_performance_evidence(self):
+        first = self.record(now=1000.0, outdoor=27.0)
+        second = self.record(now=1060.0, outdoor=33.0)
+
+        self.assertTrue(first["eligible"])
+        self.assertEqual(second["profile"]["eligible_windows"], 2)
+        self.assertEqual(second["profile"]["weather"]["temperature_c_min"], 27.0)
+        self.assertEqual(second["profile"]["weather"]["temperature_c_max"], 33.0)
+        self.assertAlmostEqual(
+            second["profile"]["performance"]["hashrate_median_ghs"], 2100.0
+        )
+        self.assertTrue(os.path.exists(self.path))
+        with open(self.path, "r", encoding="utf-8") as handle:
+            persisted = json.load(handle)
+        self.assertEqual(persisted["device_id"], "mac:1cdbd455a8dc")
+
+    def test_optimizer_soak_and_restart_accreditation_are_distinct(self):
+        qualified = self.soak_qualify()
+        self.assertEqual(qualified["level"], "soak_qualified")
+        ready, reason = self.registry.should_start_restart_test(
+            self.point, now=1070.0
+        )
+        self.assertTrue(ready)
+        self.assertIn("needs 1 restart test", reason)
+
+        final = self.restart_qualify()
+        self.assertEqual(
+            final["profile"]["restart_tests"]["passed_after_failure"], 1
+        )
+        ready, _ = self.registry.should_start_restart_test(
+            self.point, now=1200.0
+        )
+        self.assertFalse(ready)
+
+    def test_planned_restart_must_return_to_exact_profile(self):
+        self.soak_qualify()
+        self.registry.begin_restart_test(
+            self.point, source="test", now=1070.0
+        )
+        result = self.registry.note_planned_reconnect(
+            self.point,
+            {"frequency_mhz": 975, "voltage_mv": 1250},
+            now=1080.0,
+        )
+        self.assertIsNone(result["restart_tests"]["pending"])
+        self.assertEqual(
+            result["restart_tests"]["recent"][-1]["outcome"], "failed"
+        )
+
+    def test_restart_test_times_out_without_verified_reconnect(self):
+        self.soak_qualify()
+        self.registry.begin_restart_test(
+            self.point, source="test", now=1070.0
+        )
+        self.registry.should_start_restart_test(self.point, now=1191.0)
+        status = self.registry.status(
+            current_point=self.point, now=1191.0
+        )["current_profile"]
+        self.assertIsNone(status["restart_tests"]["pending"])
+        self.assertEqual(
+            status["restart_tests"]["recent"][-1]["failure_reason"],
+            "planned restart did not produce a verified reconnect before the timeout",
+        )
+
+    def test_failure_resets_selection_facing_evidence_and_qualification(self):
+        self.restart_qualify()
+        failed = self.registry.record_failure(
+            self.point,
+            "regulator_off",
+            environment={"temperature_c": 31.0},
+            now=1200.0,
+        )
+        self.assertEqual(failed["level"], "candidate")
+        self.assertEqual(failed["since_failure_windows"], 0)
+        self.assertEqual(failed["performance"]["sample_count"], 0)
+        self.assertEqual(failed["weather"]["valid_windows"], 0)
+        self.assertFalse(failed["recovery_eligible"])
+
+    def test_hard_limits_reject_bad_windows(self):
+        result = self.record(
+            now=1000.0,
+            obs=observation(
+                error=5.0,
+                asic_temp=66.0,
+                frequency=1000.0,
+                voltage=1250.0,
+                collapsed=(2,),
+            ),
+        )
+        self.assertFalse(result["eligible"])
+        self.assertIn("error_limit", result["reasons"])
+        self.assertIn("asic_temperature_limit", result["reasons"])
+        self.assertIn("collapsed_domain", result["reasons"])
+        self.assertEqual(result["profile"]["eligible_windows"], 0)
+
+    def test_restore_selection_requires_guarded_weather_match(self):
+        self.restart_qualify()
+        self.registry.request_recovery_restore(
+            {"frequency_mhz": 1100, "voltage_mv": 1300},
+            "unexpected_reset",
+            now=1200.0,
+        )
+        selected = self.registry.choose_restore_target(
+            outdoor_temperature_c=30.0,
+            runtime_max_frequency_mhz=1050,
+            max_voltage_mv=1300,
+            now=1201.0,
+        )
+        self.assertEqual(selected["point"], self.point)
+
+        # A fresh request at the edge of the observed range must not consume
+        # the configured 2C safety margin.
+        self.registry.request_recovery_restore(
+            {"frequency_mhz": 1100, "voltage_mv": 1300},
+            "unexpected_reset",
+            now=1210.0,
+        )
+        selected = self.registry.choose_restore_target(
+            outdoor_temperature_c=33.0,
+            runtime_max_frequency_mhz=1050,
+            max_voltage_mv=1300,
+            now=1211.0,
+        )
+        self.assertIsNone(selected)
+
+    def test_failed_exact_point_is_never_selected_for_its_restore_request(self):
+        self.restart_qualify()
+        self.registry.request_recovery_restore(
+            self.point,
+            "regulator_off",
+            now=1200.0,
+        )
+        selected = self.registry.choose_restore_target(
+            outdoor_temperature_c=30.0,
+            runtime_max_frequency_mhz=1050,
+            max_voltage_mv=1300,
+            now=1201.0,
+        )
+        self.assertIsNone(selected)
+
+    def test_restore_steps_prepare_voltage_before_clock(self):
+        step = self.registry.next_restore_point(
+            {"frequency_mhz": 525, "voltage_mv": 1150},
+            self.point,
+            runtime_max_frequency_mhz=1200,
+            max_voltage_mv=1340,
+        )
+        self.assertEqual(
+            step, {"frequency_mhz": 525, "voltage_mv": 1160}
+        )
+
+        step = self.registry.next_restore_point(
+            {"frequency_mhz": 525, "voltage_mv": 1250},
+            self.point,
+            runtime_max_frequency_mhz=1200,
+            max_voltage_mv=1340,
+        )
+        self.assertEqual(
+            step, {"frequency_mhz": 550, "voltage_mv": 1250}
+        )
+
+    def test_successful_recovery_soak_completes_restore_request(self):
+        self.restart_qualify()
+        self.registry.request_recovery_restore(
+            {"frequency_mhz": 1100, "voltage_mv": 1300},
+            "unexpected_reset",
+            now=1200.0,
+        )
+        selected = self.registry.choose_restore_target(
+            outdoor_temperature_c=30.0,
+            runtime_max_frequency_mhz=1050,
+            max_voltage_mv=1300,
+            now=1201.0,
+        )
+        self.assertIsNotNone(selected)
+        self.registry.begin_recovery_soak(
+            self.point, session_id="session-a", now=1210.0
+        )
+        result = self.record(now=1270.0, outdoor=30.0)
+        self.assertIn(
+            result["profile"]["level"],
+            {"recovery_certified", "environment_hardened"},
+        )
+        self.assertEqual(
+            self.registry.restore_request()["status"], "completed"
+        )
+
+    def test_firmware_and_cooling_contexts_are_isolated(self):
+        self.record(now=1000.0)
+        changed_context = dict(DEVICE_CONTEXT)
+        changed_context["firmware_version"] = "v3.0.0"
+        changed_context["fingerprint"] = "firmware-context-b"
+        other = HardenedProfileRegistry(
+            self.path,
+            "mac:1cdbd455a8dc",
+            changed_context,
+            "garage-summer",
+            self.policy,
+        )
+        status = other.status(now=1100.0)
+        self.assertEqual(status["profile_count"], 0)
+        self.assertNotEqual(status["context_id"], self.registry.context_id)
+
+        original = HardenedProfileRegistry(
+            self.path,
+            "mac:1cdbd455a8dc",
+            DEVICE_CONTEXT,
+            "garage-summer",
+            self.policy,
+        )
+        self.assertEqual(original.status(now=1100.0)["profile_count"], 1)
+
+    def test_duplicate_window_is_not_double_counted(self):
+        self.record(now=1000.0, window_id="same")
+        duplicate = self.record(now=1001.0, window_id="same")
+        self.assertFalse(duplicate["recorded"])
+        self.assertEqual(duplicate["reason"], "duplicate_window")
+        self.assertEqual(duplicate["profile"]["eligible_windows"], 1)
+
+    def test_short_router_outage_preserves_but_does_not_add_to_soak(self):
+        self.record(now=1000.0)
+        self.record(now=1060.0)
+        preserved = self.registry.note_network_reconnect(
+            self.point,
+            self.point,
+            outage_seconds=130.0,
+            now=1190.0,
+        )
+        self.assertTrue(preserved)
+        before = self.registry.status(
+            current_point=self.point, now=1190.0
+        )["current_profile"]
+        self.assertEqual(before["eligible_hours"], round(120.0 / 3600.0, 3))
+
+        after = self.record(now=1250.0)
+        self.assertEqual(after["profile"]["eligible_windows"], 3)
+        self.assertEqual(
+            after["profile"]["longest_continuous_hours"],
+            round(180.0 / 3600.0, 3),
+        )
+
+    def test_long_router_outage_breaks_continuous_soak(self):
+        self.record(now=1000.0)
+        self.record(now=1060.0)
+        preserved = self.registry.note_network_reconnect(
+            self.point,
+            self.point,
+            outage_seconds=301.0,
+            now=1361.0,
+        )
+        self.assertFalse(preserved)
+        after = self.record(now=1421.0)
+        self.assertEqual(
+            after["profile"]["since_failure_longest_continuous_hours"],
+            round(120.0 / 3600.0, 3),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

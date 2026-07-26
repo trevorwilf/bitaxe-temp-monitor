@@ -193,6 +193,39 @@ Once running, access the interface at `http://localhost:5050` or
 > directly to the public internet. Restrict access with a host firewall, VPN, or
 > authenticated reverse proxy.
 
+#### Unattended Windows headless deployment
+
+Headless mode can restore its enabled tuning workers after the controller process
+restarts. Set the following explicit deployment option:
+
+```json
+"headless_autostart_autotune": true
+```
+
+Then install the current-user scheduled task from PowerShell:
+
+```powershell
+.\scripts\install-windows-task.ps1
+```
+
+The task starts at user logon, runs from the repository directory, prevents
+duplicate task instances, and has no execution-time limit. `run-headless.ps1`
+remains alive as a watchdog and restarts the controller one minute after an
+unexpected exit. It checks the local health endpoint before launch, so it waits
+without duplicating an already-running manual controller and takes over only if
+that controller later disappears. The headless supervisor checks every five
+minutes and relaunches enabled miner workers if they unexpectedly end; normal
+Bitaxe crash recovery continues inside the existing worker.
+
+An additional one-minute scheduled trigger is the outer watchdog. Windows does
+not apply `RestartOnFailure` when a task is classified as externally stopped, so
+the repeating trigger relaunches a missing watchdog. While the task is healthy,
+`IgnoreNew` makes those trigger ticks no-ops and no duplicate process is created.
+
+The scheduled task only starts the controller and does not weaken any tuning
+authorization. Active mode still requires its device-specific Commission receipt,
+capability checks, recovery gates, and setting verification.
+
 -----
 
 ## Deployment with Docker (Recommended for Servers)
@@ -367,8 +400,10 @@ The controller deliberately separates two questions:
    that could confirm or reject the diagnosis.
 2. **Is a voltage experiment independently safe?** Valid telemetry, no pause/fault,
    ASIC and VR temperature guardbands and slopes, input-voltage reserve, power
-   reserve, fan reserve, the configured VCORE ceiling, and actual-VCORE telemetry are
-   mandatory gates. Diagnostic evidence never overrides a failed safety gate.
+   reserve, a healthy fan tachometer, the configured VCORE ceiling, and
+   actual-VCORE telemetry are mandatory gates. Diagnostic evidence never overrides a
+   failed safety gate. High fan duty activates stricter cooling-pressure policy
+   instead of failing this test by itself.
 
 When both answers support a test, the controller holds frequency constant and requests
 only a 5 mV VCORE increase by default. It then verifies that firmware-reported actual
@@ -416,10 +451,129 @@ Important settings are available in both Global Settings UIs:
 | `hypertune_timing_min_expected_yield_ratio` | `0.80` | Minimum measured/expected hashrate ratio |
 | `hypertune_timing_temperature_guardband_c` | `4.0` | Required ASIC headroom before adding VCORE |
 | `hypertune_timing_vr_temperature_guardband_c` | `4.0` | Required regulator headroom before adding VCORE |
-| `hypertune_timing_max_power_fraction` | `0.90` | Power-limit fraction allowed before adding VCORE |
-| `hypertune_timing_max_fan_pct` | `90.0` | Fan must remain below this value before adding VCORE |
+| `hypertune_timing_max_power_fraction` | `0.95` | Power-limit fraction allowed before adding VCORE |
+| `hypertune_timing_max_fan_pct` | `90.0` | Compatibility fallback for the cooling-pressure threshold |
 | `hypertune_timing_min_actual_voltage_delta_mv` | `2.0` | Readback change required to prove the VCORE request took effect |
 | `hypertune_timing_environment_retry_delta_c` | `5.0` | Temperature change that can release an environmental retry |
+
+### Reachable-frontier handoff, maximum hardening, and efficient descent
+
+The Active controller now treats the configured minimum frequency as a search
+objective, not a prerequisite for making progress. This matters after recovery:
+the safe bridge may establish a healthy point below the requested 1,000 MHz floor,
+while the immediately higher pair repeatedly fails its bounded timing-margin test.
+After the configured number of failures, that lower point becomes the
+**reachable frontier**. It is passed to normal maximum confirmation instead of
+resetting the optimizer and repeating the same hourly loop.
+
+Failed exact pairs use environment-conditioned hysteresis. Repeated failures extend
+their cooldown up to the configured maximum; a material ASIC or modeled-outdoor
+temperature change releases stale frontier evidence so a genuinely different
+thermal condition can be explored. The persisted timing-margin state includes the
+blocked pair, reachable champion, failure count, environment, and firmware
+fingerprint, so a controller restart does not lose the handoff.
+
+On upgrade to the settling-aware rejection policy, cooldown/frontier counts created
+by the former immediate-slope rule are marked superseded and released. Their reason
+remains in the state file for audit, and conservative learned voltage floors remain
+available, but a historical false transient cannot harden a lower maximum under the
+new policy.
+
+VCORE tests now distinguish thermal settling from steady-state qualification.
+During the settling windows, hard gates remain immediate: ASIC/VR temperature
+limits and guardbands, power, input voltage, firmware fault/pause state, fan
+tachometer, VCORE ceiling, and readback integrity can all abort a trial. Only the
+ordinary near-zero steady-state slope gate is relaxed, and separate runaway-slope
+limits still apply. Once settled, a multi-window temperature regression and the
+domain/error/hash-yield comparison must pass. A successful candidate then follows
+an A-B-A sequence:
+
+1. **A:** record the original frequency/VCORE behavior;
+2. **B:** apply the bounded VCORE increase and require settled improvement;
+3. **A:** return to the original VCORE and require at least one original
+   timing-margin symptom to reappear; otherwise classify the result as
+   inconclusive drift;
+4. **B:** restore the candidate and reproduce the healthy response before learning
+   a durable voltage floor.
+
+After the maximum TH/s frontier is confirmed, the controller parks the exact point
+in `maximum_soak`. It continues recording normal evidence and, when enabled, runs
+the hardened-profile restart tests. Efficiency descent does not begin until the
+point is soak-qualified and (by default) restart-qualified. A controller process
+restart resumes this parked state from the MAC-bound hardening registry rather than
+rediscovering the same maximum. With the supplied 24-hour/two-day and two-restart
+policy, efficiency optimization is intentionally delayed; hard safety and crash
+recovery remain active throughout.
+
+Efficiency trials use a statistical non-inferiority floor. The accepted hashrate
+loss is the larger of measured observation noise, the configured ordinary
+tolerance, and the explicit non-inferiority margin. A lower-voltage point is only
+promoted when it improves efficiency without crossing that measured TH/s floor.
+
+| Setting | Default | Purpose |
+|---|---:|---|
+| `hypertune_bridge_frontier_handoff_failures` | `2` | Repeated failures immediately above a healthy below-floor bridge point before it is treated as the reachable maximum frontier |
+| `hypertune_timing_retry_cooldown_seconds` | `3600` | First failed-pair cooldown |
+| `hypertune_timing_retry_backoff_multiplier` | `4.0` | Per-failure cooldown multiplier |
+| `hypertune_timing_retry_max_cooldown_seconds` | `86400` | Maximum failed-pair cooldown |
+| `hypertune_timing_settling_windows` | `2` | Post-VCORE windows classified as thermal settling |
+| `hypertune_timing_settling_max_temperature_slope_c_per_min` | `0.75` | Immediate ASIC runaway limit during settling |
+| `hypertune_timing_settling_max_vr_temperature_slope_c_per_min` | `1.0` | Immediate VR runaway limit during settling |
+| `hypertune_timing_thermal_regression_windows` | `4` | Settled samples retained for the thermal trend gate |
+| `hypertune_timing_aba_verification_enabled` | `true` | Requires the complete A-B-A-B voltage response before learning a floor |
+| `hypertune_maximum_soak_enabled` | `true` | Parks a confirmed maximum for long-horizon hardening |
+| `hypertune_maximum_soak_require_restart_qualification` | `true` | Delays efficiency descent until restart qualification |
+| `hypertune_efficiency_noninferiority_margin_pct` | `0.5` | Minimum statistical TH/s margin protected during efficiency descent |
+
+### Compact evidence, incident coalescing, and offline policy replay
+
+Structured event journals remain the lossless audit source. Repeated diagnostic
+incidents with the same normalized operating-point transition and reason are
+coalesced for the configured window, with periodic snapshots retained so recurring
+behavior remains visible. Crash, regulator-off, identity, recovery, and hard-safety
+incidents always bypass coalescing.
+
+The logger also writes one compact, restart-safe daily aggregate per MAC-derived
+miner key under `logs/structured/summaries/`. It contains session IDs, event and
+setting-change counts, incident counts, and per-frequency/VCORE window counts,
+hashrate range/mean, error, power, maximum ASIC/VR temperature, and modeled outdoor
+temperature range. A controller restart merges into the existing UTC-day file.
+
+| Setting | Default | Purpose |
+|---|---:|---|
+| `hypertune_incident_coalescing_enabled` | `true` | Suppresses redundant diagnostic incident bundles |
+| `hypertune_incident_coalesce_seconds` | `3600` | Signature suppression window |
+| `hypertune_incident_repeat_snapshot_every` | `12` | Writes a fresh bundle on every Nth repeat |
+| `hypertune_daily_summary_enabled` | `true` | Writes compact daily evidence |
+| `hypertune_daily_summary_interval_seconds` | `300` | Maximum aggregate flush interval while events arrive |
+
+`replay_logs.py` performs deterministic, read-only policy analysis against a
+structured session. It reports repeated bridge rollbacks, the sequence at which the
+new reachable-frontier policy would hand off, avoidable later retries, post-VCORE
+settling windows, and detected hard-safety violations. It performs no Bitaxe I/O:
+
+```powershell
+python replay_logs.py "logs\structured\events\hypertune-events-<miner>-<session>.part*.jsonl" `
+  --policy-replay --desired-min-frequency 1000 --handoff-failures 2 `
+  --settling-windows 2
+```
+
+Cooling-pressure policy applies to both the frontier optimizer and timing-margin
+controller:
+
+| Setting | Default | Purpose |
+|---|---:|---|
+| `hypertune_cooling_pressure_enabled` | `true` | Enables evidence-gated exploration at high fan duty |
+| `hypertune_cooling_pressure_fan_pct` | `90.0` | Fan duty that activates cooling-pressure policy |
+| `hypertune_cooling_pressure_frequency_step_mhz` | `5` | Largest upward frequency step while pressure is active |
+| `hypertune_cooling_pressure_voltage_step_mv` | `5` | Largest VCORE step while pressure is active |
+| `hypertune_cooling_pressure_extra_confirmations` | `1` | Additional A-B-A/probe and final qualification evidence |
+| `hypertune_cooling_pressure_temperature_guardband_c` | `6.0` | Required ASIC limit headroom under pressure |
+| `hypertune_cooling_pressure_vr_temperature_guardband_c` | `10.0` | Required regulator limit headroom under pressure |
+| `hypertune_cooling_pressure_max_temperature_slope_c_per_min` | `0.05` | Maximum ASIC temperature trend under pressure |
+| `hypertune_cooling_pressure_max_vr_temperature_slope_c_per_min` | `0.05` | Maximum regulator temperature trend under pressure |
+| `hypertune_cooling_pressure_max_power_fraction` | `0.95` | Upward-exploration ceiling under pressure; 41.8 W with a 44 W hard limit |
+| `hypertune_cooling_pressure_min_fan_rpm` | `500` | Tachometer floor proving the high fan command produces rotation |
 
 ### Fleet identity, per-device policy, and firmware capabilities
 
@@ -571,9 +725,13 @@ A voltage increase is not a routine companion to every frequency increase. The
 optimizer permits one small voltage bridge only after it has bracketed the frequency
 frontier and sees evidence such as deteriorating accepted-work yield or error rate.
 It also requires ASIC/VR temperature guardbands, non-rising temperatures, power and
-input-voltage reserve, and a fan below 100%. A saturated fan does **not** prevent
-frequency-only exploration, but it blocks voltage increases because there is no
-remaining cooling actuator.
+input-voltage reserve, and a healthy fan tachometer. AxeOS fan duty is the output of
+its ASIC-temperature PID, so duty is cooling demand rather than an independent
+hardware temperature limit. At 90% or higher duty, the optimizer enters adaptive
+cooling pressure: it limits upward moves to 5 MHz/5 mV, requires another confirmation,
+and tightens ASIC, VR, slope, power, and fan-tach gates. High duty alone therefore
+does not strand a healthy, thermally flat miner, while direct evidence of inadequate
+cooling still blocks the experiment.
 
 After the maximum profile passes its qualification windows, the optimizer anchors a
 hashrate floor to that measured maximum. It then tests lower voltage first and lower
@@ -591,6 +749,108 @@ unwritable tuning history cannot interrupt live mining, safety, or recovery. A w
 baseline naturally creates a different bucket instead of blindly reusing a winter
 champion. The full design and research notes are in
 [HYPERTUNING_REVIEW.md](HYPERTUNING_REVIEW.md).
+
+### Hardened known-good profiles
+
+Optimizer qualification and recovery accreditation are intentionally separate.
+Reaching a local maximum does **not** make that point a trusted recovery target.
+Every exact requested frequency/VCORE pair now receives a durable, append-style
+evidence ledger in:
+
+`logs/hardened-profiles-<MAC>.json`
+
+The file is keyed by the stable physical-device MAC and retains independent contexts
+for the firmware-capability fingerprint and `hypertune_cooling_profile`. Updating
+firmware, changing board/ASIC family, or changing the cooling label therefore keeps
+the old evidence for audit without allowing it to authorize the new context.
+
+The accreditation ladder is:
+
+1. `candidate` — at least one window passed hard telemetry limits.
+2. `optimizer_qualified` — the reversible optimizer qualified this exact point as
+   maximum-TH or efficient after any attributed failure.
+3. `soak_qualified` — it also passed the configured number of windows, distinct
+   UTC days, failure probation, and continuous healthy soak.
+4. `restart_qualified` — it returned at the exact same requested settings after
+   the configured number of planned Bitaxe restarts, then passed the full
+   post-restart soak each time.
+5. `recovery_certified` — the post-crash hardened restoration path selected it,
+   ramped to it, and completed a sustained recovery soak.
+6. `environment_hardened` — it also accumulated the configured modeled-outdoor
+   temperature span with enough weather-valid evidence.
+
+Accreditation uses hard limits rather than exploration headroom. Each window must
+have valid telemetry, active mining, clear firmware faults, positive median and p10
+hashrate, matching actual frequency/VCORE, acceptable error and expected yield,
+healthy ASIC domains, adequate input voltage, and ASIC/VR/power below their configured
+hard ceilings. High fan duty by itself does not invalidate a profile, but a collapsed
+domain, bad readback, excessive error, electrical fault, or hard safety violation does.
+
+An attributed crash preserves the lifetime audit record but resets that profile's
+selection-facing performance samples, modeled-weather envelope, clean-window count,
+continuous soak, and restart/recovery credit. Old healthy windows can therefore never
+outvote a newer regulator-off or unexpected-reset failure. A short router/API outage
+pauses evidence without adding unobserved runtime and preserves the continuous streak
+only when firmware uptime did not reset, the exact profile persisted, and the gap
+remains within the configured bound. It is never credited as a Bitaxe reboot.
+
+Automatic planned restart testing is off by default because it intentionally
+interrupts mining. When explicitly enabled, it only runs in Active mode after the
+optimizer is holding an already soak-qualified exact point, recovery/commission gates
+are clear, and no setting write is awaiting verification. A restart API
+acknowledgement is not success: firmware uptime must reset, the same requested
+frequency/VCORE must return, and every post-restart window must remain eligible for the
+configured soak. The ordinary **Restart Miner** action is also recognized as a planned
+test when the tuning controller is running at an accreditable profile.
+
+After a real crash, the conservative factory/configured recovery profile remains the
+only boot target. Once safe recovery, cooldown, and automatic recommissioning have
+passed, the controller may choose the highest-throughput hardened profile that:
+
+- belongs to the same MAC, firmware-capability fingerprint, and cooling profile;
+- is not the exact point attributed to the crash;
+- is below the current adaptive recovery cap and configured voltage limit;
+- has fresh evidence and enough recent consecutive healthy windows; and
+- contains the current modeled outdoor temperature inside its recorded range **after**
+  the configured guardband is removed from both edges.
+
+Restoration never jumps directly from the recovery floor. It prepares VCORE in bounded
+steps before increasing clock, approaches the target in configured clock steps, and
+still passes every timing-margin, thermal, power, input-voltage, capability, and
+adaptive recovery authorization gate. Failure at any stage leaves the ordinary safe
+recovery/optimizer path authoritative.
+
+The active ledger is summarized in the dashboard and `GET /api/autotune/status`. A
+single miner's durable ledger is also available, including when its worker is stopped,
+from:
+
+`GET /api/hardened-profiles/<MAC-or-device-id>`
+
+| Setting | Default | Purpose |
+|---|---:|---|
+| `hardened_profiles_enabled` | `true` | Records and accredits exact per-device profiles |
+| `hardened_profile_min_eligible_windows` | `120` | Clean settled windows required after the latest failure |
+| `hardened_profile_min_recent_eligible_windows` | `3` | Consecutive clean windows required immediately before trust/test/restore |
+| `hardened_profile_soak_hours` | `24` | Required longest continuous clean run |
+| `hardened_profile_required_distinct_days` | `2` | Independent UTC dates required for soak qualification |
+| `hardened_profile_required_restart_tests` | `2` | Planned Bitaxe reboot-and-soak passes required |
+| `hardened_profile_post_restart_soak_seconds` | `900` | Healthy time required after each planned reboot |
+| `hardened_profile_restart_reconnect_timeout_seconds` | `600` | Fails a restart test when no verified firmware reboot/reconnect arrives |
+| `hardened_profile_auto_restart_tests_enabled` | `false` | Allows Active to schedule tests after soak qualification |
+| `hardened_profile_restart_test_interval_seconds` | `21600` | Minimum spacing between deliberate restart tests |
+| `hardened_profile_max_network_gap_seconds` | `900` | Maximum non-reboot router/API outage that may preserve the soak streak |
+| `hardened_profile_failure_probation_seconds` | `86400` | Clean time required after an attributed failure |
+| `hardened_profile_recovery_soak_seconds` | `1800` | Sustained health required after hardened restoration |
+| `hardened_profile_weather_guardband_c` | `2` | Range removed from each weather-envelope edge during selection |
+| `hardened_profile_min_weather_span_c` | `10` | Modeled-temperature coverage required for `environment_hardened` |
+| `hardened_profile_require_weather_match` | `true` | Fails closed when live/recorded modeled weather cannot be matched |
+| `hardened_profile_max_age_days` | `90` | Maximum age of the last eligible window during selection |
+| `hardened_profile_restore_enabled` | `true` | Enables post-crash selection and guarded restoration |
+| `hardened_profile_restore_step_mhz` | `25` | Maximum clock step toward a selected hardened target |
+| `hardened_profile_restore_voltage_step_mv` | `10` | Maximum VCORE preparation/descent step |
+| `hardened_profile_restore_min_level` | `restart_qualified` | Minimum accreditation allowed as an initial recovery target |
+| `hardened_profile_min_expected_yield_ratio` | `0.85` | Minimum expected work yield for hardening evidence |
+| `hardened_profile_min_domain_ratio` | `0.50` | Minimum weakest-domain/median-domain ratio |
 
 ### Outdoor weather context
 
@@ -694,6 +954,7 @@ Important optimizer settings are available in **Global Settings**:
 | `hypertune_max_temperature_slope_c_per_min` | `0.25` | Maximum rising ASIC-temperature trend allowed |
 | `hypertune_max_vr_temperature_slope_c_per_min` | `0.25` | Maximum rising VR-temperature trend allowed |
 | `hypertune_structured_logging_enabled` | `true` | Enables session/event/sample/incident evidence |
+| `headless_autostart_autotune` | `false` | Starts enabled miner workers when the headless controller launches; intended for explicitly configured unattended deployments |
 | `hypertune_capture_active_samples` | `false` | Persist every 5-second poll in active mode; the incident ring is always maintained |
 | `hypertune_event_queue_size` | `5000` | Bounded asynchronous logging queue |
 | `hypertune_log_rotate_mb` | `25.0` | Approximate JSONL part size before rotation |

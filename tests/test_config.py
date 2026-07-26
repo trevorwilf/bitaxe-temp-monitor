@@ -167,6 +167,7 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
         self.assertTrue(loaded["crash_recovery_enabled"])
         self.assertTrue(loaded["recovery_safe_start_enabled"])
         self.assertTrue(loaded["hypertune_enabled"])
+        self.assertFalse(loaded["headless_autostart_autotune"])
         self.assertEqual(loaded["hypertune_mode"], "observe")
         self.assertTrue(loaded["hypertune_structured_logging_enabled"])
         self.assertTrue(loaded["hypertune_efficiency_enabled"])
@@ -181,10 +182,53 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
         self.assertEqual(loaded["hypertune_challenger_confirmations"], 2)
         self.assertEqual(loaded["hypertune_commission_receipt_max_age_hours"], 168)
         self.assertEqual(loaded["hypertune_bridge_frequency_step_mhz"], 5)
+        self.assertEqual(
+            loaded["hypertune_efficiency_noninferiority_margin_pct"], 0.5
+        )
+        self.assertTrue(loaded["hypertune_maximum_soak_enabled"])
+        self.assertTrue(
+            loaded["hypertune_maximum_soak_require_restart_qualification"]
+        )
+        self.assertTrue(loaded["hypertune_incident_coalescing_enabled"])
+        self.assertEqual(loaded["hypertune_incident_coalesce_seconds"], 3600)
+        self.assertTrue(loaded["hypertune_daily_summary_enabled"])
+        self.assertTrue(loaded["hypertune_cooling_pressure_enabled"])
+        self.assertEqual(loaded["hypertune_cooling_pressure_fan_pct"], 90.0)
+        self.assertEqual(
+            loaded["hypertune_cooling_pressure_frequency_step_mhz"], 5
+        )
+        self.assertEqual(
+            loaded["hypertune_cooling_pressure_voltage_step_mv"], 5
+        )
+        self.assertEqual(
+            loaded["hypertune_cooling_pressure_extra_confirmations"], 1
+        )
+        self.assertEqual(
+            loaded["hypertune_cooling_pressure_max_power_fraction"], 0.95
+        )
         self.assertTrue(loaded["hypertune_timing_margin_enabled"])
         self.assertEqual(loaded["hypertune_timing_voltage_step_mv"], 5)
         self.assertEqual(loaded["hypertune_timing_max_voltage_boost_mv"], 25)
         self.assertEqual(loaded["hypertune_timing_min_domain_ratio"], 0.5)
+        self.assertEqual(
+            loaded["hypertune_timing_retry_max_cooldown_seconds"], 86400
+        )
+        self.assertEqual(
+            loaded["hypertune_bridge_frontier_handoff_failures"], 2
+        )
+        self.assertEqual(loaded["hypertune_timing_settling_windows"], 2)
+        self.assertTrue(loaded["hypertune_timing_aba_verification_enabled"])
+        self.assertTrue(loaded["hardened_profiles_enabled"])
+        self.assertEqual(loaded["hardened_profile_soak_hours"], 24.0)
+        self.assertEqual(loaded["hardened_profile_required_restart_tests"], 2)
+        self.assertFalse(
+            loaded["hardened_profile_auto_restart_tests_enabled"]
+        )
+        self.assertTrue(loaded["hardened_profile_require_weather_match"])
+        self.assertEqual(
+            loaded["hardened_profile_restore_min_level"],
+            "restart_qualified",
+        )
         self.assertEqual(loaded["hypertune_cooling_profile"], "default")
         self.assertEqual(loaded["recovery_startup_soak_seconds"], 120)
         self.assertEqual(loaded["recovery_cooldown_seconds"], 1800)
@@ -235,6 +279,7 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
                 "policy_overrides": {
                     "hypertune_voltage_step_mv": 10,
                     "recovery_policy_mode": "shadow",
+                    "hardened_profile_soak_hours": 12.0,
                 },
             }
         )
@@ -251,6 +296,7 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
         self.assertEqual(first_effective["hypertune_mode"], "active")
         self.assertEqual(first_effective["hypertune_voltage_step_mv"], 10)
         self.assertEqual(first_effective["recovery_policy_mode"], "shadow")
+        self.assertEqual(first_effective["hardened_profile_soak_hours"], 12.0)
         self.assertEqual(second_effective["hypertune_mode"], "observe")
         self.assertEqual(second_effective["hypertune_voltage_step_mv"], 5)
         self.assertEqual(global_config["hypertune_voltage_step_mv"], 5)
@@ -319,6 +365,7 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
     def test_hypertune_global_settings_are_validated(self):
         validated = config.validate_global_settings({
             "hypertune_enabled": True,
+            "headless_autostart_autotune": True,
             "hypertune_mode": "commission",
             "hypertune_efficiency_enabled": True,
             "hypertune_cooling_profile": "dual-fan summer",
@@ -336,16 +383,46 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
             "hypertune_auto_recommission_max_retry_seconds": 21600,
             "hypertune_commission_receipt_max_age_hours": 168,
             "hypertune_bridge_frequency_step_mhz": 5,
+            "hypertune_efficiency_noninferiority_margin_pct": 0.5,
+            "hypertune_maximum_soak_enabled": True,
+            "hypertune_maximum_soak_require_restart_qualification": True,
+            "hypertune_incident_coalescing_enabled": True,
+            "hypertune_incident_coalesce_seconds": 3600,
+            "hypertune_incident_repeat_snapshot_every": 12,
+            "hypertune_daily_summary_enabled": True,
+            "hypertune_daily_summary_interval_seconds": 300,
+            "hypertune_cooling_pressure_enabled": True,
+            "hypertune_cooling_pressure_fan_pct": 90.0,
+            "hypertune_cooling_pressure_frequency_step_mhz": 5,
+            "hypertune_cooling_pressure_voltage_step_mv": 5,
+            "hypertune_cooling_pressure_extra_confirmations": 1,
+            "hypertune_cooling_pressure_max_power_fraction": 0.95,
             "hypertune_timing_margin_enabled": True,
             "hypertune_timing_voltage_step_mv": 5,
             "hypertune_timing_max_voltage_boost_mv": 25,
             "hypertune_timing_min_domain_ratio": 0.5,
-            "hypertune_timing_max_power_fraction": 0.9,
+            "hypertune_timing_max_power_fraction": 0.95,
+            "hypertune_timing_retry_max_cooldown_seconds": 86400,
+            "hypertune_timing_retry_backoff_multiplier": 4,
+            "hypertune_bridge_frontier_handoff_failures": 2,
+            "hypertune_timing_settling_windows": 2,
+            "hypertune_timing_settling_max_temperature_slope_c_per_min": 0.75,
+            "hypertune_timing_settling_max_vr_temperature_slope_c_per_min": 1,
+            "hypertune_timing_thermal_regression_windows": 4,
+            "hypertune_timing_aba_verification_enabled": True,
         })
         self.assertEqual(validated["hypertune_cooling_profile"], "dual-fan summer")
+        self.assertTrue(validated["headless_autostart_autotune"])
         self.assertEqual(validated["hypertune_challenger_confirmations"], 2)
         self.assertEqual(validated["hypertune_mode"], "commission")
         self.assertEqual(validated["hypertune_timing_max_voltage_boost_mv"], 25)
+        self.assertEqual(
+            validated["hypertune_cooling_pressure_frequency_step_mhz"], 5
+        )
+        self.assertEqual(
+            validated["hypertune_timing_retry_max_cooldown_seconds"], 86400
+        )
+        self.assertTrue(validated["hypertune_timing_aba_verification_enabled"])
         self.assertTrue(validated["hypertune_auto_recommission_after_crash"])
         self.assertEqual(
             validated["hypertune_auto_recommission_retry_seconds"], 1800
@@ -360,6 +437,67 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "hypertune_timing_min_domain_ratio"):
             config.validate_global_settings(
                 {"hypertune_timing_min_domain_ratio": 1.1}
+            )
+        with self.assertRaisesRegex(
+            ValueError,
+            "hypertune_cooling_pressure_max_power_fraction",
+        ):
+            config.validate_global_settings(
+                {"hypertune_cooling_pressure_max_power_fraction": 1.1}
+            )
+        with self.assertRaisesRegex(
+            ValueError,
+            "hypertune_timing_thermal_regression_windows",
+        ):
+            config.validate_global_settings(
+                {"hypertune_timing_thermal_regression_windows": 1}
+            )
+        with self.assertRaisesRegex(
+            ValueError,
+            "hypertune_timing_retry_max_cooldown_seconds",
+        ):
+            config.validate_global_settings(
+                {
+                    "hypertune_timing_retry_cooldown_seconds": 3600,
+                    "hypertune_timing_retry_max_cooldown_seconds": 1800,
+                }
+            )
+
+    def test_hardened_profile_settings_are_validated(self):
+        validated = config.validate_global_settings(
+            {
+                "hardened_profiles_enabled": True,
+                "hardened_profile_min_eligible_windows": 120,
+                "hardened_profile_min_recent_eligible_windows": 3,
+                "hardened_profile_soak_hours": 24,
+                "hardened_profile_required_restart_tests": 2,
+                "hardened_profile_auto_restart_tests_enabled": True,
+                "hardened_profile_weather_guardband_c": 2,
+                "hardened_profile_require_weather_match": True,
+                "hardened_profile_restore_enabled": True,
+                "hardened_profile_restore_min_level": "restart_qualified",
+            }
+        )
+        self.assertTrue(
+            validated["hardened_profile_auto_restart_tests_enabled"]
+        )
+        self.assertEqual(validated["hardened_profile_soak_hours"], 24.0)
+        self.assertEqual(
+            validated["hardened_profile_restore_min_level"],
+            "restart_qualified",
+        )
+
+        with self.assertRaisesRegex(
+            ValueError, "hardened_profile_restore_min_level"
+        ):
+            config.validate_global_settings(
+                {"hardened_profile_restore_min_level": "trust-me"}
+            )
+        with self.assertRaisesRegex(
+            ValueError, "hardened_profile_min_domain_ratio"
+        ):
+            config.validate_global_settings(
+                {"hardened_profile_min_domain_ratio": 1.5}
             )
 
 

@@ -9,6 +9,7 @@ from autotune import (
     apply_best_settings_for_all,
     clear_recovery_state,
     get_system_info,
+    get_hardened_profile_status,
     get_hypertune_status,
     is_apply_best_active,
     is_autotuning_active,
@@ -146,6 +147,14 @@ def get_all_miners():
 @app.route('/api/capabilities', methods=['GET'])
 def get_capabilities():
     return jsonify({"capabilities": list(registered_capabilities())})
+
+
+@app.route('/api/hardened-profiles/<path:miner_id>', methods=['GET'])
+def hardened_profile_status_api(miner_id):
+    try:
+        return jsonify(get_hardened_profile_status(miner_id))
+    except ValueError as exc:
+        return jsonify({"message": str(exc)}), 404
 
 
 @app.route('/api/miners', methods=['POST'])
@@ -330,13 +339,19 @@ def apply_best_settings_api():
 
 @app.route('/api/autotune/start', methods=['POST'])
 def start_autotuning():
+    message, status = _start_autotuning_workers()
+    return jsonify({"message": message}), status
+
+
+def _start_autotuning_workers():
+    """Start enabled miner workers without depending on a Flask request context."""
     global autotune_threads, autotune_stop_event
 
     config = load_config()
     active_miners = [m for m in config.get("miners", []) if m.get("enabled")]
     if not active_miners:
         log_message("Start command received, but no miners are enabled for autotuning.", "warning")
-        return jsonify({"message": "No miners enabled for autotuning."}), 404
+        return "No miners enabled for autotuning.", 404
 
     try:
         normalized_miners = [
@@ -344,13 +359,13 @@ def start_autotuning():
             if miner.get("enabled")
         ]
     except ValueError as exc:
-        return jsonify({"message": f"Invalid miner configuration: {exc}"}), 400
+        return f"Invalid miner configuration: {exc}", 400
 
     with _autotune_lock:
         if is_apply_best_active() or _apply_best_lock.locked():
-            return jsonify({"message": "Wait for the saved profile operation to finish."}), 409
+            return "Wait for the saved profile operation to finish.", 409
         if is_autotuning_active() or any(t.is_alive() for t in autotune_threads):
-            return jsonify({"message": "Autotuner is already running."}), 400
+            return "Autotuner is already running.", 400
 
         log_message("Starting autotuning for enabled miners...", "success")
         autotune_stop_event = threading.Event()
@@ -381,7 +396,7 @@ def start_autotuning():
             thread.start()
             autotune_threads.append(thread)
 
-    return jsonify({"message": "Autotuning started."})
+    return "Autotuning started.", 200
 
 
 @app.route('/api/autotune/stop', methods=['POST'])
@@ -432,6 +447,62 @@ def open_web_ui(miner_id):
 
 _daily_reset_thread_started = False
 _daily_reset_lock = threading.Lock()
+_autostart_supervisor_started = False
+_autostart_supervisor_lock = threading.Lock()
+
+
+def start_headless_autotune_once():
+    """Start configured workers once when headless autostart is enabled.
+
+    This is separate from the HTTP route so a Windows scheduled task can fully
+    restore both the web controller and Active tuning after a host restart.
+    """
+    cfg = load_config()
+    if not cfg.get("headless_autostart_autotune", False):
+        return False
+
+    message, status = _start_autotuning_workers()
+    if status == 200:
+        log_message("Headless autostart launched enabled miner workers.", "success")
+        return True
+    if status == 400 and message == "Autotuner is already running.":
+        return True
+
+    level = "warning" if status in {404, 409} else "error"
+    log_message(f"Headless autostart could not start workers: {message}", level)
+    return False
+
+
+def start_headless_autotune_supervisor():
+    """Keep opted-in headless workers alive without creating duplicates."""
+    global _autostart_supervisor_started
+    with _autostart_supervisor_lock:
+        if _autostart_supervisor_started:
+            return
+        _autostart_supervisor_started = True
+
+    def _supervisor():
+        # Try immediately at process launch, then repair an unexpectedly ended
+        # worker set with a quiet five-minute retry cadence. Normal crash
+        # recovery stays inside each long-lived worker and is not interrupted.
+        while True:
+            try:
+                cfg = load_config()
+                if (
+                    cfg.get("headless_autostart_autotune", False)
+                    and not is_autotuning_active()
+                    and not any(t.is_alive() for t in autotune_threads)
+                ):
+                    start_headless_autotune_once()
+            except Exception as exc:
+                log_message(f"Headless autostart supervisor error: {exc}", "error")
+            time.sleep(300)
+
+    threading.Thread(
+        target=_supervisor,
+        name="headless-autotune-supervisor",
+        daemon=True,
+    ).start()
 
 
 def start_daily_reset_watcher():

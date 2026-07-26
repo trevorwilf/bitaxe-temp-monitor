@@ -78,6 +78,32 @@ class HeadlessApiTests(unittest.TestCase):
         self.assertEqual(updated["voltage_step"], 20)
         self.assertEqual(len(updated["miners"]), 1)
 
+    @mock.patch("headless._start_autotuning_workers")
+    def test_start_route_uses_request_independent_worker_start(self, start_workers):
+        start_workers.return_value = ("Autotuning started.", 200)
+
+        response = self.client.post("/api/autotune/start")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["message"], "Autotuning started.")
+        start_workers.assert_called_once_with()
+
+    @mock.patch("headless._start_autotuning_workers")
+    @mock.patch("headless.load_config")
+    def test_headless_autostart_is_explicit_and_idempotent(
+        self, load_config, start_workers
+    ):
+        load_config.return_value = {"headless_autostart_autotune": False}
+        self.assertFalse(headless.start_headless_autotune_once())
+        start_workers.assert_not_called()
+
+        load_config.return_value = {"headless_autostart_autotune": True}
+        start_workers.return_value = ("Autotuning started.", 200)
+        self.assertTrue(headless.start_headless_autotune_once())
+
+        start_workers.return_value = ("Autotuner is already running.", 400)
+        self.assertTrue(headless.start_headless_autotune_once())
+
     @mock.patch("headless.get_hypertune_status")
     @mock.patch("headless.is_autotuning_active", return_value=True)
     def test_autotune_status_exposes_optimizer_state(self, _active, status):
@@ -112,6 +138,23 @@ class HeadlessApiTests(unittest.TestCase):
         }
         self.assertIn("bitaxe-gamma-600", identifiers)
         self.assertIn("bitaxe-gamma-turbo-800", identifiers)
+
+    @mock.patch("headless.get_hardened_profile_status")
+    def test_hardened_profile_ledger_is_exposed_read_only(self, status):
+        status.return_value = {
+            "device_id": "mac:1cdbd455a8dc",
+            "profile_count": 1,
+            "best_profile": {
+                "level": "restart_qualified",
+                "point": {"frequency_mhz": 1000, "voltage_mv": 1250},
+            },
+        }
+        response = self.client.get(
+            "/api/hardened-profiles/mac:1cdbd455a8dc"
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["profile_count"], 1)
+        status.assert_called_once_with("mac:1cdbd455a8dc")
 
     def test_read_only_or_unknown_setting_is_rejected(self):
         response = self.client.post("/api/settings", json={"logs_dir": "C:/Windows"})

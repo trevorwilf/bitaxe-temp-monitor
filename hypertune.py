@@ -43,6 +43,7 @@ class TunePhase(str, Enum):
     BASELINE = "baseline"
     MAXIMIZE = "maximize"
     MAX_CONFIRM = "max_confirm"
+    MAXIMUM_SOAK = "maximum_soak"
     EFFICIENCY = "efficiency"
     EFFICIENCY_CONFIRM = "efficiency_confirm"
     HOLD = "hold"
@@ -194,6 +195,9 @@ class OptimizerPolicy:
     qualification_windows: int = 3
     noise_floor_pct: float = 0.5
     efficiency_hashrate_tolerance_pct: float = 0.0
+    efficiency_noninferiority_margin_pct: float = 0.5
+    maximum_soak_enabled: bool = False
+    maximum_soak_require_restart_qualification: bool = True
     error_warning_pct: float = 0.05
     temperature_guardband_c: float = 2.0
     vr_temperature_guardband_c: float = 2.0
@@ -202,6 +206,21 @@ class OptimizerPolicy:
     min_input_voltage_mv: float = 4750.0
     max_domain_spread_ratio: float = 0.50
     max_profile_observations: int = 100
+    # High fan duty is cooling pressure, not an automatic safety failure.
+    # Under pressure the optimizer uses direct thermal/electrical gates, smaller
+    # steps, and additional confirmation instead of refusing every experiment.
+    cooling_pressure_enabled: bool = True
+    cooling_pressure_fan_pct: float = 90.0
+    cooling_pressure_frequency_step_mhz: int = 5
+    cooling_pressure_voltage_step_mv: int = 5
+    cooling_pressure_extra_confirmations: int = 1
+    cooling_pressure_temperature_guardband_c: float = 6.0
+    cooling_pressure_vr_temperature_guardband_c: float = 10.0
+    cooling_pressure_max_temperature_slope_c_per_min: float = 0.05
+    cooling_pressure_max_vr_temperature_slope_c_per_min: float = 0.05
+    voltage_probe_max_power_fraction: float = 0.95
+    cooling_pressure_max_power_fraction: float = 0.95
+    cooling_pressure_min_fan_rpm: float = 500.0
 
     @classmethod
     def from_config(cls, config: dict) -> "OptimizerPolicy":
@@ -243,6 +262,18 @@ class OptimizerPolicy:
             efficiency_hashrate_tolerance_pct=number(
                 "hypertune_efficiency_hashrate_tolerance_pct", 0.0
             ),
+            efficiency_noninferiority_margin_pct=number(
+                "hypertune_efficiency_noninferiority_margin_pct", 0.5
+            ),
+            maximum_soak_enabled=bool(
+                config.get("hypertune_maximum_soak_enabled", True)
+            ),
+            maximum_soak_require_restart_qualification=bool(
+                config.get(
+                    "hypertune_maximum_soak_require_restart_qualification",
+                    True,
+                )
+            ),
             error_warning_pct=number("hypertune_error_warning_pct", 0.05),
             temperature_guardband_c=number(
                 "hypertune_temperature_guardband_c", 2.0
@@ -258,6 +289,58 @@ class OptimizerPolicy:
             ),
             min_input_voltage_mv=number(
                 "recovery_min_input_voltage_mv", 4750.0
+            ),
+            cooling_pressure_enabled=bool(
+                config.get("hypertune_cooling_pressure_enabled", True)
+            ),
+            cooling_pressure_fan_pct=min(
+                100.0,
+                number(
+                    "hypertune_cooling_pressure_fan_pct",
+                    number("hypertune_timing_max_fan_pct", 90.0),
+                ),
+            ),
+            cooling_pressure_frequency_step_mhz=integer(
+                "hypertune_cooling_pressure_frequency_step_mhz", 5
+            ),
+            cooling_pressure_voltage_step_mv=integer(
+                "hypertune_cooling_pressure_voltage_step_mv", 5
+            ),
+            cooling_pressure_extra_confirmations=integer(
+                "hypertune_cooling_pressure_extra_confirmations", 1, 0
+            ),
+            cooling_pressure_temperature_guardband_c=number(
+                "hypertune_cooling_pressure_temperature_guardband_c", 6.0
+            ),
+            cooling_pressure_vr_temperature_guardband_c=number(
+                "hypertune_cooling_pressure_vr_temperature_guardband_c", 10.0
+            ),
+            cooling_pressure_max_temperature_slope_c_per_min=number(
+                "hypertune_cooling_pressure_max_temperature_slope_c_per_min",
+                0.05,
+            ),
+            cooling_pressure_max_vr_temperature_slope_c_per_min=number(
+                "hypertune_cooling_pressure_max_vr_temperature_slope_c_per_min",
+                0.05,
+            ),
+            voltage_probe_max_power_fraction=min(
+                1.0,
+                number(
+                    "hypertune_timing_max_power_fraction",
+                    0.95,
+                    0.01,
+                ),
+            ),
+            cooling_pressure_max_power_fraction=min(
+                1.0,
+                number(
+                    "hypertune_cooling_pressure_max_power_fraction",
+                    0.95,
+                    0.01,
+                ),
+            ),
+            cooling_pressure_min_fan_rpm=number(
+                "hypertune_cooling_pressure_min_fan_rpm", 500.0
             ),
         )
 
@@ -496,6 +579,7 @@ class HypertuneController:
         self.challenger_observation: Optional[TuningObservation] = None
         self.pending_candidate: Optional[Tuple[OperatingPoint, str]] = None
         self.pending_wins = 0
+        self.pending_required_wins = self.policy.challenger_confirmations
         self.search_step_mhz = self._aligned_coarse_step()
         self.search_direction = 1
         self.up_exhausted = False
@@ -505,6 +589,7 @@ class HypertuneController:
         self.frequency_gain_after_bridge = False
         self.last_frequency_rejection: Optional[TuningObservation] = None
         self.confirm_windows = 0
+        self.confirmation_required_windows = self.policy.qualification_windows
         self.efficiency_voltage_exhausted = False
         self.efficiency_frequency_exhausted = False
         self.environment_bucket = "unclassified"
@@ -512,6 +597,9 @@ class HypertuneController:
         self.last_reason = "waiting for the first qualified observation"
         self.last_preflight: Optional[dict] = None
         self.last_comparison: Optional[dict] = None
+        self.last_cooling_pressure: Optional[dict] = None
+        self.maximum_soak_reason: Optional[str] = None
+        self.frontier_adoption: Optional[dict] = None
         self.trial_sequence = 0
         self.active_trial_id: Optional[str] = None
         self.store = QualifiedProfileStore(store_path)
@@ -576,6 +664,7 @@ class HypertuneController:
         self.challenger_observation = None
         self.pending_candidate = None
         self.pending_wins = 0
+        self.pending_required_wins = self.policy.challenger_confirmations
         self.search_step_mhz = self._aligned_coarse_step()
         self.search_direction = 1
         self.up_exhausted = False
@@ -585,11 +674,15 @@ class HypertuneController:
         self.frequency_gain_after_bridge = False
         self.last_frequency_rejection = None
         self.confirm_windows = 0
+        self.confirmation_required_windows = self.policy.qualification_windows
         self.efficiency_voltage_exhausted = False
         self.efficiency_frequency_exhausted = False
         self.last_reason = reason
         self.last_preflight = None
         self.last_comparison = None
+        self.last_cooling_pressure = None
+        self.maximum_soak_reason = None
+        self.frontier_adoption = None
         self.active_trial_id = None
         if not preserve_profiles:
             self.profiles.clear()
@@ -681,6 +774,11 @@ class HypertuneController:
             )
         if self.phase == TunePhase.MAX_CONFIRM:
             return self._confirm_maximum(observation)
+        if self.phase == TunePhase.MAXIMUM_SOAK:
+            return self._hold(
+                self.maximum_soak_reason
+                or "maximum profile is parked while hardened evidence accumulates"
+            )
         if self.phase == TunePhase.EFFICIENCY:
             return self._next_efficiency_trial(observation)
         if self.phase == TunePhase.EFFICIENCY_CONFIRM:
@@ -704,13 +802,32 @@ class HypertuneController:
             "hashrate_floor_ghs": _rounded_or_none(self.hashrate_floor_ghs),
             "environment_bucket": self.environment_bucket,
             "search_step_mhz": self.search_step_mhz,
+            "effective_search_step_mhz": (
+                self.last_cooling_pressure.get("frequency_step_mhz")
+                if self.last_cooling_pressure
+                else self.search_step_mhz
+            ),
+            "cooling_pressure": self.last_cooling_pressure,
             "pending_wins": self.pending_wins,
+            "pending_required_wins": self.pending_required_wins,
             "challenger": self.challenger.as_dict() if self.challenger else None,
             "challenger_kind": self.challenger_kind,
             "last_reason": self.last_reason,
             "active_trial_id": self.active_trial_id,
             "last_preflight": self.last_preflight,
             "last_comparison": self.last_comparison,
+            "maximum_soak": {
+                "active": self.phase == TunePhase.MAXIMUM_SOAK,
+                "reason": self.maximum_soak_reason,
+                "require_restart_qualification": (
+                    self.policy.maximum_soak_require_restart_qualification
+                ),
+            },
+            "frontier_adoption": (
+                dict(self.frontier_adoption)
+                if self.frontier_adoption is not None
+                else None
+            ),
             "persistence_warning": self.store.last_error,
             "device_context": dict(self.context),
             "champion_stats": (
@@ -718,11 +835,94 @@ class HypertuneController:
             ),
         }
 
+    def _cooling_pressure(self, observation: TuningObservation) -> dict:
+        fan = observation.fan_speed_pct
+        active = bool(
+            self.policy.cooling_pressure_enabled
+            and fan is not None
+            and math.isfinite(float(fan))
+            and float(fan) >= self.policy.cooling_pressure_fan_pct
+        )
+        frequency_step = self.search_step_mhz
+        voltage_step = self.policy.voltage_step_mv
+        confirmations = self.policy.challenger_confirmations
+        qualification_windows = self.policy.qualification_windows
+        if active:
+            frequency_step = max(
+                self.policy.min_frequency_step_mhz,
+                min(
+                    frequency_step,
+                    self.policy.cooling_pressure_frequency_step_mhz,
+                ),
+            )
+            voltage_step = max(
+                1,
+                min(
+                    voltage_step,
+                    self.policy.cooling_pressure_voltage_step_mv,
+                ),
+            )
+            confirmations += self.policy.cooling_pressure_extra_confirmations
+            qualification_windows += (
+                self.policy.cooling_pressure_extra_confirmations
+            )
+        return {
+            "active": active,
+            "fan_speed_pct": _rounded_or_none(fan),
+            "fan_auto": observation.fan_auto,
+            "fan_rpm": _rounded_or_none(observation.fan_rpm),
+            "threshold_pct": self.policy.cooling_pressure_fan_pct,
+            "frequency_step_mhz": frequency_step,
+            "voltage_step_mv": voltage_step,
+            "challenger_confirmations": confirmations,
+            "qualification_windows": qualification_windows,
+        }
+
     def preflight(
         self, observation: TuningObservation, for_voltage: bool = False
     ) -> dict:
         """Evaluate all exploration gates instead of stopping at the first one."""
         gates = []
+        cooling_pressure = self._cooling_pressure(observation)
+        self.last_cooling_pressure = cooling_pressure
+        pressure_active = bool(cooling_pressure["active"])
+        asic_guardband = (
+            max(
+                self.policy.temperature_guardband_c,
+                self.policy.cooling_pressure_temperature_guardband_c,
+            )
+            if pressure_active
+            else self.policy.temperature_guardband_c
+        )
+        vr_guardband = (
+            max(
+                self.policy.vr_temperature_guardband_c,
+                self.policy.cooling_pressure_vr_temperature_guardband_c,
+            )
+            if pressure_active
+            else self.policy.vr_temperature_guardband_c
+        )
+        max_asic_slope = (
+            min(
+                self.policy.max_temperature_slope_c_per_min,
+                self.policy.cooling_pressure_max_temperature_slope_c_per_min,
+            )
+            if pressure_active
+            else self.policy.max_temperature_slope_c_per_min
+        )
+        max_vr_slope = (
+            min(
+                self.policy.max_vr_temperature_slope_c_per_min,
+                self.policy.cooling_pressure_max_vr_temperature_slope_c_per_min,
+            )
+            if pressure_active
+            else self.policy.max_vr_temperature_slope_c_per_min
+        )
+        max_power_fraction = (
+            self.policy.cooling_pressure_max_power_fraction
+            if pressure_active
+            else self.policy.voltage_probe_max_power_fraction
+        )
 
         def gate(name: str, passed: bool, detail: str) -> None:
             gates.append({"name": name, "passed": bool(passed), "detail": detail})
@@ -789,8 +989,8 @@ class HypertuneController:
             "asic_temperature_guardband",
             observation.asic_temp_c is not None
             and observation.asic_temp_c
-            < self.max_temperature - self.policy.temperature_guardband_c,
-            "ASIC temperature must have configured exploration headroom",
+            < self.max_temperature - asic_guardband,
+            f"ASIC temperature requires {asic_guardband:.1f}C exploration headroom",
         )
         gate(
             "vr_temperature_guardband",
@@ -798,14 +998,15 @@ class HypertuneController:
             or (
                 observation.vr_temp_c is not None
                 and observation.vr_temp_c
-                < self.max_vr_temperature - self.policy.vr_temperature_guardband_c
+                < self.max_vr_temperature - vr_guardband
             ),
-            "VR temperature must have configured exploration headroom",
+            f"VR temperature requires {vr_guardband:.1f}C exploration headroom",
         )
         gate(
             "power_guardband",
-            observation.power_w is not None and observation.power_w < self.max_power * 0.95,
-            "power must remain below 95% of the configured limit",
+            observation.power_w is not None
+            and observation.power_w < self.max_power * max_power_fraction,
+            f"power must remain below {max_power_fraction * 100:.0f}% of the configured limit",
         )
         gate(
             "input_voltage",
@@ -815,17 +1016,29 @@ class HypertuneController:
         )
         gate(
             "asic_temperature_trend",
-            observation.asic_temp_slope_c_per_min is None
-            or observation.asic_temp_slope_c_per_min
-            <= self.policy.max_temperature_slope_c_per_min,
-            "ASIC temperature is still rising too quickly",
+            (
+                observation.asic_temp_slope_c_per_min is not None
+                and observation.asic_temp_slope_c_per_min <= max_asic_slope
+            )
+            if pressure_active
+            else (
+                observation.asic_temp_slope_c_per_min is None
+                or observation.asic_temp_slope_c_per_min <= max_asic_slope
+            ),
+            f"ASIC temperature trend must remain at or below {max_asic_slope:.3f}C/min",
         )
         gate(
             "vr_temperature_trend",
-            observation.vr_temp_slope_c_per_min is None
-            or observation.vr_temp_slope_c_per_min
-            <= self.policy.max_vr_temperature_slope_c_per_min,
-            "VR temperature is still rising too quickly",
+            (
+                observation.vr_temp_slope_c_per_min is not None
+                and observation.vr_temp_slope_c_per_min <= max_vr_slope
+            )
+            if pressure_active
+            else (
+                observation.vr_temp_slope_c_per_min is None
+                or observation.vr_temp_slope_c_per_min <= max_vr_slope
+            ),
+            f"VR temperature trend must remain at or below {max_vr_slope:.3f}C/min",
         )
         gate(
             "domain_balance",
@@ -839,17 +1052,28 @@ class HypertuneController:
                 else "ASIC-domain imbalance must remain within the exploration limit"
             ),
         )
-        gate(
-            "cooling_not_saturated",
-            not (
-                for_voltage
-                and observation.fan_speed_pct is not None
-                and observation.fan_speed_pct >= 99.5
-            ),
-            "voltage exploration requires unsaturated cooling",
-        )
+        if pressure_active:
+            gate(
+                "fan_physical_health",
+                observation.fan_rpm is not None
+                and observation.fan_rpm
+                >= self.policy.cooling_pressure_min_fan_rpm,
+                "high-duty cooling requires healthy fan tachometer evidence",
+            )
         failed = [item["name"] for item in gates if not item["passed"]]
-        result = {"eligible": not failed, "failed_gates": failed, "gates": gates}
+        result = {
+            "eligible": not failed,
+            "failed_gates": failed,
+            "gates": gates,
+            "cooling_pressure": cooling_pressure,
+            "effective_limits": {
+                "asic_guardband_c": asic_guardband,
+                "vr_guardband_c": vr_guardband,
+                "max_asic_slope_c_per_min": max_asic_slope,
+                "max_vr_slope_c_per_min": max_vr_slope,
+                "max_power_fraction": max_power_fraction,
+            },
+        }
         self.last_preflight = result
         return result
 
@@ -885,13 +1109,22 @@ class HypertuneController:
         outcome, detail = self._compare(before, candidate, after, kind)
         key = (point, kind)
         if outcome in {"win", "bridge"}:
+            pressure_confirmations = max(
+                self._cooling_pressure(item)["challenger_confirmations"]
+                for item in (before, candidate, after)
+            )
             if self.pending_candidate == key:
                 self.pending_wins += 1
+                self.pending_required_wins = max(
+                    self.pending_required_wins,
+                    pressure_confirmations,
+                )
             else:
                 self.pending_candidate = key
                 self.pending_wins = 1
+                self.pending_required_wins = pressure_confirmations
 
-            if self.pending_wins < self.policy.challenger_confirmations:
+            if self.pending_wins < self.pending_required_wins:
                 self.challenger = point
                 self.challenger_kind = kind
                 decision = self._start_trial(
@@ -899,7 +1132,7 @@ class HypertuneController:
                     kind,
                     after,
                     f"{detail}; repeating challenger confirmation "
-                    f"{self.pending_wins + 1}/{self.policy.challenger_confirmations}",
+                    f"{self.pending_wins + 1}/{self.pending_required_wins}",
                 )
                 decision.details.update(
                     {
@@ -913,6 +1146,7 @@ class HypertuneController:
             self.champion = point
             self.pending_candidate = None
             self.pending_wins = 0
+            self.pending_required_wins = self.policy.challenger_confirmations
             self.challenger = None
             self.challenger_kind = None
             self._after_promotion(previous, point, kind, outcome)
@@ -932,6 +1166,7 @@ class HypertuneController:
 
         self.pending_candidate = None
         self.pending_wins = 0
+        self.pending_required_wins = self.policy.challenger_confirmations
         self.challenger = None
         self.challenger_kind = None
         if (
@@ -1186,6 +1421,8 @@ class HypertuneController:
         eligible, reason = self._eligible(reference)
         if not eligible:
             return self._hold(f"frontier search paused: {reason}")
+        cooling_pressure = self._cooling_pressure(reference)
+        self.last_cooling_pressure = cooling_pressure
 
         champion_stats = self._profile(self.champion)
         if (
@@ -1201,7 +1438,9 @@ class HypertuneController:
         if not self.up_exhausted:
             self.search_direction = 1
             candidate_frequency = min(
-                runtime_max, self.champion.frequency_mhz + self.search_step_mhz
+                runtime_max,
+                self.champion.frequency_mhz
+                + int(cooling_pressure["frequency_step_mhz"]),
             )
             candidate = self._frequency_point(candidate_frequency)
             if (
@@ -1213,7 +1452,12 @@ class HypertuneController:
                     "max_frequency",
                     reference,
                     f"probing +{candidate.frequency_mhz - self.champion.frequency_mhz} MHz "
-                    "at fixed voltage",
+                    "at fixed voltage"
+                    + (
+                        " under adaptive cooling-pressure step limits"
+                        if cooling_pressure["active"]
+                        else ""
+                    ),
                 )
             self.up_exhausted = True
             self.search_direction = -1
@@ -1238,14 +1482,20 @@ class HypertuneController:
             allowed, voltage_reason = self._voltage_probe_allowed(reference)
             candidate_voltage = min(
                 self.max_voltage,
-                self.champion.voltage_mv + self.policy.voltage_step_mv,
+                self.champion.voltage_mv
+                + int(cooling_pressure["voltage_step_mv"]),
             )
             if allowed and candidate_voltage > self.champion.voltage_mv:
                 return self._start_trial(
                     OperatingPoint(self.champion.frequency_mhz, candidate_voltage),
                     "max_voltage",
                     reference,
-                    "frequency frontier bracketed; performing one diagnosed voltage probe",
+                    "frequency frontier bracketed; performing one diagnosed voltage probe"
+                    + (
+                        " under adaptive cooling-pressure limits"
+                        if cooling_pressure["active"]
+                        else ""
+                    ),
                 )
             self.voltage_probe_attempted = True
             self.last_reason = voltage_reason
@@ -1270,10 +1520,21 @@ class HypertuneController:
             and reference.vr_temp_slope_c_per_min is None
         ):
             return False, "voltage probe prohibited without a VR temperature trend"
-        if reference.fan_speed_pct is not None and reference.fan_speed_pct >= 99.5:
-            return False, "voltage probe prohibited while cooling is saturated"
-        if reference.power_w is not None and reference.power_w >= self.max_power * 0.90:
-            return False, "voltage probe prohibited without at least 10% power headroom"
+        pressure = self._cooling_pressure(reference)
+        max_power_fraction = (
+            self.policy.cooling_pressure_max_power_fraction
+            if pressure["active"]
+            else self.policy.voltage_probe_max_power_fraction
+        )
+        if (
+            reference.power_w is not None
+            and reference.power_w >= self.max_power * max_power_fraction
+        ):
+            return (
+                False,
+                f"voltage probe prohibited at or above "
+                f"{max_power_fraction * 100:.0f}% of the configured power limit",
+            )
         rejected = self.last_frequency_rejection
         error = max(
             reference.error_pct or 0.0,
@@ -1350,16 +1611,24 @@ class HypertuneController:
             self.voltage_bridge_origin = None
             self.phase = TunePhase.MAX_CONFIRM
             self.confirm_windows = 0
+            self.confirmation_required_windows = (
+                self.policy.qualification_windows
+            )
             return self._change(
                 previous,
                 f"{reason}; rolling back a voltage bridge that did not unlock more hashrate",
             )
         self.phase = TunePhase.MAX_CONFIRM
         self.confirm_windows = 0
+        self.confirmation_required_windows = self.policy.qualification_windows
         return self._hold(f"maximum frontier bracketed: {reason}")
 
     def _confirm_maximum(self, observation: TuningObservation) -> TuneDecision:
         eligible, reason = self._eligible(observation)
+        self.confirmation_required_windows = max(
+            self.confirmation_required_windows,
+            self._cooling_pressure(observation)["qualification_windows"],
+        )
         profile = self._profile(self.champion)
         floor = profile.robust_hashrate_ghs - profile.noise_abs_ghs(self.policy)
         if not eligible or observation.median_hashrate_ghs < floor:
@@ -1372,17 +1641,20 @@ class HypertuneController:
                 "reopening fine search"
             )
         self.confirm_windows += 1
-        if self.confirm_windows < self.policy.qualification_windows:
+        if self.confirm_windows < self.confirmation_required_windows:
             return self._hold(
                 f"qualifying maximum frontier window {self.confirm_windows}/"
-                f"{self.policy.qualification_windows}"
+                f"{self.confirmation_required_windows}"
             )
 
         self.maximum_champion = self.champion
         maximum = self._profile(self.maximum_champion)
         tolerance = (
             maximum.robust_hashrate_ghs
-            * self.policy.efficiency_hashrate_tolerance_pct
+            * max(
+                self.policy.efficiency_hashrate_tolerance_pct,
+                self.policy.efficiency_noninferiority_margin_pct,
+            )
             / 100.0
         )
         self.hashrate_floor_ghs = maximum.robust_hashrate_ghs - max(
@@ -1398,6 +1670,20 @@ class HypertuneController:
             },
             self.environment_baseline,
         )
+        if self.policy.maximum_soak_enabled:
+            self.phase = TunePhase.MAXIMUM_SOAK
+            self.maximum_soak_reason = (
+                f"maximum frontier qualified at "
+                f"{maximum.robust_hashrate_ghs:.1f} GH/s; parking the exact "
+                f"{self.champion.frequency_mhz}MHz/{self.champion.voltage_mv}mV "
+                "profile until hardened soak"
+                + (
+                    " and restart qualification complete"
+                    if self.policy.maximum_soak_require_restart_qualification
+                    else " qualification completes"
+                )
+            )
+            return self._hold(self.maximum_soak_reason)
         if self.policy.efficiency_enabled:
             self.phase = TunePhase.EFFICIENCY
             self.efficiency_champion = self.champion
@@ -1409,6 +1695,119 @@ class HypertuneController:
             )
         self.phase = TunePhase.HOLD
         return self._hold("maximum frontier qualified; efficiency descent is disabled")
+
+    def adopt_reachable_frontier(
+        self,
+        observation: TuningObservation,
+        *,
+        blocked_candidate: OperatingPoint,
+        reason: str,
+        failure_count: int,
+    ) -> TuneDecision:
+        """Hand a bridge-discovered local frontier to maximum confirmation.
+
+        The desired search minimum is an exploration goal, not a prerequisite
+        for the optimizer.  Repeated bounded failures immediately above a
+        healthy bridge point are useful frontier evidence and must not reset the
+        optimizer to ``baseline`` forever.
+        """
+        if observation.valid and observation.median_hashrate_ghs > 0:
+            self._profile(observation.point).add(
+                observation, self.policy.max_profile_observations
+            )
+        self.champion = observation.point
+        self.maximum_champion = None
+        self.efficiency_champion = None
+        self.hashrate_floor_ghs = None
+        self.phase = TunePhase.MAX_CONFIRM
+        self.role = TrialRole.CHAMPION
+        self.reference_before = None
+        self.challenger = None
+        self.challenger_kind = None
+        self.challenger_observation = None
+        self.pending_candidate = None
+        self.pending_wins = 0
+        self.active_trial_id = None
+        self.confirm_windows = 0
+        self.confirmation_required_windows = self.policy.qualification_windows
+        self.up_exhausted = True
+        self.down_exhausted = True
+        self.voltage_probe_attempted = True
+        self.frontier_adoption = {
+            "champion": observation.point.as_dict(),
+            "blocked_candidate": blocked_candidate.as_dict(),
+            "failure_count": max(1, int(failure_count)),
+            "reason": str(reason),
+            "adopted_at_epoch": time.time(),
+        }
+        return self._hold(
+            f"reachable frontier adopted below the desired search range at "
+            f"{observation.point.frequency_mhz}MHz/"
+            f"{observation.point.voltage_mv}mV after "
+            f"{max(1, int(failure_count))} bounded failures at "
+            f"{blocked_candidate.frequency_mhz}MHz/"
+            f"{blocked_candidate.voltage_mv}mV; beginning maximum confirmation"
+        )
+
+    def release_maximum_soak(self, reason: str) -> TuneDecision:
+        """Release a parked maximum after external hardening accreditation."""
+        if self.phase != TunePhase.MAXIMUM_SOAK:
+            return self._hold("maximum soak is not active")
+        self.maximum_soak_reason = str(reason)
+        if self.policy.efficiency_enabled:
+            self.phase = TunePhase.EFFICIENCY
+            self.efficiency_champion = self.champion
+            self.efficiency_voltage_exhausted = False
+            self.efficiency_frequency_exhausted = False
+            return self._hold(
+                f"{reason}; beginning efficiency descent with non-inferiority "
+                f"floor {self.hashrate_floor_ghs or 0.0:.1f} GH/s"
+            )
+        self.phase = TunePhase.HOLD
+        return self._hold(
+            f"{reason}; maximum profile remains in qualified hold because "
+            "efficiency descent is disabled"
+        )
+
+    def resume_hardened_maximum(
+        self,
+        observation: TuningObservation,
+        *,
+        reason: str,
+    ) -> TuneDecision:
+        """Resume an exact, durable maximum qualification after process restart."""
+        if not observation.valid or observation.median_hashrate_ghs <= 0:
+            return self._hold(
+                "persisted maximum cannot be resumed from an invalid observation"
+            )
+        self.reset(
+            observation.point,
+            f"resuming persisted maximum qualification: {reason}",
+            preserve_profiles=True,
+        )
+        profile = self._profile(observation.point)
+        profile.add(observation, self.policy.max_profile_observations)
+        self.note_environment_baseline(observation)
+        self.maximum_champion = observation.point
+        tolerance = (
+            profile.robust_hashrate_ghs
+            * max(
+                self.policy.efficiency_hashrate_tolerance_pct,
+                self.policy.efficiency_noninferiority_margin_pct,
+            )
+            / 100.0
+        )
+        self.hashrate_floor_ghs = profile.robust_hashrate_ghs - max(
+            profile.noise_abs_ghs(self.policy), tolerance
+        )
+        self.phase = TunePhase.MAXIMUM_SOAK
+        self.maximum_soak_reason = (
+            f"resumed hardened maximum at "
+            f"{observation.point.frequency_mhz}MHz/"
+            f"{observation.point.voltage_mv}mV after controller restart: "
+            f"{reason}"
+        )
+        return self._hold(self.maximum_soak_reason)
 
     def _next_efficiency_trial(
         self, reference: TuningObservation
@@ -1446,10 +1845,15 @@ class HypertuneController:
             self.efficiency_frequency_exhausted = True
         self.phase = TunePhase.EFFICIENCY_CONFIRM
         self.confirm_windows = 0
+        self.confirmation_required_windows = self.policy.qualification_windows
         return self._hold("local efficiency neighbors exhausted; confirming final profile")
 
     def _confirm_efficiency(self, observation: TuningObservation) -> TuneDecision:
         eligible, reason = self._eligible(observation)
+        self.confirmation_required_windows = max(
+            self.confirmation_required_windows,
+            self._cooling_pressure(observation)["qualification_windows"],
+        )
         floor = self.hashrate_floor_ghs or 0.0
         if not eligible or observation.median_hashrate_ghs < floor:
             if self.maximum_champion and self.champion != self.maximum_champion:
@@ -1463,10 +1867,10 @@ class HypertuneController:
             self.phase = TunePhase.HOLD
             return self._hold(f"efficiency confirmation failed: {reason}")
         self.confirm_windows += 1
-        if self.confirm_windows < self.policy.qualification_windows:
+        if self.confirm_windows < self.confirmation_required_windows:
             return self._hold(
                 f"qualifying efficiency profile window {self.confirm_windows}/"
-                f"{self.policy.qualification_windows}"
+                f"{self.confirmation_required_windows}"
             )
         self.efficiency_champion = self.champion
         profile = self._profile(self.efficiency_champion)
@@ -1493,6 +1897,8 @@ class HypertuneController:
         reference: TuningObservation,
         reason: str,
     ) -> TuneDecision:
+        cooling_pressure = self._cooling_pressure(reference)
+        self.last_cooling_pressure = cooling_pressure
         self.reference_before = reference
         self.challenger = point
         self.challenger_kind = kind
@@ -1505,6 +1911,7 @@ class HypertuneController:
             "trial_id": self.active_trial_id,
             "kind": kind,
             "reference": reference.as_dict(),
+            "cooling_pressure": cooling_pressure,
         }
         return decision
 
