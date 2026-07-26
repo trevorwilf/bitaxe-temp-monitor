@@ -1,262 +1,436 @@
-# Bitaxe Temperature Monitor and Auto-Tuner
+# Bitaxe Monitor, Recovery Controller, and Hypertuner
 
-This project contains a Python-based monitoring and auto-tuning application for
-Bitaxe miners, with the tuning policy developed and exercised most heavily on the
-Bitaxe Gamma 601. It dynamically adjusts operating frequency and voltage to achieve
-optimal hash rate while preventing overheating. A firmware capability registry
-prevents that Gamma-specific control experience from being assumed safe for an
-unrecognized board.
+This repository is a safety-gated monitoring, recovery, commissioning, and
+hypertuning controller for Bitaxe miners. It was developed and live-tested most
+extensively with a Bitaxe Gamma 601 using a BM1370 ASIC and ESP-Miner firmware.
 
-## Overview
+The controller is designed to operate while a miner continues hashing. It first
+protects the hardware and recovers confirmed failures, then searches for maximum
+real throughput with reversible experiments, hardens the winning configuration,
+and finally looks for efficiency improvements without giving up statistically
+meaningful TH/s.
 
-The **Bitaxe Temp Monitor & Auto-Tuner** continuously polls the Bitaxe's
-`/api/system/info` endpoint and uses independent recovery and optimization state
-machines. Recovery reacts quickly to faults and always has authority over tuning.
-When telemetry is healthy, the optimizer runs reversible, noise-aware trials to find
-the local maximum hashrate, qualifies that result, and then reduces energy use without
-giving up statistically meaningful throughput.
+> **Hardware warning:** This software can change ASIC frequency and core voltage
+> and can intentionally restart a miner during qualification. Overclocking and
+> undervolting can cause instability, excess heat, power-supply stress, or hardware
+> damage. Start conservatively, use limits appropriate for your exact unit and
+> power/cooling system, and accept responsibility for every configured limit.
 
-The live optimizer changes one experimental dimension at a time (except when an
-explicitly enabled safe-pairing tier requires a coupled frequency/voltage request),
-respects the configured frequency, voltage, power, ASIC-temperature, and
-voltage-regulator-temperature limits, and checks the actual PLL/VCORE reported by
-firmware rather than assuming every requested setting was applied.
+> **Network warning:** The web interface has no built-in authentication and can
+> change miner settings. Run it only on a trusted LAN, behind a host firewall, over
+> a VPN, or behind an authenticated reverse proxy. Never expose it directly to the
+> public internet.
 
-## Features
+## Project lineage and credits
 
-  - **Noise-aware Hypertuning**: Uses reversible A-B-A trials, repeated confirmation,
-    robust statistics, and coarse-to-fine frequency search.
-  - **Maximum TH/s, Then Efficiency**: Qualifies the local throughput maximum first,
-    then lowers voltage/frequency while enforcing an anchored hashrate floor.
-  - **Leading Indicators**: Uses error-rate/yield changes, temperature and VR-temperature
-    slopes, input voltage, fan reserve, power reserve, and ASIC-domain imbalance.
-  - **Dual-Mode Operation**: Run as a desktop GUI or a headless web server.
-  - **Per-Device Fleet State**: MAC-only identities, independent modes, policy
-    overrides, recovery history, tuning evidence, and commission authorization.
-  - **Firmware Capability Gate**: Observes unknown hardware read-only and fails
-    closed before Commission/Active writes on unsupported board/firmware combinations.
-  - **Docker Support**: Includes `Dockerfile` and `docker-compose.yaml` for easy deployment.
-  - **Graceful Shutdown**: Listens for interrupt signals (Ctrl+C) and exits safely.
-  - **Customizable Parameters**: Easily modify settings such as target temperature, sample interval, and safe operating limits.
-  - **Cross-Platform Support**: Works on **Windows**, **Linux**, **macOS**, and **Raspberry Pi**.
+This is a substantially extended fork of the original
+[Hurllz/bitaxe-temp-monitor](https://github.com/Hurllz/bitaxe-temp-monitor)
+project, created by **Hurllz** in 2025 and released under the MIT License. The
+original project established the temperature-monitoring and Bitaxe auto-tuning
+foundation on which this work is built.
 
-## Requirements
+The repository history also contains important foundational contributions from:
 
-  - **Python 3.10+**
-  - All required Python modules are listed in `requirements.txt`. Key dependencies include:
-      - `requests`
-      - `Flask`
-      - `gunicorn`
-      - `tkinter`
-          - Pre-installed on Windows
-          - May require manual installation on Linux/macOS
+- **Kent (`Hurllz`)** — early tuning behavior, packaging, documentation, and project
+  maintenance.
+- **Dean Collier** — the refactored GUI, multi-miner provisioning, configuration
+  structure, and substantial early tuning work.
+- **Andrew Kuehne** — the web interface and original Docker deployment work.
+- **0x00-debug** and **mrv777** — upstream code and configuration contributions.
+- **Birdman332** — credited by the upstream project for GUI management features.
+- **Trevor** — the recovery, staged commissioning, reversible hypertuning,
+  environmental evidence, fleet identity, hardened-profile, and unattended-control
+  enhancements in this fork.
 
------
+The project also depends on the work of the
+[Bitaxe community](https://github.com/bitaxeorg), especially ESP-Miner firmware and
+its public device API. Copyright and license notices from the original project are
+preserved in [LICENSE](LICENSE).
+
+## What this fork adds
+
+The original monitoring and auto-tuning foundation has been expanded into several
+cooperating state machines. Recovery always has authority over optimization.
+
+| Enhancement | What it provides |
+|---|---|
+| **Observe, Commission, and Active modes** | Separates read-only evidence collection, bounded device qualification, and real maximum-throughput optimization. |
+| **Commission-gated Active authorization** | Active writes fail closed until that exact MAC-addressed miner has passed reversible commissioning and has a current persisted receipt. |
+| **Noise-aware maximum-TH/s search** | Uses robust median/p10/MAD statistics, challenger confirmations, coarse-to-fine steps, actual setting readback, and reversible A-B-A comparisons. |
+| **Maximum first, efficiency second** | Finds and qualifies the local throughput maximum, hardens it, then lowers voltage/frequency only within a statistical non-inferiority floor. |
+| **Domain-aware timing-margin diagnosis** | Treats high ASIC errors, weak/collapsed domains, and poor expected yield as possible low-VCORE indicators when thermal and electrical headroom support a bounded voltage test. |
+| **Settling-aware A-B-A-B VCORE trials** | Separates post-voltage thermal settling from steady-state regression, preserves immediate hard-safety gates, returns to the original VCORE to reproduce the symptom, and restores the candidate before learning a voltage floor. |
+| **Adaptive cooling-pressure policy** | High fan duty causes smaller 5 MHz/5 mV steps, stronger guardbands, and more confirmation; fan percentage alone does not permanently block exploration. |
+| **Reachable-frontier handoff** | Stops endless below-floor bridge loops by allowing a healthy point below the desired range to qualify as today's reachable maximum after repeated fresh failures immediately above it. |
+| **Fault-aware crash recovery** | Handles regulator-off signatures, confirmed zero hash, fan faults, input undervoltage, firmware faults, API loss, and unexpected uptime resets with bounded restart budgets and verified recovery soaks. |
+| **Router-outage discrimination** | A daily router/API interruption is not called a Bitaxe crash unless reconnect telemetry proves that miner uptime actually reset. |
+| **Adaptive post-crash constraints** | Quarantines the failed requested pair, applies fault-specific containment, gradually releases frequency headroom after qualified probation, and automatically recommissions Active after a verified crash. |
+| **Environment-aware hardened profiles** | Tracks exact known-good points per physical miner, firmware capability, and cooling profile; records soak duration, outdoor range, errors, power, domain health, planned restarts, and post-crash recovery certification. |
+| **Guarded hardened-profile restoration** | After recovery, can select a previously accredited point whose current weather, firmware, limits, and recent health evidence match, then approach it in small voltage/frequency steps. |
+| **Outdoor weather context** | Uses Open-Meteo with a postal code or exact coordinates to record modeled temperature, humidity, dew point, wind, solar radiation, and miner-to-outdoor thermal rise. No API key is required. |
+| **Stable fleet identity** | Keys durable evidence by verified MAC address, not nickname, IP address, or list position; supports independent modes and JSON policy overrides for each device. |
+| **Firmware capability registry** | Allows Commission/Active writes only for registered board/ASIC/firmware combinations; unknown devices remain observable but fail closed for tuning writes. |
+| **Verified setting requests** | Correlates each request, firmware acknowledgement, and telemetry readback; a request is not treated as applied merely because the HTTP call returned successfully. |
+| **Structured evidence and replay** | Writes session manifests, event journals, observation CSVs, bounded incident snapshots, compact restart-safe daily summaries, and deterministic offline policy replay. |
+| **Incident coalescing** | Suppresses redundant diagnostic bundles while always retaining crash, regulator, identity, recovery, and hard-safety incidents. |
+| **Unattended controller recovery** | Includes a Windows scheduled-task installer, controller watchdog, enabled-miner autostart, worker supervision, persisted recovery state, and process-restart resumption. |
+
+The detailed policy and configuration reference begins at
+[How It Works](#how-it-works). The design history and evidence behind these changes
+are preserved in [HYPERTUNING_REVIEW.md](HYPERTUNING_REVIEW.md).
+
+## Requirements and supported operation
+
+- A Bitaxe reachable from the controller machine over its trusted local network.
+- Python **3.10 or newer**.
+- Git, for the installation workflow below.
+- The Python packages in `requirements.txt`: Flask, Requests, and Gunicorn.
+- Tk support only if the desktop GUI is used. Headless mode does not require Tk.
+- Permission for the controller to create and update `config.json` and `logs/`.
+- A valid MAC address for every enabled miner.
+
+The firmware capability registry currently has the strongest write-policy coverage
+for the Bitaxe Gamma 600 family, including board versions 601, 602, and 603 using
+BM1370. Unregistered hardware can still be monitored in Observe mode, but Commission
+and Active writes are deliberately blocked until a capability definition exists.
+Do not assume that safe limits from one Bitaxe, even from the same factory lot, are
+safe for another.
 
 ## Installation
 
-### 🪟 Windows
+### Windows — native installation
 
-1.  Open Command Prompt as Administrator.
+PowerShell is the best-supported deployment for the unattended controller.
+Administrator privileges are not required for the normal application or its
+current-user scheduled task.
 
-2.  Clone the repository:
+1. Install a current 64-bit Python 3 release and Git.
+2. Open PowerShell and clone the enhanced branch:
 
-    ```bash
-    git clone https://github.com/andewkuehne/bitaxe-temp-monitor.git
-    cd bitaxe-temp-monitor
-    ```
+   ```powershell
+   git clone --branch optimize-for-hash https://github.com/trevorwilf/bitaxe-temp-monitor.git
+   Set-Location bitaxe-temp-monitor
+   ```
 
-3.  Install dependencies:
+3. Create an isolated virtual environment and install the pinned dependencies:
 
-    ```bash
-    pip install -r requirements.txt
-    ```
+   ```powershell
+   py -3 -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install --upgrade pip
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   ```
 
------
+4. Create a fresh runtime configuration. This deliberately replaces any example or
+   repository-local `config.json`; do not copy another operator's miner limits:
 
-### 🍎 macOS
+   ```powershell
+   Copy-Item -Force config.example.json config.json
+   ```
 
-1.  Open a terminal window.
+5. Start the headless web controller:
 
-2.  Install Homebrew (if not already installed):
+   ```powershell
+   .\.venv\Scripts\python.exe main.py headless
+   ```
 
-    ```bash
-    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-    ```
+6. Allow Python through the Windows firewall only for **Private networks** if
+   prompted. Open `http://localhost:5050`, or
+   `http://<controller-lan-ip>:5050` from another trusted-LAN machine.
 
-3.  Install Python 3 and Tkinter:
+To run the desktop GUI and the web interface together, install a Python build with
+Tk support and omit `headless`:
 
-    ```bash
-    brew install python
-    brew install tcl-tk
-    ```
-
-4.  Add this to your shell profile (`~/.zshrc`, `~/.bash_profile`, or `~/.bashrc`):
-
-    ```bash
-    export PATH="/opt/homebrew/opt/python/libexec/bin:$PATH"
-    export LDFLAGS="-L/opt/homebrew/opt/tcl-tk/lib"
-    export CPPFLAGS="-I/opt/homebrew/opt/tcl-tk/include"
-    export PKG_CONFIG_PATH="/opt/homebrew/opt/tcl-tk/lib/pkgconfig"
-    ```
-
-5.  Apply changes:
-
-    ```bash
-    source ~/.zshrc   # or ~/.bash_profile
-    ```
-
-6.  Clone the project:
-
-    ```bash
-    git clone https://github.com/andewkuehne/bitaxe-temp-monitor.git
-    cd bitaxe-temp-monitor
-    ```
-
-7.  Install dependencies:
-
-    ```bash
-    pip3 install -r requirements.txt
-    ```
-
------
-
-### 🐧 Linux
-
-1.  Open a terminal window.
-
-2.  Clone the repository:
-
-    ```bash
-    git clone https://github.com/andewkuehne/bitaxe-temp-monitor.git
-    cd bitaxe-temp-monitor
-    ```
-
-3.  Install dependencies:
-
-    ```bash
-    sudo apt-get install python3-tk
-    pip3 install -r requirements.txt
-    ```
-
------
-
-### 🍓 Raspberry Pi (RPi 5)
-
-1.  Open a terminal window.
-
-2.  Clone the repository:
-
-    ```bash
-    git clone https://github.com/andewkuehne/bitaxe-temp-monitor.git
-    cd bitaxe-temp-monitor
-    ```
-
-3.  Install dependencies:
-
-    ```bash
-    sudo apt update
-    sudo apt install -y python3 python3-pip python3-tk
-    pip3 install --upgrade pip
-    pip3 install -r requirements.txt
-    ```
-
------
-
-## Usage
-
-The application can be run in two different modes.
-
-### 1\. Desktop GUI (Default)
-
-To launch the desktop application, run the script without arguments:
-
-```bash
-python3 main.py
+```powershell
+.\.venv\Scripts\python.exe main.py
 ```
 
-The desktop process also starts the web interface on port `5050`.
+### Linux and Raspberry Pi — native headless installation
 
-### 2\. Headless Web Server
-
-To launch only the web interface:
+The same procedure works on Debian, Ubuntu, Raspberry Pi OS, and similar
+distributions:
 
 ```bash
-python3 main.py headless
+sudo apt update
+sudo apt install -y git python3 python3-venv
+git clone --branch optimize-for-hash https://github.com/trevorwilf/bitaxe-temp-monitor.git
+cd bitaxe-temp-monitor
+python3 -m venv .venv
+./.venv/bin/python -m pip install --upgrade pip
+./.venv/bin/python -m pip install -r requirements.txt
+cp -f config.example.json config.json
+./.venv/bin/python main.py headless
 ```
 
-Once running, access the interface at `http://localhost:5050` or
-`http://<your_server_ip>:5050` from another machine on the same trusted network.
+Open `http://localhost:5050` on the controller or
+`http://<controller-lan-ip>:5050` from the trusted LAN. If the desktop GUI is
+needed, install your distribution's Python Tk package (for example `python3-tk`)
+and start `./.venv/bin/python main.py`.
 
-> **Security note:** The web interface can change miner voltage/frequency and
-> restart devices. It does not provide user authentication, so do not expose it
-> directly to the public internet. Restrict access with a host firewall, VPN, or
-> authenticated reverse proxy.
+For an unattended Linux installation, run the same
+`<repository>/.venv/bin/python main.py headless` command from a service manager
+such as systemd, set its working directory to the repository, and persist both
+`config.json` and `logs/`. Do not start more than one controller against the same
+configuration and miners.
 
-#### Unattended Windows headless deployment
+### macOS — native installation
 
-Headless mode can restore its enabled tuning workers after the controller process
-restarts. Set the following explicit deployment option:
+Install Git and a current Python 3 distribution, then run:
+
+```bash
+git clone --branch optimize-for-hash https://github.com/trevorwilf/bitaxe-temp-monitor.git
+cd bitaxe-temp-monitor
+python3 -m venv .venv
+./.venv/bin/python -m pip install --upgrade pip
+./.venv/bin/python -m pip install -r requirements.txt
+cp -f config.example.json config.json
+./.venv/bin/python main.py headless
+```
+
+Use a Python distribution with Tk support if the desktop GUI is required.
+
+### Docker status
+
+The inherited Docker files describe the earlier headless controller and do not yet
+package every module used by the enhanced recovery, timing-margin, capability, and
+hardened-profile systems. **Do not use the current Docker image for Commission or
+Active mode.** Use the native virtual-environment installation until the container
+definition is brought to parity and passes the same test suite.
+
+### Updating an existing installation
+
+Stop the controller before updating. `config.json` and `logs/` are ignored by Git
+and should remain in place:
+
+```powershell
+git pull --ff-only
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+On Linux/macOS, use `./.venv/bin/python` instead. Restart the controller after the
+dependency command completes. Configuration loading adds new defaults without
+discarding existing miners, and durable device state has conservative schema
+migrations.
+
+## First-time configuration
+
+Start the controller and open the web interface before enabling automatic tuning.
+
+1. Select **Scan Network**, enter a narrow local IPv4 range, and start the scan.
+   Alternatively, select **Add Miner** and enter its IP address or hostname.
+2. Confirm that the row shows the expected live MAC address, ASIC type, board
+   version, frequency, voltage, temperatures, hashrate, and power.
+3. Open **AutoTuner Settings** and configure that specific miner:
+   - Confirm its verified MAC address and detected type.
+   - Set a conservative minimum, maximum, and starting frequency.
+   - Set conservative minimum, maximum, and starting VCORE.
+   - Set hard ASIC temperature, VR temperature, power, and error limits.
+   - Leave `recovery_freq` and `recovery_volt` blank to use firmware defaults, or
+     provide a deliberately tested complete pair.
+   - Select `observe`.
+   - Check **Enabled**.
+   - Leave per-device policy overrides as `{}` unless a documented override is
+     required.
+4. Open **Global Settings**:
+   - Set the cooling-profile label so materially different cooling hardware does
+     not share accreditation.
+   - Enter a postal/ZIP code and country, or exact latitude and longitude, for
+     outdoor weather context.
+   - Review every recovery and tuning limit before permitting writes.
+   - Keep automatic hardened-profile restart tests disabled until the full staged
+     workflow has been validated.
+5. Save both dialogs, then select **Start Autotuner**.
+
+The default example miner is disabled and uses placeholder identity and settings.
+Replace it with data from the actual device; never enable the placeholder.
+
+## How to use it
+
+### Understand the three modes
+
+| Mode | Miner writes | Purpose | Normal duration |
+|---|---|---|---|
+| **Observe** | No optimizer exploration writes. Independent fault recovery remains authoritative if enabled. | Collect a thermal-cycle baseline, telemetry distributions, weather context, and logging-health evidence. | Preferably 16–24 hours for a garage or other uncontrolled environment. |
+| **Commission** | Yes, but only bounded and reversible tests. | Prove that this exact MAC/firmware/cooling context can accept verified writes and return safely; create the receipt required by Active. | Usually several evidence windows; bounded by the configured two-hour maximum. |
+| **Active** | Yes, within every configured safety, recovery, authorization, capability, and readback gate. | Bridge safely from the commissioned anchor, find maximum TH/s, harden it, and then optimize efficiency. | Continuous. |
+
+Changing a miner's mode does not change an already-running worker. Use this sequence:
+
+1. Select **Stop Autotuner**.
+2. Open **AutoTuner Settings**.
+3. Change the per-miner mode and save.
+4. Select **Start Autotuner**.
+
+### Recommended staged workflow
+
+#### 1. Observe a complete thermal cycle
+
+Run the miner in Observe mode for 16–24 hours when practical, especially in a garage
+or other space without climate control. Observe mode is not just a stability wait:
+it records the full telemetry stream, thermal slopes, modeled weather, error/yield
+behavior, domain balance, and logger health without allowing optimizer exploration.
+
+Confirm in **Live Hypertuning State** that:
+
+- Mode is `observe`.
+- Logging is healthy with zero failures and drops.
+- Device identity and firmware capability are correct.
+- ASIC, VR, power, fan, input-voltage, error, and domain telemetry are available.
+- Outdoor weather is valid if configured.
+- No unexplained crash or recovery hold is active.
+
+#### 2. Commission the miner
+
+Stop the worker, change the miner to Commission, save, and start again.
+Commission:
+
+1. Collects qualified baseline windows.
+2. Performs a small reversible frequency test.
+3. Returns to the baseline for A-B-A confirmation.
+4. Verifies requested settings against actual firmware telemetry.
+5. Persists a MAC- and capability-bound passed receipt.
+
+Watch the phase and latest-decision columns. Do not switch to Active until the
+commission outcome is `passed` and Active authorization shows `authorized: true`.
+If Commission fails, inspect its reason rather than widening limits merely to make
+it pass.
+
+#### 3. Start Active hypertuning
+
+Stop the worker, change the miner to Active, save, and start again. Active will:
+
+1. Start at the commissioned/recovery-safe point and complete a healthy startup
+   soak.
+2. Bridge toward the configured tuning range in small guarded steps.
+3. Use error, yield, domain, temperature, VR, fan-tach, input-voltage, and power
+   leading indicators.
+4. Test bounded VCORE increases when evidence indicates low timing margin and
+   independent headroom exists.
+5. Search the local maximum with reversible challenger comparisons.
+6. Treat repeatedly blocked below-range points as a reachable frontier rather than
+   loop forever.
+7. Hold the final maximum for hardened soak and planned-restart qualification.
+8. Begin efficiency descent only after maximum hardening, preserving the configured
+   statistical TH/s floor.
+
+This is intentionally slow. With 180-second evidence windows, settling,
+confirmations, reversibility checks, and a 24-hour hardened soak, important
+qualifications take minutes to days rather than seconds. Crash detection and hard
+safety remain fast and independent of the slower optimizer.
+
+### What high errors with safe temperatures mean
+
+High error percentage, poor expected-hashrate yield, or a weak/collapsed ASIC domain
+can indicate insufficient core-voltage timing margin even when temperatures are
+fine. Active mode does not blindly raise VCORE. It first requires power, temperature,
+VR, input-voltage, fan, fault, and configured-VCORE headroom. It then holds frequency
+constant, tries a small VCORE step, waits through thermal settling, and requires an
+A-B-A-B causal response before learning a voltage floor.
+
+### Recovery behavior
+
+The recovery governor runs above all tuning modes. A single zero-hash poll or API
+failure pauses partial evidence but is not automatically a Bitaxe crash. Recovery
+requires persistence, share-progress evidence, fault context, and—after an API
+outage—a firmware-uptime decrease before classifying an unexpected miner reset.
+
+After a confirmed failure, recovery may:
+
+- Apply the firmware/default recovery point.
+- Restart within the configured budget.
+- Verify sustained healthy telemetry.
+- Hold a cooldown and constrained runtime frontier.
+- Automatically run bounded post-crash Commission.
+- Restore an environment-matched hardened profile when one is sufficiently
+  accredited.
+
+Use **Clear Recovery Lockout** only after examining the incident and correcting its
+cooling, power, firmware, or configuration cause. It is not a normal way to make
+optimization resume sooner.
+
+### Running unattended on Windows
+
+First complete Observe and Commission manually and verify that Active behaves
+correctly. Then enable:
 
 ```json
 "headless_autostart_autotune": true
 ```
 
-Then install the current-user scheduled task from PowerShell:
+Install the current-user scheduled task with the same virtual-environment Python
+used during testing:
 
 ```powershell
-.\scripts\install-windows-task.ps1
+.\scripts\install-windows-task.ps1 `
+  -PythonExe "$PWD\.venv\Scripts\python.exe"
 ```
 
-The task starts at user logon, runs from the repository directory, prevents
-duplicate task instances, and has no execution-time limit. `run-headless.ps1`
-remains alive as a watchdog and restarts the controller one minute after an
-unexpected exit. It checks the local health endpoint before launch, so it waits
-without duplicating an already-running manual controller and takes over only if
-that controller later disappears. The headless supervisor checks every five
-minutes and relaunches enabled miner workers if they unexpectedly end; normal
-Bitaxe crash recovery continues inside the existing worker.
+The task starts at logon, uses the repository as its working directory, prevents
+duplicate instances, and keeps `run-headless.ps1` alive as a watchdog. A repeating
+one-minute trigger recreates a missing watchdog; the watchdog checks controller
+health before starting anything and waits if another healthy controller already
+owns the endpoint. The headless supervisor also relaunches enabled miner workers if
+they unexpectedly stop.
 
-An additional one-minute scheduled trigger is the outer watchdog. Windows does
-not apply `RestartOnFailure` when a task is classified as externally stopped, so
-the repeating trigger relaunches a missing watchdog. While the task is healthy,
-`IgnoreNew` makes those trigger ticks no-ops and no duplicate process is created.
+The task does not bypass Commission, firmware capability, recovery, hard-safety, or
+setting-verification gates.
 
-The scheduled task only starts the controller and does not weaken any tuning
-authorization. Active mode still requires its device-specific Commission receipt,
-capability checks, recovery gates, and setting verification.
+Useful task commands:
 
------
+```powershell
+Get-ScheduledTask -TaskName "Bitaxe Temp Monitor Headless"
+Get-ScheduledTaskInfo -TaskName "Bitaxe Temp Monitor Headless"
+Stop-ScheduledTask -TaskName "Bitaxe Temp Monitor Headless"
+Start-ScheduledTask -TaskName "Bitaxe Temp Monitor Headless"
+```
 
-## Deployment with Docker (Recommended for Servers)
+### Monitoring and logs
 
-Using Docker is the best way to run the web server for a stable, long-running deployment.
+The web dashboard's **Live Hypertuning State** table is the primary status view. It
+shows mode, capability, optimizer phase, champion, active search, timing-margin
+state, environment, hardened-profile level, recovery constraints, weather, and the
+latest decision.
 
-### Prerequisites
+Important local evidence includes:
 
-  - You are on a Linux server with **Docker** and **Docker Compose** installed.
+| Path | Contents |
+|---|---|
+| `logs/autotune_metrics-<MAC>.csv` | One row per completed observation window. |
+| `logs/recovery-state-<MAC>.json` | Current persistent recovery state. |
+| `logs/recovery-events-<MAC>.jsonl` | Append-only recovery audit trail. |
+| `logs/commission-receipt-<MAC>.json` | Active authorization receipt. |
+| `logs/timing-margin-state-<MAC>.json` | Timing evidence, voltage floors, rejected pairs, and reachable frontier. |
+| `logs/hardened-profiles-<MAC>.json` | Long-horizon exact-point accreditation. |
+| `logs/structured/events/` | Correlated session and decision journals. |
+| `logs/structured/incidents/` | Bounded pre-incident telemetry bundles. |
+| `logs/structured/summaries/` | Compact restart-safe UTC daily summaries. |
 
-### Steps
+The following read-only endpoints are useful for automation and troubleshooting:
 
-1.  **Navigate to the project directory:**
-    ```bash
-    cd bitaxe-temp-monitor
-    ```
-2.  **Launch the container:**
-    Run the application in detached mode (`-d`) to have it run in the background.
-    ```bash
-    docker compose up -d
-    ```
-3.  **Access the Web Interface:**
-    Navigate to `http://<your_server_ip>:5000` in your web browser.
+- `GET /api/autotune/status`
+- `GET /api/miners`
+- `GET /api/capabilities`
+- `GET /api/hardened-profiles/<MAC-or-device-id>`
 
-### Managing the Docker Container
+Replay one structured session without making any miner request:
 
-  - **View Logs:** `docker compose logs -f`
-  - **Stop the App:** `docker compose down`
-  - **Update the App:** After a `git pull`, rebuild and restart with `docker compose up -d --build`.
+```powershell
+python replay_logs.py "logs\structured\events\hypertune-events-<miner>-<session>-part*.jsonl" `
+  --policy-replay `
+  --desired-min-frequency 1000 `
+  --handoff-failures 2 `
+  --settling-windows 2
+```
 
------
+### Stopping safely
+
+Select **Stop Autotuner** before changing modes, updating the application, or
+intentionally stopping miner control. Stop the headless server with `Ctrl+C` after
+its workers have stopped. Configuration and durable evidence remain on disk and are
+loaded on the next start.
+
+Do not delete `logs/` merely to escape a cooldown or failed profile. Those records
+contain the evidence that prevents the controller from repeating a known-bad
+transition.
 
 ## How It Works
 
@@ -988,14 +1162,28 @@ efficiency state machine.
 
 ## Contributors
 
-  - **Birdman332** (Reddit): Created GUI management features.
-  - **AndrewKuehne** (GitHub): Create the web interface and docker environment.
+- **Hurllz / Kent** — original project creator and maintainer.
+- **Dean Collier** — early GUI, multi-miner, configuration, and tuning architecture.
+- **Birdman332** — GUI management features credited by the upstream project.
+- **Andrew Kuehne** — web interface and original Docker environment.
+- **0x00-debug** and **mrv777** — upstream code and configuration contributions.
+- **Trevor** — current enhanced recovery, hypertuning, environmental,
+  hardening, fleet-safety, logging, and unattended-control work.
+
+See the Git history for the complete commit-level record. Thank you to every tester,
+reviewer, miner operator, ESP-Miner contributor, and Bitaxe community member whose
+field evidence made the controller safer.
 
 -----
 
 ## Contributing
 
-Contributions, bug reports, and feature requests are welcome\! Feel free to open an issue or submit a pull request.
+Contributions, bug reports, and feature requests are welcome. Please include the
+Bitaxe model, board version, ASIC, ESP-Miner firmware version, exact requested and
+actual operating point, relevant safety limits, and a privacy-reviewed structured
+event excerpt when reporting control-policy behavior. New hardware write support
+must include a firmware capability definition and tests; unknown devices should
+remain Observe-only.
 
 -----
 
@@ -1010,4 +1198,5 @@ The benchmark tool below is highly recommended for baselining and optimizing you
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+This project and its original upstream foundation are licensed under the
+[MIT License](LICENSE). The original 2025 Hurllz copyright notice is preserved.
