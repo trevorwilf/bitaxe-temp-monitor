@@ -27,11 +27,22 @@
             border-radius: 4px;
         }
         .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+        .tab-inactive { background-color: #374151; color: #d1d5db; }
+        .tab-inactive:hover { background-color: #4b5563; }
     </style>
 </head>
 <body class="p-4">
 
     <h1 class="text-3xl font-bold text-center text-amber-400 mb-6">- Bitaxe Multi-AutoTuner -</h1>
+
+    <!-- Tab Bar -->
+    <div class="flex justify-center gap-2 mb-4">
+        <button id="tab-btn-miners" class="btn" onclick="switchTab('miners')">Miners</button>
+        <button id="tab-btn-pools" class="btn tab-inactive" onclick="switchTab('pools')">Pools</button>
+        <button id="tab-btn-wallets" class="btn tab-inactive" onclick="switchTab('wallets')">Wallets</button>
+    </div>
+
+    <div id="tab-miners">
 
     <div class="overflow-x-auto shadow-md rounded-lg mb-4">
         <table id="miners-table">
@@ -102,6 +113,93 @@
         </table>
     </div>
 
+    </div><!-- /tab-miners -->
+
+    <!-- Pools Tab -->
+    <div id="tab-pools" style="display:none">
+        <div class="shadow-md rounded-lg mb-4 bg-gray-800 px-4 py-3">
+            <h2 class="text-lg font-semibold text-amber-300">Mine This Coin</h2>
+            <p class="text-xs text-gray-400 mb-2">Pick the coin to mine right now. The lowest-fee pool group linked to that coin that passes a live health check is applied to the miner (which reboots).</p>
+            <div class="flex flex-wrap items-center gap-3">
+                <label>Coin: <select id="mine-coin"></select></label>
+                <label>Miner: <select id="mine-coin-miner"></select></label>
+                <button class="btn" onclick="mineCoinNow(this)">Switch Mining To This Coin</button>
+            </div>
+            <div id="mine-coin-result" class="text-sm mono mt-2" style="display:none"></div>
+        </div>
+
+        <div class="overflow-x-auto shadow-md rounded-lg mb-4">
+            <div class="bg-gray-800 px-4 py-3 border-b border-gray-700">
+                <h2 class="text-lg font-semibold text-amber-300">Current Pool Per Miner</h2>
+                <p class="text-xs text-gray-400">Read live from each miner. Applying a group rewrites the miner's stratum settings and reboots it.</p>
+            </div>
+            <table id="current-pools-table">
+                <thead class="bg-gray-700 text-xs uppercase text-gray-300">
+                    <tr>
+                        <th>Miner</th>
+                        <th>Primary Pool</th>
+                        <th>Stratum User</th>
+                        <th>Fallback Pool</th>
+                        <th>Active Slot</th>
+                        <th>Matched Group</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr><td colspan="6" class="text-gray-400">No miner data yet.</td></tr>
+                </tbody>
+            </table>
+        </div>
+
+        <div class="overflow-x-auto shadow-md rounded-lg mb-4">
+            <div class="bg-gray-800 px-4 py-3 border-b border-gray-700 flex justify-between items-center flex-wrap gap-2">
+                <div>
+                    <h2 class="text-lg font-semibold text-amber-300">Saved Pool Groups</h2>
+                    <p class="text-xs text-gray-400">Named stratum presets stored in config.json, ordered lowest fee first (unknown fees last). Blank fallback fields mirror the primary pool when applied.</p>
+                </div>
+                <button class="btn" onclick="openPoolModal(-1)">Add Pool Group</button>
+            </div>
+            <div id="pool-test-result" class="px-4 py-2 text-sm mono border-b border-gray-700" style="display:none"></div>
+            <table id="pool-groups-table">
+                <thead class="bg-gray-700 text-xs uppercase text-gray-300">
+                    <tr>
+                        <th>Name</th>
+                        <th>Health</th>
+                        <th>Fee</th>
+                        <th>Primary</th>
+                        <th>Stratum User</th>
+                        <th>Fallback</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody></tbody>
+            </table>
+        </div>
+    </div><!-- /tab-pools -->
+
+    <!-- Wallets Tab -->
+    <div id="tab-wallets" style="display:none">
+        <div class="overflow-x-auto shadow-md rounded-lg mb-4">
+            <div class="bg-gray-800 px-4 py-3 border-b border-gray-700 flex justify-between items-center flex-wrap gap-2">
+                <div>
+                    <h2 class="text-lg font-semibold text-amber-300">Wallets</h2>
+                    <p class="text-xs text-gray-400">One payout address per coin, stored in config.json. Pool groups linked to a coin can use <span class="mono">{wallet}</span> in their stratum user to insert this address automatically.</p>
+                </div>
+                <button class="btn" onclick="openWalletModal(-1)">Add Wallet</button>
+            </div>
+            <table id="wallets-table">
+                <thead class="bg-gray-700 text-xs uppercase text-gray-300">
+                    <tr>
+                        <th>Coin</th>
+                        <th>Address</th>
+                        <th>Linked Pool Groups</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody></tbody>
+            </table>
+        </div>
+    </div><!-- /tab-wallets -->
+
     <!-- Log Output -->
     <div id="log-output" class="w-full h-64 p-2 border border-gray-600 rounded-lg overflow-y-scroll"></div>
 
@@ -154,6 +252,54 @@
             <div class="flex justify-center mt-4">
                 <button onclick="saveAutotunerSettings()" class="btn">Save</button>
             </div>
+        </div>
+    </div>
+
+    <div id="pool-group-modal" class="modal">
+        <div class="modal-content" style="max-width: 640px;">
+            <span class="close" onclick="closeModal('pool-group-modal')">&times;</span>
+            <h2 id="pool-modal-title" class="text-xl font-semibold mb-2">Add Pool Group</h2>
+            <p class="mb-2">Name: <input id="pg-name" placeholder="e.g. BCH2 SoloPool"></p>
+            <p class="mb-2">Pool Fee % (optional): <input id="pg-fee" type="number" min="0" max="100" step="0.1" placeholder="e.g. 1.0"></p>
+            <p class="text-xs text-gray-400 mb-2">Groups are listed lowest fee first; leave blank if unknown (sorted last).</p>
+            <p class="mb-2">Coin: <select id="pg-coin"></select></p>
+            <p class="text-xs text-gray-400 mb-2">Linking a coin groups this pool under that coin and lets the stratum user reference the coin's wallet with <span class="mono">{wallet}</span>, e.g. <span class="mono">{wallet}.bitaxe601</span>.</p>
+            <h3 class="font-semibold text-amber-300 mt-4 mb-1">Primary Pool</h3>
+            <p class="mb-2">Stratum Host: <input id="pg-url" placeholder="pool.example.org"></p>
+            <p class="mb-2">Port: <input id="pg-port" type="number" min="1" max="65535" placeholder="3333"></p>
+            <p class="mb-2">Stratum User: <input id="pg-user" class="w-full" placeholder="address.worker or {wallet}.worker"></p>
+            <p class="mb-2">Password (optional): <input id="pg-pass" placeholder="usually blank or x"></p>
+            <h3 class="font-semibold text-amber-300 mt-4 mb-1">Fallback Pool (optional)</h3>
+            <p class="text-xs text-gray-400 mb-2">Leave blank to mirror the primary pool so the miner never fails over to a stale pool.</p>
+            <p class="mb-2">Stratum Host: <input id="pg-furl"></p>
+            <p class="mb-2">Port: <input id="pg-fport" type="number" min="1" max="65535"></p>
+            <p class="mb-2">Stratum User: <input id="pg-fuser" class="w-full"></p>
+            <p class="mb-2">Password (optional): <input id="pg-fpass"></p>
+            <button onclick="savePoolGroup()" class="btn mt-4">Save Pool Group</button>
+        </div>
+    </div>
+
+    <div id="wallet-modal" class="modal">
+        <div class="modal-content" style="max-width: 560px;">
+            <span class="close" onclick="closeModal('wallet-modal')">&times;</span>
+            <h2 id="wallet-modal-title" class="text-xl font-semibold mb-2">Add Wallet</h2>
+            <p class="mb-2">Coin: <input id="w-coin" placeholder="e.g. BCH2"></p>
+            <p class="mb-2">Wallet Address: <input id="w-address" class="w-full mono" placeholder="e.g. bitcoincashii:qr2e..."></p>
+            <p class="text-xs text-gray-400 mb-2">Pool groups whose coin matches can reference this address with <span class="mono">{wallet}</span> in their stratum user.</p>
+            <button onclick="saveWallet()" class="btn mt-2">Save Wallet</button>
+        </div>
+    </div>
+
+    <div id="apply-pool-modal" class="modal">
+        <div class="modal-content" style="max-width: 560px;">
+            <span class="close" onclick="closeModal('apply-pool-modal')">&times;</span>
+            <h2 class="text-xl font-semibold mb-2">Apply Pool Group</h2>
+            <p id="apply-pool-summary" class="mono text-sm mb-3"></p>
+            <p class="mb-2">Miner: <select id="apply-pool-miner"></select></p>
+            <p class="text-xs text-yellow-400 mb-2">Applying rewrites the miner's primary and fallback stratum settings — including the payout user — and reboots it immediately. The autotuner treats the reboot as planned.</p>
+            <div id="apply-pool-test-result" class="text-sm mono mb-2" style="display:none"></div>
+            <button onclick="testPoolGroup(applyPoolIndex, this, 'apply-pool-test-result')" class="btn mt-2 tab-inactive">Test Health First</button>
+            <button onclick="confirmApplyPool()" class="btn mt-2">Apply &amp; Reboot Miner</button>
         </div>
     </div>
 
@@ -319,6 +465,533 @@
         tableBody.replaceChildren(fragment);
     }
 
+    // --- Pools Tab ---
+    let poolGroups = [];
+    let poolHealth = {};
+    let wallets = [];
+    let collapsedCoins = new Set();
+    let editingPoolIndex = -1;
+    let editingWalletIndex = -1;
+    let applyPoolIndex = -1;
+    let latestMinersCache = [];
+
+    // --- Wallets ---
+    async function fetchWallets() {
+        try {
+            const data = await apiCall('/api/wallets');
+            wallets = data.wallets || [];
+            renderWallets();
+            renderMineCoinControls();
+        } catch (error) { /* already logged */ }
+    }
+
+    function linkedGroupsForCoin(coin) {
+        return poolGroups.filter(g => (g.coin || '').toLowerCase() === String(coin).toLowerCase());
+    }
+
+    function renderWallets() {
+        const tbody = document.getElementById('wallets-table').getElementsByTagName('tbody')[0];
+        const fragment = document.createDocumentFragment();
+        if (!wallets.length) {
+            const row = document.createElement('tr');
+            const cell = document.createElement('td');
+            cell.colSpan = 4;
+            cell.className = 'text-gray-400';
+            cell.textContent = 'No wallets saved yet. Click "Add Wallet" to store one.';
+            row.appendChild(cell);
+            fragment.appendChild(row);
+        }
+        wallets.forEach((wallet, index) => {
+            const row = document.createElement('tr');
+            const linked = linkedGroupsForCoin(wallet.coin);
+            [
+                wallet.coin,
+                wallet.address,
+                linked.length ? linked.map(g => g.name).join(', ') : '—',
+            ].forEach((value, cellIndex) => {
+                const cell = document.createElement('td');
+                cell.textContent = value;
+                if (cellIndex === 1) cell.className = 'mono';
+                row.appendChild(cell);
+            });
+            const actions = document.createElement('td');
+            actions.innerHTML = `
+                <button class="btn btn-small" onclick="openWalletModal(${index})">Edit</button>
+                <button class="btn btn-small bg-red-500 hover:bg-red-600" onclick="deleteWallet(${index})">Delete</button>`;
+            row.appendChild(actions);
+            fragment.appendChild(row);
+        });
+        tbody.replaceChildren(fragment);
+    }
+
+    function openWalletModal(index = -1) {
+        editingWalletIndex = index;
+        const wallet = index >= 0 ? (wallets[index] || {}) : {};
+        document.getElementById('wallet-modal-title').textContent =
+            index >= 0 ? `Edit Wallet: ${wallet.coin ?? ''}` : 'Add Wallet';
+        document.getElementById('w-coin').value = wallet.coin ?? '';
+        document.getElementById('w-address').value = wallet.address ?? '';
+        document.getElementById('wallet-modal').style.display = 'block';
+    }
+
+    async function saveWalletsList(updated, successMessage) {
+        const data = await apiCall('/api/wallets/save', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ wallets: updated })
+        });
+        wallets = data.wallets || updated;
+        renderWallets();
+        renderMineCoinControls();
+        if (successMessage) logMessage(successMessage, 'success');
+    }
+
+    async function saveWallet() {
+        const entry = {
+            coin: document.getElementById('w-coin').value.trim(),
+            address: document.getElementById('w-address').value.trim(),
+        };
+        const updated = wallets.slice();
+        if (editingWalletIndex >= 0) updated[editingWalletIndex] = entry;
+        else updated.push(entry);
+        try {
+            await saveWalletsList(updated, `Wallet for "${entry.coin}" saved.`);
+            closeModal('wallet-modal');
+        } catch (error) { /* validation error already logged */ }
+    }
+
+    async function deleteWallet(index) {
+        const wallet = wallets[index];
+        if (!wallet) return;
+        const linked = linkedGroupsForCoin(wallet.coin).length;
+        const warning = linked
+            ? `\n\n${linked} pool group(s) are linked to this coin; any that use {wallet} will fail to test or apply until a new ${wallet.coin} wallet is saved.`
+            : '';
+        if (!confirm(`Delete the ${wallet.coin} wallet?${warning}`)) return;
+        const updated = wallets.slice();
+        updated.splice(index, 1);
+        try {
+            await saveWalletsList(updated, `Wallet for "${wallet.coin}" deleted.`);
+        } catch (error) { /* already logged */ }
+    }
+
+    // --- Mine This Coin ---
+    function renderMineCoinControls() {
+        const coinSelect = document.getElementById('mine-coin');
+        const minerSelect = document.getElementById('mine-coin-miner');
+        const coins = new Map();
+        wallets.forEach(w => coins.set(w.coin.toLowerCase(), w.coin));
+        poolGroups.forEach(g => {
+            const coin = (g.coin || '').trim();
+            if (coin && !coins.has(coin.toLowerCase())) coins.set(coin.toLowerCase(), coin);
+        });
+        const previousCoin = coinSelect.value;
+        coinSelect.replaceChildren();
+        [...coins.values()].sort((a, b) => a.localeCompare(b)).forEach(coin => {
+            const option = document.createElement('option');
+            option.value = coin;
+            option.textContent = coin;
+            coinSelect.appendChild(option);
+        });
+        if (previousCoin) coinSelect.value = previousCoin;
+
+        const previousMiner = minerSelect.value;
+        minerSelect.replaceChildren();
+        latestMinersCache.forEach(({ miner }) => {
+            const option = document.createElement('option');
+            option.value = getMinerId(miner);
+            option.textContent = `${miner.nickname || miner.ip} (${miner.ip})`;
+            minerSelect.appendChild(option);
+        });
+        if (previousMiner) minerSelect.value = previousMiner;
+    }
+
+    async function mineCoinNow(btn) {
+        const coin = document.getElementById('mine-coin').value;
+        const minerSelect = document.getElementById('mine-coin-miner');
+        const minerId = minerSelect.value;
+        if (!coin || !minerId) {
+            logMessage('Pick a coin and a miner first.', 'warning');
+            return;
+        }
+        const minerText = minerSelect.options[minerSelect.selectedIndex].textContent;
+        if (!confirm(
+            `Switch ${minerText} to mining ${coin}?\n\n` +
+            'The lowest-fee pool group for this coin that passes a live health ' +
+            'check will be applied, and the miner will REBOOT.')) return;
+        const resultBox = document.getElementById('mine-coin-result');
+        resultBox.style.display = '';
+        resultBox.classList.remove('text-green-400', 'text-red-400');
+        resultBox.classList.add('text-yellow-400');
+        resultBox.textContent = `Testing ${coin} pool groups in fee order and applying the first healthy one…`;
+        if (btn) btn.disabled = true;
+        try {
+            const data = await apiCall('/api/pools/apply-coin', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ miner: minerId, coin })
+            });
+            resultBox.classList.remove('text-yellow-400');
+            resultBox.classList.add('text-green-400');
+            const skipped = (data.skipped || []).length
+                ? `  (skipped: ${data.skipped.join('; ')})` : '';
+            resultBox.textContent = `✓ ${data.message}${skipped}`;
+            logMessage(data.message, 'success');
+            fetchPools();
+        } catch (error) {
+            resultBox.classList.remove('text-yellow-400');
+            resultBox.classList.add('text-red-400');
+            resultBox.textContent = `✗ ${error.message || error}`;
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+
+    function formatAge(seconds) {
+        if (seconds == null) return '';
+        if (seconds < 90) return 'just now';
+        if (seconds < 5400) return `${Math.round(seconds / 60)}m ago`;
+        return `${(seconds / 3600).toFixed(1)}h ago`;
+    }
+
+    function switchTab(name) {
+        ['miners', 'pools', 'wallets'].forEach(tab => {
+            document.getElementById(`tab-${tab}`).style.display = tab === name ? '' : 'none';
+            document.getElementById(`tab-btn-${tab}`).classList.toggle('tab-inactive', tab !== name);
+        });
+        if (name === 'pools' || name === 'wallets') {
+            fetchPools();
+            fetchWallets();
+        }
+    }
+
+    async function fetchPools() {
+        try {
+            const data = await apiCall('/api/pools');
+            poolGroups = data.pool_groups || [];
+            poolHealth = data.health || {};
+            renderPoolGroups();
+            renderCurrentPools();
+            renderWallets();
+            renderMineCoinControls();
+        } catch (error) { /* already logged */ }
+    }
+
+    function describeFallback(group) {
+        return group.fallbackStratumURL
+            ? `${group.fallbackStratumURL}:${group.fallbackStratumPort}`
+            : 'mirrors primary';
+    }
+
+    function describeFee(group) {
+        return (group.fee_pct === '' || group.fee_pct === undefined || group.fee_pct === null)
+            ? '—'
+            : `${group.fee_pct}%`;
+    }
+
+    function matchedGroupName(liveData) {
+        if (!liveData || !liveData.stratumURL) return null;
+        const host = String(liveData.stratumURL).toLowerCase();
+        const port = Number(liveData.stratumPort);
+        const user = String(liveData.stratumUser ?? '');
+        const match = poolGroups.find(g =>
+            String(g.stratumURL).toLowerCase() === host
+            && Number(g.stratumPort) === port
+            && String(g.stratumUser) === user);
+        return match ? match.name : null;
+    }
+
+    function renderCurrentPools() {
+        const tbody = document.getElementById('current-pools-table').getElementsByTagName('tbody')[0];
+        const fragment = document.createDocumentFragment();
+        if (!latestMinersCache.length) {
+            const row = document.createElement('tr');
+            const cell = document.createElement('td');
+            cell.colSpan = 6;
+            cell.className = 'text-gray-400';
+            cell.textContent = 'No miner data yet.';
+            row.appendChild(cell);
+            fragment.appendChild(row);
+        }
+        latestMinersCache.forEach(({ miner, liveData }) => {
+            const row = document.createElement('tr');
+            const matched = matchedGroupName(liveData);
+            const values = [
+                miner.nickname || miner.ip || '-',
+                liveData && liveData.stratumURL ? `${liveData.stratumURL}:${liveData.stratumPort ?? '-'}` : 'offline',
+                (liveData && liveData.stratumUser) ?? '-',
+                liveData && liveData.fallbackStratumURL ? `${liveData.fallbackStratumURL}:${liveData.fallbackStratumPort ?? '-'}` : '-',
+                liveData ? (Number(liveData.isUsingFallbackStratum) ? 'fallback' : 'primary') : '-',
+                matched || (liveData && liveData.stratumURL ? 'not saved as a group' : '-'),
+            ];
+            values.forEach((value, index) => {
+                const cell = document.createElement('td');
+                cell.textContent = value;
+                if ([1, 2, 3].includes(index)) cell.className = 'mono';
+                if (index === 5 && matched) cell.className = 'text-green-400 font-semibold';
+                row.appendChild(cell);
+            });
+            fragment.appendChild(row);
+        });
+        tbody.replaceChildren(fragment);
+    }
+
+    function renderPoolGroups() {
+        const tbody = document.getElementById('pool-groups-table').getElementsByTagName('tbody')[0];
+        const fragment = document.createDocumentFragment();
+        if (!poolGroups.length) {
+            const row = document.createElement('tr');
+            const cell = document.createElement('td');
+            cell.colSpan = 7;
+            cell.className = 'text-gray-400';
+            cell.textContent = 'No pool groups saved yet. Click "Add Pool Group" to create one.';
+            row.appendChild(cell);
+            fragment.appendChild(row);
+        }
+        const byCoin = new Map();
+        poolGroups.forEach((group, index) => {
+            const coin = (group.coin || '').trim() || null;
+            const key = coin ? coin.toLowerCase() : ' none';
+            if (!byCoin.has(key)) byCoin.set(key, { coin, entries: [] });
+            byCoin.get(key).entries.push({ group, index });
+        });
+        const sections = [...byCoin.values()].sort((a, b) => {
+            if (!a.coin) return 1;
+            if (!b.coin) return -1;
+            return a.coin.localeCompare(b.coin);
+        });
+        sections.forEach(section => {
+            const sectionKey = section.coin ? section.coin.toLowerCase() : '(none)';
+            const isCollapsed = collapsedCoins.has(sectionKey);
+            const headerRow = document.createElement('tr');
+            const headerCell = document.createElement('td');
+            headerCell.colSpan = 7;
+            headerCell.className = 'bg-gray-800 text-amber-300 font-semibold';
+            headerCell.style.cursor = 'pointer';
+            headerCell.title = 'Click to collapse or expand this coin';
+            headerCell.textContent =
+                `${isCollapsed ? '▸' : '▾'} ` +
+                (section.coin ? `Coin: ${section.coin}` : 'No coin assigned') +
+                ` (${section.entries.length})`;
+            headerCell.addEventListener('click', () => {
+                if (collapsedCoins.has(sectionKey)) collapsedCoins.delete(sectionKey);
+                else collapsedCoins.add(sectionKey);
+                renderPoolGroups();
+            });
+            headerRow.appendChild(headerCell);
+            fragment.appendChild(headerRow);
+            if (isCollapsed) return;
+
+            section.entries.forEach(({ group, index }) => {
+                const row = document.createElement('tr');
+
+                const nameCell = document.createElement('td');
+                nameCell.textContent = group.name;
+                row.appendChild(nameCell);
+
+                const healthCell = document.createElement('td');
+                const health = poolHealth[group.name];
+                if (!health) {
+                    healthCell.textContent = '😴';
+                    healthCell.className = 'text-gray-400';
+                    healthCell.title = 'Not tested yet; the hourly health check has not run for this group.';
+                } else {
+                    healthCell.textContent = health.ok ? '😊' : '🤒';
+                    healthCell.className = health.ok
+                        ? 'text-green-400 font-semibold'
+                        : 'text-red-400 font-semibold';
+                    healthCell.title = [
+                        `checked ${formatAge(health.age_seconds)}`,
+                        health.primary?.message,
+                        health.fallback ? `fallback: ${health.fallback.message}` : null,
+                    ].filter(Boolean).join(' | ');
+                }
+                row.appendChild(healthCell);
+
+                [
+                    describeFee(group),
+                    `${group.stratumURL}:${group.stratumPort}`,
+                    group.stratumUser,
+                    describeFallback(group),
+                ].forEach((value, cellIndex) => {
+                    const cell = document.createElement('td');
+                    cell.textContent = value;
+                    cell.className = cellIndex === 0 ? 'text-amber-300' : 'mono';
+                    row.appendChild(cell);
+                });
+                const actions = document.createElement('td');
+                actions.innerHTML = `
+                    <button class="btn btn-small" onclick="testPoolGroup(${index}, this)">Test</button>
+                    <button class="btn btn-small" onclick="openApplyPoolModal(${index})">Apply&hellip;</button>
+                    <button class="btn btn-small" onclick="openPoolModal(${index})">Edit</button>
+                    <button class="btn btn-small bg-red-500 hover:bg-red-600" onclick="deletePoolGroup(${index})">Delete</button>`;
+                row.appendChild(actions);
+                fragment.appendChild(row);
+            });
+        });
+        tbody.replaceChildren(fragment);
+    }
+
+    function openPoolModal(index = -1) {
+        editingPoolIndex = index;
+        const group = index >= 0 ? (poolGroups[index] || {}) : {};
+        document.getElementById('pool-modal-title').textContent =
+            index >= 0 ? `Edit Pool Group: ${group.name ?? ''}` : 'Add Pool Group';
+        document.getElementById('pg-name').value = group.name ?? '';
+        document.getElementById('pg-fee').value = group.fee_pct ?? '';
+        const coinSelect = document.getElementById('pg-coin');
+        coinSelect.replaceChildren();
+        const noneOption = document.createElement('option');
+        noneOption.value = '';
+        noneOption.textContent = '— none —';
+        coinSelect.appendChild(noneOption);
+        const coinNames = new Map();
+        wallets.forEach(w => coinNames.set(w.coin.toLowerCase(), w.coin));
+        const groupCoin = (group.coin || '').trim();
+        if (groupCoin && !coinNames.has(groupCoin.toLowerCase())) {
+            coinNames.set(groupCoin.toLowerCase(), groupCoin);
+        }
+        [...coinNames.values()].sort((a, b) => a.localeCompare(b)).forEach(coin => {
+            const option = document.createElement('option');
+            option.value = coin;
+            option.textContent = coin;
+            coinSelect.appendChild(option);
+        });
+        coinSelect.value = groupCoin;
+        document.getElementById('pg-url').value = group.stratumURL ?? '';
+        document.getElementById('pg-port').value = group.stratumPort ?? '';
+        document.getElementById('pg-user').value = group.stratumUser ?? '';
+        document.getElementById('pg-pass').value = group.stratumPassword ?? '';
+        document.getElementById('pg-furl').value = group.fallbackStratumURL ?? '';
+        document.getElementById('pg-fport').value = group.fallbackStratumPort ?? '';
+        document.getElementById('pg-fuser').value = group.fallbackStratumUser ?? '';
+        document.getElementById('pg-fpass').value = group.fallbackStratumPassword ?? '';
+        document.getElementById('pool-group-modal').style.display = 'block';
+    }
+
+    async function savePoolGroupsList(groups, successMessage) {
+        const data = await apiCall('/api/pools/save', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pool_groups: groups })
+        });
+        poolGroups = data.pool_groups || groups;
+        renderPoolGroups();
+        renderCurrentPools();
+        if (successMessage) logMessage(successMessage, 'success');
+    }
+
+    async function savePoolGroup() {
+        const entry = {
+            name: document.getElementById('pg-name').value.trim(),
+            fee_pct: document.getElementById('pg-fee').value.trim(),
+            coin: document.getElementById('pg-coin').value,
+            stratumURL: document.getElementById('pg-url').value.trim(),
+            stratumPort: document.getElementById('pg-port').value.trim(),
+            stratumUser: document.getElementById('pg-user').value.trim(),
+            stratumPassword: document.getElementById('pg-pass').value,
+            fallbackStratumURL: document.getElementById('pg-furl').value.trim(),
+            fallbackStratumPort: document.getElementById('pg-fport').value.trim(),
+            fallbackStratumUser: document.getElementById('pg-fuser').value.trim(),
+            fallbackStratumPassword: document.getElementById('pg-fpass').value,
+        };
+        const updated = poolGroups.slice();
+        if (editingPoolIndex >= 0) updated[editingPoolIndex] = entry;
+        else updated.push(entry);
+        try {
+            await savePoolGroupsList(updated, `Pool group "${entry.name}" saved.`);
+            closeModal('pool-group-modal');
+        } catch (error) { /* validation error already logged */ }
+    }
+
+    async function deletePoolGroup(index) {
+        const group = poolGroups[index];
+        if (!group) return;
+        if (!confirm(`Delete pool group "${group.name}"? This does not change any miner's current pool.`)) return;
+        const updated = poolGroups.slice();
+        updated.splice(index, 1);
+        try {
+            await savePoolGroupsList(updated, `Pool group "${group.name}" deleted.`);
+        } catch (error) { /* already logged */ }
+    }
+
+    async function testPoolGroup(index, btn, boxId = 'pool-test-result') {
+        const group = poolGroups[index];
+        if (!group) return;
+        const resultBox = document.getElementById(boxId);
+        resultBox.style.display = '';
+        resultBox.classList.remove('text-green-400', 'text-red-400');
+        resultBox.classList.add('text-yellow-400');
+        resultBox.textContent = `Testing "${group.name}" (${group.stratumURL}:${group.stratumPort})… this takes a few seconds.`;
+        if (btn) btn.disabled = true;
+        try {
+            const data = await apiCall('/api/pools/test', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name: group.name })
+            });
+            const parts = [`${data.primary.ok ? '✓' : '✗'} ${data.primary.message}`];
+            if (data.fallback) {
+                parts.push(`fallback: ${data.fallback.ok ? '✓' : '✗'} ${data.fallback.message}`);
+            }
+            resultBox.classList.remove('text-yellow-400');
+            resultBox.classList.add(data.ok ? 'text-green-400' : 'text-red-400');
+            resultBox.textContent = parts.join('  |  ');
+            fetchPools();  // manual tests refresh the health badges too
+        } catch (error) {
+            resultBox.classList.remove('text-yellow-400');
+            resultBox.classList.add('text-red-400');
+            resultBox.textContent = `Test failed: ${error.message || error}`;
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+
+    function openApplyPoolModal(index) {
+        applyPoolIndex = index;
+        const group = poolGroups[index];
+        if (!group) return;
+        const select = document.getElementById('apply-pool-miner');
+        select.replaceChildren();
+        latestMinersCache.forEach(({ miner }) => {
+            const option = document.createElement('option');
+            option.value = getMinerId(miner);
+            option.textContent = `${miner.nickname || miner.ip} (${miner.ip})`;
+            select.appendChild(option);
+        });
+        if (!select.options.length) {
+            logMessage('No miners configured yet; add a miner first.', 'warning');
+            return;
+        }
+        document.getElementById('apply-pool-summary').textContent =
+            `Pool "${group.name}" (fee: ${describeFee(group)}): ${group.stratumURL}:${group.stratumPort} — user ${group.stratumUser} (fallback: ${describeFallback(group)})`;
+        const testBox = document.getElementById('apply-pool-test-result');
+        testBox.style.display = 'none';
+        testBox.textContent = '';
+        document.getElementById('apply-pool-modal').style.display = 'block';
+    }
+
+    async function confirmApplyPool() {
+        const group = poolGroups[applyPoolIndex];
+        const select = document.getElementById('apply-pool-miner');
+        const minerId = select.value;
+        if (!group || !minerId) return;
+        const minerText = select.options[select.selectedIndex].textContent;
+        if (!confirm(
+            `Apply pool "${group.name}" to ${minerText}?\n\n` +
+            'This rewrites the miner\'s primary AND fallback stratum settings ' +
+            '(including the payout user) and REBOOTS the miner immediately.')) return;
+        try {
+            const data = await apiCall('/api/pools/apply', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ miner: minerId, name: group.name })
+            });
+            logMessage(data.message, 'success');
+            closeModal('apply-pool-modal');
+        } catch (error) { /* already logged */ }
+    }
+
     // --- Miner Table & Data ---
     async function unifiedRefresh() {
         try {
@@ -405,6 +1078,15 @@
 
             for (const [, row] of existingRows) {
                 row.remove();
+            }
+
+            latestMinersCache = miners.map((miner, index) => ({
+                miner,
+                liveData: liveDataResults[index],
+            }));
+            renderCurrentPools();
+            if (!document.getElementById('mine-coin-miner').options.length) {
+                renderMineCoinControls();
             }
 
         } catch (error) {
@@ -827,6 +1509,19 @@
                     <p>Recovery Poll Interval (sec): <input type="number" id="gs-recovery_poll_seconds" value="${escapeHtml(configData.recovery_poll_seconds ?? 5)}"></p>
                     <p>Minimum Input Voltage (mV): <input type="number" step="0.1" id="gs-recovery_min_input_voltage_mv" value="${escapeHtml(configData.recovery_min_input_voltage_mv ?? 4750)}"></p>
                     <p>Minimum Hashrate Ratio: <input type="number" min="0.05" max="1" step="0.05" id="gs-recovery_min_hashrate_ratio" value="${escapeHtml(configData.recovery_min_hashrate_ratio ?? 0.5)}"></p>
+                    <p>Share Stall Detection (sec): <input type="number" min="120" id="gs-recovery_share_stall_seconds" value="${escapeHtml(configData.recovery_share_stall_seconds ?? 1800)}"></p>
+                    <p>Reject Storm Share Count: <input type="number" min="3" id="gs-recovery_share_reject_storm_count" value="${escapeHtml(configData.recovery_share_reject_storm_count ?? 12)}"></p>
+                    <p>Pool Health Check Interval (sec): <input type="number" min="300" id="gs-pool_health_check_interval_seconds" value="${escapeHtml(configData.pool_health_check_interval_seconds ?? 3600)}"></p>
+                    <p>Pool Failover After N Stalls: <input type="number" min="1" max="20" id="gs-recovery_share_stall_failover_after" value="${escapeHtml(configData.recovery_share_stall_failover_after ?? 2)}"></p>
+                    <p>Alert Webhook URL: <input id="gs-alert_webhook_url" class="w-full" placeholder="https://ntfy.sh/your-topic or Discord/Slack webhook" value="${escapeHtml(configData.alert_webhook_url ?? '')}"></p>
+                    <p>Alert Webhook Format:
+                        <select id="gs-alert_webhook_format">
+                            <option value="json" ${(configData.alert_webhook_format ?? 'json') === 'json' ? 'selected' : ''}>Generic JSON</option>
+                            <option value="discord" ${configData.alert_webhook_format === 'discord' ? 'selected' : ''}>Discord</option>
+                            <option value="slack" ${configData.alert_webhook_format === 'slack' ? 'selected' : ''}>Slack</option>
+                            <option value="ntfy" ${configData.alert_webhook_format === 'ntfy' ? 'selected' : ''}>ntfy</option>
+                        </select>
+                    </p>
                     <p>Recovery Policy:
                         <select id="gs-recovery_policy_mode">
                             <option value="legacy" ${configData.recovery_policy_mode === 'legacy' ? 'selected' : ''}>Legacy fixed quarantine</option>
@@ -847,6 +1542,10 @@
                     <label class="flex items-center"><input type="checkbox" id="gs-flatline_detection_enabled" ${configData.flatline_detection_enabled ? 'checked' : ''}> Enable Flatline Detection</label>
                     <label class="flex items-center font-semibold"><input type="checkbox" id="gs-crash_recovery_enabled" ${configData.crash_recovery_enabled !== false ? 'checked' : ''}> Enable Fault-Aware Crash Recovery</label>
                     <label class="flex items-center"><input type="checkbox" id="gs-recovery_safe_start_enabled" ${configData.recovery_safe_start_enabled !== false ? 'checked' : ''}> Start at Recovery Profile, Then Ramp</label>
+                    <label class="flex items-center"><input type="checkbox" id="gs-recovery_share_stall_enabled" ${configData.recovery_share_stall_enabled !== false ? 'checked' : ''}> Restart Miner When Pool Stops Accepting Shares</label>
+                    <label class="flex items-center"><input type="checkbox" id="gs-pool_health_check_enabled" ${configData.pool_health_check_enabled !== false ? 'checked' : ''}> Hourly Pool Group Health Checks</label>
+                    <label class="flex items-center"><input type="checkbox" id="gs-recovery_share_stall_failover_enabled" ${configData.recovery_share_stall_failover_enabled !== false ? 'checked' : ''}> Fail Over To Another Pool When Stalls Persist</label>
+                    <label class="flex items-center"><input type="checkbox" id="gs-alerts_enabled" ${configData.alerts_enabled !== false ? 'checked' : ''}> Send Webhook Alerts</label>
                     <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hypertune_enabled" ${configData.hypertune_enabled !== false ? 'checked' : ''}> Enable Reversible Frontier Hypertuning</label>
                     <label class="flex items-center font-semibold"><input type="checkbox" id="gs-headless_autostart_autotune" ${configData.headless_autostart_autotune ? 'checked' : ''}> Start Enabled Miners When Headless Controller Starts</label>
                     <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hypertune_cooling_pressure_enabled" ${configData.hypertune_cooling_pressure_enabled !== false ? 'checked' : ''}> Use Adaptive Cooling-Pressure Steps</label>
@@ -990,6 +1689,10 @@
             'recovery_derate_step_mhz',
             'recovery_quarantine_seconds',
             'recovery_poll_seconds',
+            'recovery_share_stall_seconds',
+            'recovery_share_reject_storm_count',
+            'recovery_share_stall_failover_after',
+            'pool_health_check_interval_seconds',
             'recovery_probation_healthy_windows',
             'recovery_probation_release_step_mhz',
             'recovery_regulator_alternate_voltage_delta_mv',
@@ -1019,6 +1722,12 @@
         configData.flatline_detection_enabled = document.getElementById('gs-flatline_detection_enabled').checked;
         configData.crash_recovery_enabled = document.getElementById('gs-crash_recovery_enabled').checked;
         configData.recovery_safe_start_enabled = document.getElementById('gs-recovery_safe_start_enabled').checked;
+        configData.recovery_share_stall_enabled = document.getElementById('gs-recovery_share_stall_enabled').checked;
+        configData.pool_health_check_enabled = document.getElementById('gs-pool_health_check_enabled').checked;
+        configData.recovery_share_stall_failover_enabled = document.getElementById('gs-recovery_share_stall_failover_enabled').checked;
+        configData.alerts_enabled = document.getElementById('gs-alerts_enabled').checked;
+        configData.alert_webhook_url = document.getElementById('gs-alert_webhook_url').value.trim();
+        configData.alert_webhook_format = document.getElementById('gs-alert_webhook_format').value;
         configData.hypertune_enabled = document.getElementById('gs-hypertune_enabled').checked;
         configData.headless_autostart_autotune = document.getElementById('gs-headless_autostart_autotune').checked;
         configData.hypertune_cooling_pressure_enabled = document.getElementById('gs-hypertune_cooling_pressure_enabled').checked;
@@ -1131,6 +1840,16 @@
                     recovery_poll_seconds: configData.recovery_poll_seconds,
                     recovery_min_input_voltage_mv: configData.recovery_min_input_voltage_mv,
                     recovery_min_hashrate_ratio: configData.recovery_min_hashrate_ratio,
+                    recovery_share_stall_enabled: configData.recovery_share_stall_enabled,
+                    recovery_share_stall_seconds: configData.recovery_share_stall_seconds,
+                    recovery_share_reject_storm_count: configData.recovery_share_reject_storm_count,
+                    pool_health_check_enabled: configData.pool_health_check_enabled,
+                    pool_health_check_interval_seconds: configData.pool_health_check_interval_seconds,
+                    recovery_share_stall_failover_enabled: configData.recovery_share_stall_failover_enabled,
+                    recovery_share_stall_failover_after: configData.recovery_share_stall_failover_after,
+                    alerts_enabled: configData.alerts_enabled,
+                    alert_webhook_url: configData.alert_webhook_url,
+                    alert_webhook_format: configData.alert_webhook_format,
                     recovery_policy_mode: configData.recovery_policy_mode,
                     recovery_probation_healthy_windows: configData.recovery_probation_healthy_windows,
                     recovery_probation_release_step_mhz: configData.recovery_probation_release_step_mhz,
@@ -1392,6 +2111,8 @@
     window.onload = function() {
         unifiedRefresh();
         fetchLogs();
+        fetchPools();
+        fetchWallets();
 
         document.addEventListener('click', (e) => {
             if (!document.getElementById('context-menu').contains(e.target)) {
@@ -1401,6 +2122,7 @@
 
         setInterval(fetchLogs, 5000);
         setInterval(unifiedRefresh, 15000);
+        setInterval(fetchPools, 60000);
     };
 </script>
 

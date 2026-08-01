@@ -21,18 +21,21 @@ if __name__ == "__main__":
             app as web_app,
             start_daily_reset_watcher,
             start_headless_autotune_supervisor,
+            start_pool_health_watcher,
         )
 
         print(f"Starting Web UI in headless mode on http://{WEB_HOST}:{WEB_PORT} ...")
         # No GUI in this mode, so the web process owns its maintenance workers.
         start_daily_reset_watcher()
         start_headless_autotune_supervisor()
+        start_pool_health_watcher()
         run_web_server(web_app)
     else:
         from gui import BitaxeAutotuningApp
-        from headless import app as web_app
+        from headless import app as web_app, start_pool_health_watcher
 
         # Default: run the desktop GUI AND start the Web UI in the background
+        start_pool_health_watcher()
         threading.Thread(target=run_web_server, args=(web_app,), daemon=True).start()
         print(f"Web UI running at http://localhost:{WEB_PORT} (and http://<this-pc-ip>:{WEB_PORT})")
 

@@ -228,3 +228,539 @@ class HeadlessApiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PoolGroupRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.original_config_file = config.CONFIG_FILE
+        self.original_last_good = config._last_good_config
+        config.CONFIG_FILE = os.path.join(self.temp_dir.name, "config.json")
+        config._last_good_config = None
+        current = config.get_default_config()
+        current["miners"] = [configured_miner()]
+        config.save_config(current)
+        headless.app.config.update(TESTING=True)
+        self.client = headless.app.test_client()
+        self.group = {
+            "name": "BCH2 SoloPool",
+            "stratumURL": "bch2.solopool.org",
+            "stratumPort": 8010,
+            "stratumUser": "bitcoincashii:qq0example.worker1",
+        }
+
+    def tearDown(self):
+        config.CONFIG_FILE = self.original_config_file
+        config._last_good_config = self.original_last_good
+        self.temp_dir.cleanup()
+
+    def test_save_and_get_pool_groups_roundtrip(self):
+        response = self.client.post(
+            "/api/pools/save", json={"pool_groups": [self.group]}
+        )
+        self.assertEqual(response.status_code, 200)
+        listed = self.client.get("/api/pools").get_json()["pool_groups"]
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["name"], "BCH2 SoloPool")
+        self.assertEqual(listed[0]["stratumPort"], 8010)
+        self.assertEqual(
+            config.load_config()["pool_groups"][0]["stratumURL"],
+            "bch2.solopool.org",
+        )
+
+    def test_save_rejects_invalid_group_without_persisting(self):
+        bad = dict(self.group, stratumURL="stratum+tcp://x:3333")
+        response = self.client.post("/api/pools/save", json={"pool_groups": [bad]})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(config.load_config()["pool_groups"], [])
+
+    @mock.patch("headless.restart_bitaxe")
+    @mock.patch("headless.apply_pool_settings")
+    def test_apply_patches_configured_ip_then_restarts(self, apply_pool, restart):
+        self.client.post("/api/pools/save", json={"pool_groups": [self.group]})
+        apply_pool.return_value = (True, "192.168.1.42 -> Applied pool")
+        restart.return_value = "192.168.1.42 -> Restart initiated."
+        response = self.client.post(
+            "/api/pools/apply",
+            json={"miner": "1C:DB:D4:55:A8:DC", "name": "bch2 solopool"},
+        )
+        self.assertEqual(response.status_code, 200)
+        called_ip, called_group = apply_pool.call_args[0]
+        self.assertEqual(called_ip, "192.168.1.42")
+        self.assertEqual(called_group["stratumURL"], "bch2.solopool.org")
+        restart.assert_called_once_with("192.168.1.42")
+
+    @mock.patch("headless.restart_bitaxe")
+    @mock.patch("headless.apply_pool_settings")
+    def test_apply_unknown_miner_or_group_is_404(self, apply_pool, restart):
+        self.client.post("/api/pools/save", json={"pool_groups": [self.group]})
+        response = self.client.post(
+            "/api/pools/apply",
+            json={"miner": "AA:AA:AA:AA:AA:AA", "name": "BCH2 SoloPool"},
+        )
+        self.assertEqual(response.status_code, 404)
+        response = self.client.post(
+            "/api/pools/apply",
+            json={"miner": "1C:DB:D4:55:A8:DC", "name": "missing"},
+        )
+        self.assertEqual(response.status_code, 404)
+        apply_pool.assert_not_called()
+        restart.assert_not_called()
+
+    @mock.patch("headless.restart_bitaxe")
+    @mock.patch("headless.apply_pool_settings")
+    def test_apply_failure_returns_502_and_skips_restart(self, apply_pool, restart):
+        self.client.post("/api/pools/save", json={"pool_groups": [self.group]})
+        apply_pool.return_value = (False, "192.168.1.42 -> Error setting pool: boom")
+        response = self.client.post(
+            "/api/pools/apply",
+            json={"miner": "1C:DB:D4:55:A8:DC", "name": "BCH2 SoloPool"},
+        )
+        self.assertEqual(response.status_code, 502)
+        restart.assert_not_called()
+
+
+class FakeStratumServer:
+    """Minimal scripted stratum server for pool health-check tests."""
+
+    def __init__(self, authorize_result=True, authorize_error=None, send_notify=True):
+        import json as _json
+        import socket as _socket
+        import threading as _threading
+        self._json = _json
+        self.authorize_result = authorize_result
+        self.authorize_error = authorize_error
+        self.send_notify = send_notify
+        self.listener = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(1)
+        self.port = self.listener.getsockname()[1]
+        self.thread = _threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        try:
+            conn, _ = self.listener.accept()
+        except OSError:
+            return
+        try:
+            conn.settimeout(5)
+            reader = conn.makefile("r", encoding="utf-8")
+
+            def reply(payload):
+                conn.sendall((self._json.dumps(payload) + "\n").encode())
+
+            for _ in range(4):
+                line = reader.readline()
+                if not line:
+                    break
+                msg = self._json.loads(line)
+                if msg.get("method") == "mining.subscribe":
+                    reply({"id": msg["id"], "result": [[], "08000002", 4], "error": None})
+                    if self.send_notify:
+                        reply({"id": None, "method": "mining.notify", "params": ["job1"]})
+                elif msg.get("method") == "mining.authorize":
+                    reply({
+                        "id": msg["id"],
+                        "result": self.authorize_result,
+                        "error": self.authorize_error,
+                    })
+                    break
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self):
+        try:
+            self.listener.close()
+        except OSError:
+            pass
+
+
+class PoolHealthTestTests(unittest.TestCase):
+    def probe(self, port, **overrides):
+        import autotune
+        pool = {
+            "stratumURL": "127.0.0.1",
+            "stratumPort": port,
+            "stratumUser": "addr.worker",
+            "stratumPassword": "x",
+        }
+        pool.update(overrides)
+        return autotune.test_pool_connection(pool, timeout_seconds=3.0)
+
+    def test_healthy_handshake_reports_ok_with_job(self):
+        server = FakeStratumServer()
+        try:
+            result = self.probe(server.port)
+        finally:
+            server.close()
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["connect_ok"])
+        self.assertTrue(result["subscribe_ok"])
+        self.assertTrue(result["authorize_ok"])
+        self.assertTrue(result["job_received"])
+        self.assertIsNotNone(result["latency_ms"])
+
+    def test_rejected_authorization_is_reported(self):
+        server = FakeStratumServer(authorize_result=False)
+        try:
+            result = self.probe(server.port)
+        finally:
+            server.close()
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["subscribe_ok"])
+        self.assertFalse(result["authorize_ok"])
+        self.assertIn("authorize failed", result["message"])
+
+    def test_connection_refused_is_reported(self):
+        import socket as _socket
+        probe_sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        probe_sock.bind(("127.0.0.1", 0))
+        dead_port = probe_sock.getsockname()[1]
+        probe_sock.close()
+        result = self.probe(dead_port)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["connect_ok"])
+        self.assertIn("failed", result["message"].lower())
+
+    def test_missing_fields_fail_fast(self):
+        result = self.probe(0)
+        self.assertFalse(result["ok"])
+        self.assertIn("missing", result["message"])
+
+
+class PoolTestRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.original_config_file = config.CONFIG_FILE
+        self.original_last_good = config._last_good_config
+        config.CONFIG_FILE = os.path.join(self.temp_dir.name, "config.json")
+        config._last_good_config = None
+        current = config.get_default_config()
+        current["pool_groups"] = config.validate_pool_groups([{
+            "name": "Test Pool",
+            "stratumURL": "pool.example.org",
+            "stratumPort": 3333,
+            "stratumUser": "addr.worker",
+        }])
+        config.save_config(current)
+        headless.app.config.update(TESTING=True)
+        self.client = headless.app.test_client()
+
+    def tearDown(self):
+        config.CONFIG_FILE = self.original_config_file
+        config._last_good_config = self.original_last_good
+        self.temp_dir.cleanup()
+
+    @mock.patch("headless.test_pool_connection")
+    def test_saved_group_is_tested_by_name(self, probe):
+        probe.return_value = {"ok": True, "host": "pool.example.org", "port": 3333, "message": "healthy"}
+        response = self.client.post("/api/pools/test", json={"name": "test pool"})
+        self.assertEqual(response.status_code, 200)
+        body = response.get_json()
+        self.assertTrue(body["ok"])
+        self.assertIsNone(body["fallback"])
+        probe.assert_called_once()
+
+    @mock.patch("headless.test_pool_connection")
+    def test_unknown_group_is_404(self, probe):
+        response = self.client.post("/api/pools/test", json={"name": "nope"})
+        self.assertEqual(response.status_code, 404)
+        probe.assert_not_called()
+
+    @mock.patch("headless.test_pool_connection")
+    def test_adhoc_pool_object_is_validated_then_tested(self, probe):
+        probe.return_value = {"ok": False, "host": "x", "port": 1, "message": "down"}
+        response = self.client.post(
+            "/api/pools/test",
+            json={"pool": {
+                "name": "Adhoc",
+                "stratumURL": "adhoc.example.org",
+                "stratumPort": 3333,
+                "stratumUser": "addr.worker",
+            }},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.get_json()["ok"])
+        response = self.client.post(
+            "/api/pools/test",
+            json={"pool": {"name": "Bad", "stratumURL": "http://x/y", "stratumPort": 1, "stratumUser": "u"}},
+        )
+        self.assertEqual(response.status_code, 400)
+
+
+class PoolHealthWatcherTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.original_config_file = config.CONFIG_FILE
+        self.original_last_good = config._last_good_config
+        config.CONFIG_FILE = os.path.join(self.temp_dir.name, "config.json")
+        config._last_good_config = None
+        current = config.get_default_config()
+        current["pool_groups"] = config.validate_pool_groups([{
+            "name": "Test Pool",
+            "stratumURL": "pool.example.org",
+            "stratumPort": 3333,
+            "stratumUser": "addr.worker",
+        }])
+        config.save_config(current)
+        headless.app.config.update(TESTING=True)
+        self.client = headless.app.test_client()
+        with headless._pool_health_lock:
+            headless._pool_health.clear()
+        headless._pool_health_wake.clear()
+
+    def tearDown(self):
+        with headless._pool_health_lock:
+            headless._pool_health.clear()
+        headless._pool_health_wake.clear()
+        config.CONFIG_FILE = self.original_config_file
+        config._last_good_config = self.original_last_good
+        self.temp_dir.cleanup()
+
+    def test_get_pools_exposes_recorded_health_with_age(self):
+        headless._record_pool_health("Test Pool", {
+            "ok": True,
+            "primary": {"ok": True, "message": "healthy"},
+            "fallback": None,
+        })
+        body = self.client.get("/api/pools").get_json()
+        health = body["health"]["Test Pool"]
+        self.assertTrue(health["ok"])
+        self.assertGreaterEqual(health["age_seconds"], 0)
+        self.assertEqual(health["primary"]["message"], "healthy")
+
+    def test_saving_groups_wakes_the_watcher(self):
+        self.assertFalse(headless._pool_health_wake.is_set())
+        response = self.client.post("/api/pools/save", json={"pool_groups": [{
+            "name": "Another",
+            "stratumURL": "other.example.org",
+            "stratumPort": 3333,
+            "stratumUser": "addr.worker",
+        }]})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(headless._pool_health_wake.is_set())
+
+    @mock.patch("headless.test_pool_connection")
+    def test_manual_named_test_records_health_for_badge(self, probe):
+        probe.return_value = {
+            "ok": True, "host": "pool.example.org", "port": 3333,
+            "message": "healthy",
+        }
+        response = self.client.post("/api/pools/test", json={"name": "Test Pool"})
+        self.assertEqual(response.status_code, 200)
+        health = self.client.get("/api/pools").get_json()["health"]
+        self.assertIn("Test Pool", health)
+        self.assertTrue(health["Test Pool"]["ok"])
+
+    @mock.patch("headless.test_pool_connection")
+    def test_adhoc_test_does_not_pollute_health_store(self, probe):
+        probe.return_value = {
+            "ok": True, "host": "x.example.org", "port": 3333, "message": "healthy",
+        }
+        response = self.client.post("/api/pools/test", json={"pool": {
+            "name": "Unsaved",
+            "stratumURL": "x.example.org",
+            "stratumPort": 3333,
+            "stratumUser": "addr.worker",
+        }})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.client.get("/api/pools").get_json()["health"], {})
+
+
+class WalletAndCoinRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.original_config_file = config.CONFIG_FILE
+        self.original_last_good = config._last_good_config
+        config.CONFIG_FILE = os.path.join(self.temp_dir.name, "config.json")
+        config._last_good_config = None
+        current = config.get_default_config()
+        current["miners"] = [configured_miner()]
+        current["wallets"] = config.validate_wallets([
+            {"coin": "BCH2", "address": "bitcoincashii:qr2example"},
+        ])
+        current["pool_groups"] = config.validate_pool_groups([
+            {
+                "name": "Cheap BCH2",
+                "coin": "BCH2",
+                "fee_pct": 0.5,
+                "stratumURL": "cheap.example.org",
+                "stratumPort": 3333,
+                "stratumUser": "{wallet}.worker",
+            },
+            {
+                "name": "Backup BCH2",
+                "coin": "BCH2",
+                "fee_pct": 1.5,
+                "stratumURL": "backup.example.org",
+                "stratumPort": 3333,
+                "stratumUser": "{wallet}.worker",
+            },
+            {
+                "name": "Other Coin",
+                "coin": "XYZ",
+                "fee_pct": 0.1,
+                "stratumURL": "xyz.example.org",
+                "stratumPort": 3333,
+                "stratumUser": "literaluser.worker",
+            },
+        ])
+        config.save_config(current)
+        headless.app.config.update(TESTING=True)
+        self.client = headless.app.test_client()
+        with headless._pool_health_lock:
+            headless._pool_health.clear()
+
+    def tearDown(self):
+        with headless._pool_health_lock:
+            headless._pool_health.clear()
+        config.CONFIG_FILE = self.original_config_file
+        config._last_good_config = self.original_last_good
+        self.temp_dir.cleanup()
+
+    def test_wallet_save_and_get_roundtrip(self):
+        response = self.client.post("/api/wallets/save", json={"wallets": [
+            {"coin": "BCH2", "address": "bitcoincashii:qrnew"},
+            {"coin": "BTC", "address": "bc1qexample"},
+        ]})
+        self.assertEqual(response.status_code, 200)
+        listed = self.client.get("/api/wallets").get_json()["wallets"]
+        self.assertEqual([w["coin"] for w in listed], ["BCH2", "BTC"])
+
+    def test_invalid_wallet_is_rejected(self):
+        response = self.client.post(
+            "/api/wallets/save", json={"wallets": [{"coin": "X", "address": "bad addr"}]}
+        )
+        self.assertEqual(response.status_code, 400)
+
+    @mock.patch("headless.test_pool_connection")
+    def test_named_test_substitutes_wallet_placeholder(self, probe):
+        probe.return_value = {
+            "ok": True, "host": "cheap.example.org", "port": 3333, "message": "healthy",
+        }
+        response = self.client.post("/api/pools/test", json={"name": "Cheap BCH2"})
+        self.assertEqual(response.status_code, 200)
+        tested_group = probe.call_args[0][0]
+        self.assertEqual(tested_group["stratumUser"], "bitcoincashii:qr2example.worker")
+
+    @mock.patch("headless.test_pool_connection")
+    def test_placeholder_without_wallet_is_rejected_and_recorded(self, probe):
+        self.client.post("/api/wallets/save", json={"wallets": []})
+        response = self.client.post("/api/pools/test", json={"name": "Cheap BCH2"})
+        self.assertEqual(response.status_code, 400)
+        probe.assert_not_called()
+        health = self.client.get("/api/pools").get_json()["health"]
+        self.assertFalse(health["Cheap BCH2"]["ok"])
+        self.assertIn("no wallet", health["Cheap BCH2"]["primary"]["message"])
+
+    @mock.patch("autotune.restart_bitaxe")
+    @mock.patch("autotune.apply_pool_settings")
+    @mock.patch("autotune.test_pool_connection")
+    def test_apply_coin_picks_cheapest_healthy_group(self, probe, apply_pool, restart):
+        def probe_side_effect(group, *args, **kwargs):
+            host = group.get("stratumURL")
+            return {
+                "ok": host == "backup.example.org",
+                "host": host,
+                "port": group.get("stratumPort"),
+                "message": "healthy" if host == "backup.example.org" else "timed out",
+            }
+        probe.side_effect = probe_side_effect
+        apply_pool.return_value = (True, "applied")
+        restart.return_value = "192.168.1.42 -> Restart initiated."
+        response = self.client.post(
+            "/api/pools/apply-coin",
+            json={"miner": "1C:DB:D4:55:A8:DC", "coin": "bch2"},
+        )
+        self.assertEqual(response.status_code, 200)
+        body = response.get_json()
+        self.assertEqual(body["applied_group"], "Backup BCH2")
+        self.assertEqual(len(body["skipped"]), 1)
+        applied_group = apply_pool.call_args[0][1]
+        self.assertEqual(applied_group["stratumUser"], "bitcoincashii:qr2example.worker")
+        restart.assert_called_once_with("192.168.1.42")
+
+    @mock.patch("autotune.restart_bitaxe")
+    @mock.patch("autotune.apply_pool_settings")
+    @mock.patch("autotune.test_pool_connection")
+    def test_apply_coin_fails_when_no_group_is_healthy(self, probe, apply_pool, restart):
+        probe.return_value = {"ok": False, "host": "x", "port": 1, "message": "down"}
+        response = self.client.post(
+            "/api/pools/apply-coin",
+            json={"miner": "1C:DB:D4:55:A8:DC", "coin": "BCH2"},
+        )
+        self.assertEqual(response.status_code, 502)
+        apply_pool.assert_not_called()
+        restart.assert_not_called()
+
+    def test_apply_coin_unknown_coin_or_miner_is_404(self):
+        response = self.client.post(
+            "/api/pools/apply-coin",
+            json={"miner": "1C:DB:D4:55:A8:DC", "coin": "DOGE"},
+        )
+        self.assertEqual(response.status_code, 404)
+        response = self.client.post(
+            "/api/pools/apply-coin",
+            json={"miner": "AA:AA:AA:AA:AA:AA", "coin": "BCH2"},
+        )
+        self.assertEqual(response.status_code, 404)
+
+
+class PoolSelectionLatencyTests(unittest.TestCase):
+    @mock.patch("autotune.restart_bitaxe")
+    @mock.patch("autotune.apply_pool_settings")
+    @mock.patch("autotune.test_pool_connection")
+    def test_latency_breaks_fee_ties_and_cheapest_tier_wins_first(self, probe, apply_pool, restart):
+        import autotune
+        cfg = {
+            "wallets": [],
+            "pool_groups": [
+                {"name": "A-Slow", "coin": "BC2", "fee_pct": 1.0,
+                 "stratumURL": "slow.example.org", "stratumPort": 1, "stratumUser": "u.w"},
+                {"name": "B-Fast", "coin": "BC2", "fee_pct": 1.0,
+                 "stratumURL": "fast.example.org", "stratumPort": 1, "stratumUser": "u.w"},
+                {"name": "C-Cheapest-Down", "coin": "BC2", "fee_pct": 0.5,
+                 "stratumURL": "down.example.org", "stratumPort": 1, "stratumUser": "u.w"},
+            ],
+        }
+
+        def probe_side_effect(group):
+            host = group["stratumURL"]
+            if host == "down.example.org":
+                return {"ok": False, "host": host, "port": 1,
+                        "message": "timed out", "latency_ms": None}
+            return {"ok": True, "host": host, "port": 1, "message": "healthy",
+                    "latency_ms": 300.0 if host == "slow.example.org" else 80.0}
+
+        probe.side_effect = probe_side_effect
+        apply_pool.return_value = (True, "applied")
+        restart.return_value = "192.168.1.42 -> Restart initiated."
+        ok, name, message, tried = autotune.select_and_apply_pool_for_coin(
+            "192.168.1.42", "BC2", cfg
+        )
+        self.assertTrue(ok)
+        self.assertEqual(name, "B-Fast")
+        self.assertTrue(any("C-Cheapest-Down" in item for item in tried))
+        self.assertTrue(any("A-Slow" in item and "latency" in item for item in tried))
+        applied = apply_pool.call_args[0][1]
+        self.assertEqual(applied["stratumURL"], "fast.example.org")
+
+    @mock.patch("autotune.test_pool_connection")
+    def test_exclusion_prevents_returning_to_the_broken_pool(self, probe):
+        import autotune
+        cfg = {"wallets": [], "pool_groups": [
+            {"name": "Only", "coin": "BC2", "fee_pct": 1.0,
+             "stratumURL": "x.example.org", "stratumPort": 1, "stratumUser": "u.w"},
+        ]}
+        ok, name, message, tried = autotune.select_and_apply_pool_for_coin(
+            "192.168.1.42", "BC2", cfg, exclude_names=["Only"]
+        )
+        self.assertFalse(ok)
+        self.assertIsNone(name)
+        probe.assert_not_called()

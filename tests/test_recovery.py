@@ -165,6 +165,135 @@ class RecoveryDetectionTests(unittest.TestCase):
         self.assertEqual(signal.reason, "fan_stall")
         self.assertTrue(signal.manual_hold)
 
+    def test_reject_storm_with_frozen_accepts_signals_share_stall(self):
+        tracker = self.make_tracker(share_reject_storm_count=12)
+        self.assertIsNone(
+            tracker.inspect(
+                healthy_info(sharesAccepted=834, sharesRejected=0),
+                1070, 1150, True, now=100,
+            )
+        )
+        self.assertIsNone(
+            tracker.inspect(
+                healthy_info(sharesAccepted=834, sharesRejected=11),
+                1070, 1150, True, now=400,
+            )
+        )
+        signal = tracker.inspect(
+            healthy_info(sharesAccepted=834, sharesRejected=12),
+            1070, 1150, True, now=700,
+        )
+        self.assertEqual(signal.reason, "share_stall")
+        self.assertTrue(signal.restart_recommended)
+        self.assertFalse(signal.manual_hold)
+        self.assertEqual(signal.details["rejected_since_last_accept"], 12)
+
+    def test_accepted_progress_rebaselines_the_share_watch(self):
+        tracker = self.make_tracker(share_reject_storm_count=5)
+        self.assertIsNone(
+            tracker.inspect(
+                healthy_info(sharesAccepted=10, sharesRejected=0),
+                1070, 1150, True, now=100,
+            )
+        )
+        self.assertIsNone(
+            tracker.inspect(
+                healthy_info(sharesAccepted=10, sharesRejected=4),
+                1070, 1150, True, now=400,
+            )
+        )
+        # One accepted share re-baselines both counters; earlier rejects no
+        # longer count toward the storm threshold.
+        self.assertIsNone(
+            tracker.inspect(
+                healthy_info(sharesAccepted=11, sharesRejected=8),
+                1070, 1150, True, now=700,
+            )
+        )
+        self.assertIsNone(
+            tracker.inspect(
+                healthy_info(sharesAccepted=11, sharesRejected=10),
+                1070, 1150, True, now=1000,
+            )
+        )
+
+    def test_silent_share_stall_uses_configured_threshold(self):
+        tracker = self.make_tracker(share_stall_seconds=1800)
+        flat = healthy_info(sharesAccepted=100, sharesRejected=0)
+        self.assertIsNone(tracker.inspect(flat, 1070, 1150, True, now=1000))
+        self.assertIsNone(tracker.inspect(flat, 1070, 1150, True, now=2799))
+        signal = tracker.inspect(flat, 1070, 1150, True, now=2801)
+        self.assertEqual(signal.reason, "share_stall")
+        self.assertTrue(signal.restart_recommended)
+
+    def test_share_stall_threshold_scales_with_pool_difficulty(self):
+        # At 1100 GH/s a 262144 pool difficulty means ~1024s per expected
+        # share, so twenty intervals (~20.5k s) override the 1800s floor.
+        tracker = self.make_tracker(share_stall_seconds=1800)
+        flat = healthy_info(
+            sharesAccepted=100, sharesRejected=0, poolDifficulty=262144
+        )
+        self.assertIsNone(tracker.inspect(flat, 1070, 1150, True, now=1000))
+        self.assertIsNone(tracker.inspect(flat, 1070, 1150, True, now=4600))
+        signal = tracker.inspect(flat, 1070, 1150, True, now=1000 + 25000)
+        self.assertEqual(signal.reason, "share_stall")
+
+    def test_share_counter_reset_after_reboot_rebaselines(self):
+        tracker = self.make_tracker(share_stall_seconds=1800)
+        self.assertIsNone(
+            tracker.inspect(
+                healthy_info(sharesAccepted=5000), 1070, 1150, True, now=1000
+            )
+        )
+        # Firmware counters reset on reboot; a lower value must re-baseline
+        # instead of counting as continued stall against the old baseline.
+        self.assertIsNone(
+            tracker.inspect(
+                healthy_info(sharesAccepted=3), 1070, 1150, True, now=4000
+            )
+        )
+        self.assertIsNone(
+            tracker.inspect(
+                healthy_info(sharesAccepted=3), 1070, 1150, True, now=4100
+            )
+        )
+
+    def test_detection_suspension_clears_the_share_watch(self):
+        tracker = self.make_tracker(share_stall_seconds=1800)
+        flat = healthy_info(sharesAccepted=100)
+        self.assertIsNone(tracker.inspect(flat, 1070, 1150, True, now=1000))
+        self.assertIsNone(tracker.inspect(flat, 1070, 1150, False, now=4000))
+        # The watch restarted from scratch, so a full stall period is needed.
+        self.assertIsNone(tracker.inspect(flat, 1070, 1150, True, now=4001))
+        signal = tracker.inspect(flat, 1070, 1150, True, now=4001 + 1801)
+        self.assertEqual(signal.reason, "share_stall")
+
+    def test_disabled_share_watch_never_signals(self):
+        tracker = self.make_tracker(share_stall_enabled=False)
+        flat = healthy_info(sharesAccepted=100, sharesRejected=5000)
+        self.assertIsNone(tracker.inspect(flat, 1070, 1150, True, now=1000))
+        self.assertIsNone(tracker.inspect(flat, 1070, 1150, True, now=999999))
+
+    def test_policy_from_config_reads_share_stall_settings(self):
+        policy = RecoveryPolicy.from_config(
+            {
+                "recovery_share_stall_enabled": False,
+                "recovery_share_stall_seconds": 600,
+                "recovery_share_reject_storm_count": 5,
+            }
+        )
+        self.assertFalse(policy.share_stall_enabled)
+        self.assertEqual(policy.share_stall_seconds, 600)
+        self.assertEqual(policy.share_reject_storm_count, 5)
+        clamped = RecoveryPolicy.from_config(
+            {
+                "recovery_share_stall_seconds": 1,
+                "recovery_share_reject_storm_count": 0,
+            }
+        )
+        self.assertEqual(clamped.share_stall_seconds, 120)
+        self.assertEqual(clamped.share_reject_storm_count, 12)
+
     def test_api_reconnect_detects_uptime_reset(self):
         tracker = self.make_tracker(api_failure_threshold=3)
         tracker.note_api_success(healthy_info(uptimeSeconds=1000), now=100)
@@ -1480,3 +1609,43 @@ class RecoveryOrchestrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ShareStallStreakTests(unittest.TestCase):
+    def make_tracker(self, **policy_updates):
+        policy = RecoveryPolicy(**policy_updates)
+        return RecoveryTracker(policy, 1000, 525, 1150)
+
+    def test_streak_survives_reboot_counter_reset_and_clears_on_progress(self):
+        tracker = self.make_tracker(share_reject_storm_count=3)
+
+        def stall_round(base_accepted, t0):
+            self.assertIsNone(tracker.inspect(
+                healthy_info(sharesAccepted=base_accepted, sharesRejected=0),
+                1070, 1150, True, now=t0,
+            ))
+            signal = tracker.inspect(
+                healthy_info(sharesAccepted=base_accepted, sharesRejected=3),
+                1070, 1150, True, now=t0 + 300,
+            )
+            self.assertEqual(signal.reason, "share_stall")
+            return signal
+
+        first = stall_round(100, 1000)
+        self.assertEqual(first.details["consecutive_stalls"], 1)
+        # A stall-triggered reboot resets firmware counters to zero; that must
+        # NOT clear the streak, so a persistently broken pool escalates.
+        second = stall_round(0, 3000)
+        self.assertEqual(second.details["consecutive_stalls"], 2)
+        # Genuine accepted-share progress ends the streak.
+        self.assertIsNone(tracker.inspect(
+            healthy_info(sharesAccepted=0, sharesRejected=0),
+            1070, 1150, True, now=5000,
+        ))
+        self.assertIsNone(tracker.inspect(
+            healthy_info(sharesAccepted=1, sharesRejected=0),
+            1070, 1150, True, now=5100,
+        ))
+        self.assertEqual(tracker.share_stall_streak, 0)
+        third = stall_round(1, 6000)
+        self.assertEqual(third.details["consecutive_stalls"], 1)

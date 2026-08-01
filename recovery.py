@@ -30,6 +30,14 @@ _ACCEPTED_SHARE_KEYS = (
     "accepted",
 )
 
+_REJECTED_SHARE_KEYS = (
+    "sharesRejected",
+    "rejectedShares",
+    "rejected_shares",
+    "shares_rejected",
+    "rejected",
+)
+
 
 def _number(value):
     try:
@@ -110,6 +118,10 @@ def safe_telemetry_snapshot(info: dict) -> dict:
         "uptimeSeconds",
         "sharesAccepted",
         "sharesRejected",
+        "bestDiff",
+        "bestSessionDiff",
+        "networkDifficulty",
+        "blockFound",
     )
     snapshot = {key: info.get(key) for key in keys if key in info}
     # Per-domain ASIC hashrate contains no pool or identity information and is
@@ -148,6 +160,17 @@ def _accepted_share_count(info: dict):
     return None
 
 
+def _rejected_share_count(info: dict):
+    """Return the first finite rejected-share counter exposed by the firmware."""
+    if not isinstance(info, dict):
+        return None
+    for key in _REJECTED_SHARE_KEYS:
+        value = _number(info.get(key))
+        if value is not None:
+            return value
+    return None
+
+
 @dataclass(frozen=True)
 class RecoveryPolicy:
     enabled: bool = True
@@ -164,6 +187,9 @@ class RecoveryPolicy:
     min_input_voltage_mv: float = 4750.0
     min_hashrate_ratio: float = 0.50
     poll_seconds: int = 5
+    share_stall_enabled: bool = True
+    share_stall_seconds: int = 1800
+    share_reject_storm_count: int = 12
     policy_mode: str = "adaptive"
     probation_healthy_windows: int = 3
     probation_release_step_mhz: int = 5
@@ -192,6 +218,13 @@ class RecoveryPolicy:
             min_input_voltage_mv=float(config.get("recovery_min_input_voltage_mv", 4750.0) or 4750.0),
             min_hashrate_ratio=float(config.get("recovery_min_hashrate_ratio", 0.50) or 0.50),
             poll_seconds=max(1, int(config.get("recovery_poll_seconds", 5) or 5)),
+            share_stall_enabled=bool(config.get("recovery_share_stall_enabled", True)),
+            share_stall_seconds=max(
+                120, int(config.get("recovery_share_stall_seconds", 1800) or 1800)
+            ),
+            share_reject_storm_count=max(
+                3, int(config.get("recovery_share_reject_storm_count", 12) or 12)
+            ),
             policy_mode=(
                 str(config.get("recovery_policy_mode") or "adaptive").strip().lower()
                 if str(config.get("recovery_policy_mode") or "adaptive").strip().lower()
@@ -364,6 +397,10 @@ class RecoveryTracker:
         self.zero_hash_started_accepted = None
         self.zero_hash_recent_starts = deque()
         self._zero_hash_transitions = deque()
+        self.share_progress_at = None
+        self.share_last_accepted = None
+        self.share_rejected_baseline = None
+        self.share_stall_streak = 0
         self.fan_stall_since = None
         self.api_failure_count = 0
         self.api_outage_started = None
@@ -448,6 +485,104 @@ class RecoveryTracker:
         transitions = list(self._zero_hash_transitions)
         self._zero_hash_transitions.clear()
         return transitions
+
+    def _reset_share_flow_watch(self) -> None:
+        self.share_progress_at = None
+        self.share_last_accepted = None
+        self.share_rejected_baseline = None
+
+    def _inspect_share_flow(self, info: dict, hash_rate, now: float) -> CrashSignal | None:
+        """Detect a live miner whose shares stopped being credited by the pool.
+
+        A stratum-session desync can leave the miner hashing at full speed while
+        the pool rejects (or silently drops) every submitted share; hashrate,
+        power, and temperature telemetry all look healthy, so only the
+        accepted-share counter exposes the fault.  Restarting the miner
+        re-establishes the stratum session.
+        """
+        if not self.policy.share_stall_enabled:
+            self._reset_share_flow_watch()
+            return None
+        if hash_rate is None or hash_rate <= 1.0:
+            # Near-zero hashrate is owned by the zero-hash liveness watch.
+            return None
+        accepted = _accepted_share_count(info)
+        if accepted is None:
+            self._reset_share_flow_watch()
+            return None
+        rejected = _rejected_share_count(info)
+        if (
+            self.share_progress_at is None
+            or self.share_last_accepted is None
+            or accepted != self.share_last_accepted
+        ):
+            # First observation, accepted-share progress, or a firmware counter
+            # reset after a reboot: re-baseline the watch.  Only genuine
+            # accepted-share progress (an increase) ends a stall streak; a
+            # counter reset after a stall-triggered reboot must not, so a pool
+            # that stays broken across reboots escalates to pool failover.
+            if (
+                self.share_last_accepted is not None
+                and accepted > self.share_last_accepted
+            ):
+                self.share_stall_streak = 0
+            self.share_last_accepted = accepted
+            self.share_progress_at = now
+            self.share_rejected_baseline = rejected
+            return None
+        if rejected is not None and (
+            self.share_rejected_baseline is None
+            or rejected < self.share_rejected_baseline
+        ):
+            self.share_rejected_baseline = rejected
+        elapsed = max(0.0, now - self.share_progress_at)
+        rejected_since = (
+            rejected - self.share_rejected_baseline
+            if rejected is not None and self.share_rejected_baseline is not None
+            else 0.0
+        )
+        reject_storm = bool(
+            elapsed >= 120.0
+            and rejected_since >= self.policy.share_reject_storm_count
+        )
+        stall_threshold = float(self.policy.share_stall_seconds)
+        pool_difficulty = _number(info.get("poolDifficulty"))
+        if pool_difficulty is None:
+            pool_difficulty = _number(info.get("stratumDiff"))
+        if pool_difficulty and pool_difficulty > 0:
+            # Twenty expected share intervals keeps false-trigger odds
+            # negligible even on pools that assign a high share difficulty.
+            expected_share_seconds = (
+                pool_difficulty * 4294967296.0 / (hash_rate * 1e9)
+            )
+            stall_threshold = max(stall_threshold, 20.0 * expected_share_seconds)
+        if not reject_storm and elapsed < stall_threshold:
+            return None
+        self.share_stall_streak += 1
+        details = {
+            "accepted_shares": accepted,
+            "rejected_shares": rejected,
+            "rejected_since_last_accept": rejected_since,
+            "seconds_since_last_accept": elapsed,
+            "stall_threshold_seconds": stall_threshold,
+            "pool_difficulty": pool_difficulty,
+            "hashrate": hash_rate,
+            "consecutive_stalls": self.share_stall_streak,
+        }
+        self._reset_share_flow_watch()
+        if reject_storm:
+            message = (
+                f"The pool rejected {int(rejected_since)} consecutive share(s) "
+                f"with no accepted share for {elapsed:.0f}s while the miner is "
+                "hashing normally; the stratum session is likely desynced."
+            )
+        else:
+            message = (
+                f"No share has been accepted for {elapsed:.0f}s while the miner "
+                "is hashing normally; the stratum session or pool connection is "
+                "likely dead."
+            )
+        return CrashSignal("share_stall", message, details=details)
 
     def consume_constraint_transitions(self) -> list[dict]:
         transitions = list(self._constraint_transitions)
@@ -947,6 +1082,7 @@ class RecoveryTracker:
 
         if not detection_allowed:
             self._clear_zero_hash_watch(info, now, "detection_suspended")
+            self._reset_share_flow_watch()
             self.fan_stall_since = None
             return None
 
@@ -1047,6 +1183,9 @@ class RecoveryTracker:
                 now,
                 "instantaneous_hash_recovered",
             )
+            share_signal = self._inspect_share_flow(info, hash_rate, now)
+            if share_signal is not None:
+                return share_signal
         return None
 
     def record_crash(
@@ -1189,6 +1328,7 @@ class RecoveryTracker:
         )
         self.zero_hash_since = None
         self.zero_hash_started_accepted = None
+        self._reset_share_flow_watch()
         self.fan_stall_since = None
         self._save(now)
 
@@ -1230,6 +1370,8 @@ class RecoveryTracker:
         self.zero_hash_started_accepted = None
         self.zero_hash_recent_starts.clear()
         self._zero_hash_transitions.clear()
+        self._reset_share_flow_watch()
+        self.share_stall_streak = 0
         self.fan_stall_since = None
         self.api_failure_count = 0
         self.api_outage_started = None

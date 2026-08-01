@@ -81,6 +81,207 @@ def validate_scan_range(start_ip: str, end_ip: str, max_addresses: int = MAX_SCA
     return start, end, count
 
 
+MAX_POOL_GROUPS = 20
+MAX_WALLETS = 50
+WALLET_PLACEHOLDER = "{wallet}"
+
+
+def validate_wallets(wallets):
+    """Validate and normalize the stored coin wallets (one address per coin)."""
+    if not isinstance(wallets, list):
+        raise ValueError("Wallets must be a list.")
+    if len(wallets) > MAX_WALLETS:
+        raise ValueError(f"At most {MAX_WALLETS} wallets are supported.")
+    validated = []
+    seen_coins = set()
+    for index, wallet in enumerate(wallets, start=1):
+        if not isinstance(wallet, dict):
+            raise ValueError("Every wallet must be an object.")
+        label = f"Wallet {index}"
+        coin = _normalize_label(wallet.get("coin"), f"{label} coin name")
+        if not coin:
+            raise ValueError(f"{label} requires a coin name.")
+        if len(coin) > 50:
+            raise ValueError(f"{label} coin name must be at most 50 characters.")
+        if coin.lower() in seen_coins:
+            raise ValueError(f"Wallet coin names must be unique ({coin}).")
+        seen_coins.add(coin.lower())
+        address = str(wallet.get("address") or "").strip()
+        if not address:
+            raise ValueError(f"{label} requires a wallet address.")
+        if len(address) > 200:
+            raise ValueError(f"{label} address must be at most 200 characters.")
+        if re.search(r"[\s\x00-\x1f\x7f]", address):
+            raise ValueError(
+                f"{label} address must not contain whitespace or control characters."
+            )
+        validated.append({"coin": coin, "address": address})
+    validated.sort(key=lambda w: w["coin"].lower())
+    return validated
+
+
+def _normalize_pool_host(value, field_name):
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError(f"{field_name} is required.")
+    try:
+        return normalize_miner_host(text)
+    except ValueError as exc:
+        raise ValueError(
+            f"{field_name} must be a plain IPv4 address or hostname "
+            "(no scheme, port, or path)."
+        ) from exc
+
+
+def _normalize_pool_port(value, field_name):
+    text = str(value if value is not None else "").strip()
+    if not text:
+        raise ValueError(f"{field_name} is required.")
+    try:
+        port = int(text)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be a whole number.") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError(f"{field_name} must be between 1 and 65535.")
+    return port
+
+
+def _normalize_pool_fee(value, field_name):
+    text = str(value if value is not None else "").strip().rstrip("%").strip()
+    if not text:
+        return ""
+    try:
+        fee = float(text)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be a number (percent).") from exc
+    if not 0.0 <= fee <= 100.0:
+        raise ValueError(f"{field_name} must be between 0 and 100.")
+    return fee
+
+
+def validate_pool_groups(groups):
+    """Validate and normalize the named stratum pool presets.
+
+    A group stores a primary pool and an optional fallback pool matching the
+    two stratum slots AxeOS exposes.  Blank fallback fields mean the fallback
+    mirrors the primary when the group is applied to a miner.  The returned
+    list is ordered lowest-fee-first (unknown fees last) so the stored order
+    is the priority order.
+    """
+    if not isinstance(groups, list):
+        raise ValueError("Pool groups must be a list.")
+    if len(groups) > MAX_POOL_GROUPS:
+        raise ValueError(f"At most {MAX_POOL_GROUPS} pool groups are supported.")
+    validated = []
+    seen_names = set()
+    for index, group in enumerate(groups, start=1):
+        if not isinstance(group, dict):
+            raise ValueError("Every pool group must be an object.")
+        label = f"Pool group {index}"
+        name = _normalize_label(group.get("name"), f"{label} name")
+        if not name:
+            raise ValueError(f"{label} requires a name.")
+        if name.lower() in seen_names:
+            raise ValueError(f"Pool group names must be unique ({name}).")
+        seen_names.add(name.lower())
+        coin = _normalize_label(group.get("coin"), f"{label} coin")
+        if len(coin) > 50:
+            raise ValueError(f"{label} coin name must be at most 50 characters.")
+        entry = {
+            "name": name,
+            "coin": coin,
+            "fee_pct": _normalize_pool_fee(
+                group.get("fee_pct"), f"{label} pool fee"
+            ),
+            "stratumURL": _normalize_pool_host(
+                group.get("stratumURL"), f"{label} primary stratum host"
+            ),
+            "stratumPort": _normalize_pool_port(
+                group.get("stratumPort"), f"{label} primary stratum port"
+            ),
+            "stratumUser": _normalize_label(
+                group.get("stratumUser"), f"{label} primary stratum user"
+            ),
+            "stratumPassword": _normalize_label(
+                group.get("stratumPassword"), f"{label} primary stratum password"
+            ),
+            "fallbackStratumURL": "",
+            "fallbackStratumPort": "",
+            "fallbackStratumUser": _normalize_label(
+                group.get("fallbackStratumUser"), f"{label} fallback stratum user"
+            ),
+            "fallbackStratumPassword": _normalize_label(
+                group.get("fallbackStratumPassword"),
+                f"{label} fallback stratum password",
+            ),
+        }
+        if not entry["stratumUser"]:
+            raise ValueError(
+                f"{label} requires a stratum user (typically address.worker)."
+            )
+        fallback_url = str(group.get("fallbackStratumURL") or "").strip()
+        if fallback_url:
+            entry["fallbackStratumURL"] = _normalize_pool_host(
+                fallback_url, f"{label} fallback stratum host"
+            )
+            entry["fallbackStratumPort"] = _normalize_pool_port(
+                group.get("fallbackStratumPort"), f"{label} fallback stratum port"
+            )
+        elif (
+            str(group.get("fallbackStratumPort") or "").strip()
+            or entry["fallbackStratumUser"]
+            or entry["fallbackStratumPassword"]
+        ):
+            raise ValueError(
+                f"{label}: fallback settings require a fallback stratum host."
+            )
+        validated.append(entry)
+    validated.sort(
+        key=lambda g: (
+            g["fee_pct"] == "",
+            g["fee_pct"] if g["fee_pct"] != "" else 0.0,
+            g["name"].lower(),
+        )
+    )
+    return validated
+
+
+def resolve_pool_group_user(group, config):
+    """Substitute the {wallet} placeholder in a pool group's stratum users.
+
+    Returns (resolved_group_copy, error_message).  Groups without the
+    placeholder pass through unchanged.
+    """
+    resolved = dict(group if isinstance(group, dict) else {})
+    users = [
+        str(resolved.get("stratumUser") or ""),
+        str(resolved.get("fallbackStratumUser") or ""),
+    ]
+    if not any(WALLET_PLACEHOLDER in user for user in users):
+        return resolved, ""
+    coin = str(resolved.get("coin") or "").strip()
+    if not coin:
+        return None, (
+            f"the stratum user uses {WALLET_PLACEHOLDER} but the group has no coin set"
+        )
+    cfg = config if isinstance(config, dict) else {}
+    wallet = next(
+        (
+            w for w in cfg.get("wallets", [])
+            if isinstance(w, dict)
+            and str(w.get("coin", "")).lower() == coin.lower()
+        ),
+        None,
+    )
+    address = str((wallet or {}).get("address") or "").strip()
+    if not address:
+        return None, f"no wallet is saved for coin '{coin}'"
+    for key in ("stratumUser", "fallbackStratumUser"):
+        if resolved.get(key):
+            resolved[key] = str(resolved[key]).replace(WALLET_PLACEHOLDER, address)
+    return resolved, ""
+
+
 def _derive_type_from_info(miner_info: dict) -> str:
     """Derive a stable, human-friendly miner type string from /api/system/info.
 
@@ -288,6 +489,12 @@ def load_config(strict=False):
 
             if not isinstance(cfg.get("miners"), list):
                 raise ValueError("The 'miners' configuration value must be a list.")
+
+            if not isinstance(cfg.get("pool_groups"), list):
+                raise ValueError("The 'pool_groups' configuration value must be a list.")
+
+            if not isinstance(cfg.get("wallets"), list):
+                raise ValueError("The 'wallets' configuration value must be a list.")
 
             # Normalize miner MACs if present
             for m in cfg.get("miners", []):
@@ -587,6 +794,21 @@ def get_default_config():
         "recovery_poll_seconds": 5,
         "recovery_min_input_voltage_mv": 4750.0,
         "recovery_min_hashrate_ratio": 0.50,
+        # Pool share-flow watch: restart a healthy-looking miner whose shares
+        # the pool has stopped accepting (stratum-session desync).
+        "recovery_share_stall_enabled": True,
+        "recovery_share_stall_seconds": 1800,
+        "recovery_share_reject_storm_count": 12,
+        # After this many consecutive share stalls with no accepted share in
+        # between, stop rebooting into the same broken pool and fail over to
+        # the best healthy pool group for the miner's current coin.
+        "recovery_share_stall_failover_enabled": True,
+        "recovery_share_stall_failover_after": 2,
+        # Outbound webhook alerts (share stalls, pool health transitions,
+        # miner offline, block-level shares). Blank URL disables sending.
+        "alerts_enabled": True,
+        "alert_webhook_url": "",
+        "alert_webhook_format": "json",
         # Outdoor conditions are an advisory environmental proxy. Exact
         # coordinates override postal-code geocoding when both are supplied.
         "weather_tracking_enabled": True,
@@ -608,6 +830,16 @@ def get_default_config():
         "recovery_recurrence_window_seconds": 86400,
         "recovery_escalation_containment_seconds": 21600,
         "recovery_environment_cooler_margin_c": 5.0,
+        # Named stratum pool presets that can be applied to a miner from the
+        # Pools tab.  Applying one rewrites the miner's primary/fallback
+        # stratum settings and reboots it.
+        "pool_groups": [],
+        "pool_health_check_enabled": True,
+        "pool_health_check_interval_seconds": 3600,
+        # Coin wallets referenced by pool groups: a group's stratum user may
+        # contain the {wallet} placeholder, replaced at test/apply time with
+        # the address of the wallet matching the group's coin.
+        "wallets": [],
         "miners": []
     }
 
@@ -708,6 +940,10 @@ _INTEGER_SETTINGS = {
     "recovery_derate_step_mhz": (5, 1000),
     "recovery_quarantine_seconds": (60, 2592000),
     "recovery_poll_seconds": (1, 60),
+    "recovery_share_stall_seconds": (120, 86400),
+    "recovery_share_reject_storm_count": (3, 100000),
+    "recovery_share_stall_failover_after": (1, 20),
+    "pool_health_check_interval_seconds": (300, 86400),
     "weather_poll_seconds": (300, 86400),
     "weather_max_age_seconds": (900, 86400),
     "recovery_probation_healthy_windows": (1, 100),
@@ -772,6 +1008,10 @@ _BOOLEAN_SETTINGS = {
     "flatline_detection_enabled",
     "crash_recovery_enabled",
     "recovery_safe_start_enabled",
+    "recovery_share_stall_enabled",
+    "recovery_share_stall_failover_enabled",
+    "pool_health_check_enabled",
+    "alerts_enabled",
     "hypertune_enabled",
     "headless_autostart_autotune",
     "hypertune_efficiency_enabled",
@@ -822,6 +1062,9 @@ PER_DEVICE_POLICY_KEYS = frozenset(
         "recovery_poll_seconds",
         "recovery_min_input_voltage_mv",
         "recovery_min_hashrate_ratio",
+        "recovery_share_stall_enabled",
+        "recovery_share_stall_seconds",
+        "recovery_share_reject_storm_count",
         "recovery_policy_mode",
         "recovery_probation_healthy_windows",
         "recovery_probation_release_step_mhz",
@@ -869,6 +1112,8 @@ def validate_global_settings(settings):
             "weather_country_code",
             "recovery_policy_mode",
             "hardened_profile_restore_min_level",
+            "alert_webhook_url",
+            "alert_webhook_format",
         }
     )
     unknown = set(settings) - allowed
@@ -1001,6 +1246,25 @@ def validate_global_settings(settings):
         final_longitude = validated.get("weather_longitude", settings.get("weather_longitude"))
         if (final_latitude in (None, "")) != (final_longitude in (None, "")):
             raise ValueError("weather latitude and longitude must both be set or both be blank.")
+
+    if "alert_webhook_url" in settings:
+        value = str(settings["alert_webhook_url"] or "").strip()
+        if value:
+            if len(value) > 500 or re.search(r"[\s\x00-\x1f\x7f]", value):
+                raise ValueError(
+                    "alert_webhook_url must be at most 500 characters with no whitespace."
+                )
+            if not value.lower().startswith(("http://", "https://")):
+                raise ValueError("alert_webhook_url must start with http:// or https://.")
+        validated["alert_webhook_url"] = value
+
+    if "alert_webhook_format" in settings:
+        value = str(settings["alert_webhook_format"] or "").strip().lower()
+        if value not in {"json", "discord", "slack", "ntfy"}:
+            raise ValueError(
+                "alert_webhook_format must be json, discord, slack, or ntfy."
+            )
+        validated["alert_webhook_format"] = value
 
     if "recovery_policy_mode" in settings:
         value = str(settings["recovery_policy_mode"] or "").strip().lower()

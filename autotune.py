@@ -1,4 +1,5 @@
 import requests
+import socket
 import time
 import threading
 import math
@@ -22,6 +23,7 @@ from config import (
     device_identity_slug,
     effective_config_for_miner,
     normalize_miner_host,
+    resolve_pool_group_user,
     validate_miners,
     validate_tuning_settings,
     DEFAULT_MAX_ERROR_PCT,
@@ -52,6 +54,7 @@ from timing_margin import (
     TimingMarginPolicy,
 )
 from hardened_profiles import HardenedProfileRegistry, HardeningPolicy
+from notifications import send_alert
 from run_logging import RunLogger
 from environment import configure_weather, get_weather_snapshot, get_weather_status
 
@@ -1618,6 +1621,275 @@ def apply_system_settings(bitaxe_ip, core_voltage, frequency):
 def set_system_settings(bitaxe_ip, core_voltage, frequency):
     """Set system parameters via Bitaxe API dynamically (message-only wrapper)."""
     return apply_system_settings(bitaxe_ip, core_voltage, frequency)[1]
+
+def apply_pool_settings(bitaxe_ip, pool):
+    """Write a pool group's stratum settings to a miner. Returns (success, message).
+
+    Blank fallback fields mirror the primary pool so the device is never left
+    failing over to a stale previously-configured pool.  A reboot is required
+    before the new stratum settings take effect.
+    """
+    primary_url = str(pool.get("stratumURL") or "").strip()
+    primary_user = str(pool.get("stratumUser") or "").strip()
+    try:
+        primary_port = int(pool.get("stratumPort"))
+    except (TypeError, ValueError):
+        primary_port = 0
+    if not primary_url or not primary_user or not 1 <= primary_port <= 65535:
+        return False, (
+            f"{bitaxe_ip} -> Pool group is incomplete; a primary stratum "
+            "host, port, and user are required."
+        )
+    fallback_url = str(pool.get("fallbackStratumURL") or "").strip() or primary_url
+    try:
+        fallback_port = int(pool.get("fallbackStratumPort") or primary_port)
+    except (TypeError, ValueError):
+        fallback_port = primary_port
+    fallback_user = str(pool.get("fallbackStratumUser") or "").strip() or primary_user
+    settings = {
+        "stratumURL": primary_url,
+        "stratumPort": primary_port,
+        "stratumUser": primary_user,
+        "fallbackStratumURL": fallback_url,
+        "fallbackStratumPort": fallback_port,
+        "fallbackStratumUser": fallback_user,
+    }
+    primary_password = str(pool.get("stratumPassword") or "")
+    if primary_password:
+        settings["stratumPassword"] = primary_password
+    fallback_password = str(pool.get("fallbackStratumPassword") or "") or primary_password
+    if fallback_password:
+        settings["fallbackStratumPassword"] = fallback_password
+    try:
+        bitaxe_ip = normalize_miner_host(bitaxe_ip)
+        response = requests.patch(
+            f"http://{bitaxe_ip}/api/system",
+            json=settings,
+            timeout=10,
+            allow_redirects=False,
+        )
+        if response.is_redirect:
+            return False, f"{bitaxe_ip} -> Error setting pool: redirects are not allowed"
+        response.raise_for_status()
+        return True, (
+            f"{bitaxe_ip} -> Applied pool '{pool.get('name') or primary_url}': "
+            f"{primary_url}:{primary_port} (fallback {fallback_url}:{fallback_port}). "
+            "A restart is required to connect to the new pool."
+        )
+    except (requests.exceptions.RequestException, ValueError) as e:
+        return False, f"{bitaxe_ip} -> Error setting pool: {e}"
+
+def test_pool_connection(pool, timeout_seconds=6.0):
+    """Probe a pool group's stratum endpoint without touching any miner.
+
+    Performs the same handshake a miner would — TCP connect, mining.subscribe,
+    mining.authorize with the group's user — then briefly waits for a job
+    notification.  Returns a JSON-safe result dict and never raises.
+    """
+    host = str(pool.get("stratumURL") or "").strip()
+    user = str(pool.get("stratumUser") or "").strip()
+    password = str(pool.get("stratumPassword") or "") or "x"
+    try:
+        port = int(pool.get("stratumPort"))
+    except (TypeError, ValueError):
+        port = 0
+    result = {
+        "host": host,
+        "port": port,
+        "ok": False,
+        "connect_ok": False,
+        "subscribe_ok": False,
+        "authorize_ok": False,
+        "job_received": False,
+        "latency_ms": None,
+        "message": "",
+    }
+    if not host or not 1 <= port <= 65535 or not user:
+        result["message"] = "Pool group is missing a stratum host, port, or user."
+        return result
+    sock = None
+    try:
+        started = time.monotonic()
+        sock = socket.create_connection((host, port), timeout=timeout_seconds)
+        result["latency_ms"] = round((time.monotonic() - started) * 1000.0, 1)
+        result["connect_ok"] = True
+        sock.settimeout(timeout_seconds)
+        reader = sock.makefile("r", encoding="utf-8", errors="replace")
+
+        def send(payload):
+            sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+
+        def wait_for(pred, deadline):
+            while time.monotonic() < deadline:
+                try:
+                    line = reader.readline()
+                except socket.timeout:
+                    return None
+                if not line:
+                    return None
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                if message.get("method") == "mining.notify":
+                    result["job_received"] = True
+                if pred(message):
+                    return message
+            return None
+
+        send({
+            "id": 1,
+            "method": "mining.subscribe",
+            "params": ["bitaxe-temp-monitor-pooltest"],
+        })
+        reply = wait_for(
+            lambda m: m.get("id") == 1, time.monotonic() + timeout_seconds
+        )
+        if not reply or reply.get("error"):
+            result["message"] = "subscribe failed: " + (
+                str(reply.get("error")) if reply else "no reply before timeout"
+            )
+            return result
+        result["subscribe_ok"] = True
+
+        send({"id": 2, "method": "mining.authorize", "params": [user, password]})
+        reply = wait_for(
+            lambda m: m.get("id") == 2, time.monotonic() + timeout_seconds
+        )
+        if not reply or reply.get("error") or reply.get("result") is not True:
+            detail = (
+                "no reply before timeout"
+                if not reply
+                else str(reply.get("error") or f"result={reply.get('result')!r}")
+            )
+            result["message"] = f"authorize failed for this stratum user: {detail}"
+            return result
+        result["authorize_ok"] = True
+
+        if not result["job_received"]:
+            wait_for(
+                lambda m: m.get("method") == "mining.notify",
+                time.monotonic() + min(3.0, timeout_seconds),
+            )
+        result["ok"] = True
+        result["message"] = (
+            f"{host}:{port} healthy — connect {result['latency_ms']:.0f} ms, "
+            "subscribe OK, authorize OK"
+            + (", job received" if result["job_received"] else ", no job seen yet")
+        )
+        return result
+    except socket.timeout:
+        result["message"] = f"timed out connecting to {host}:{port}"
+        return result
+    except OSError as exc:
+        result["message"] = f"connection to {host}:{port} failed: {exc}"
+        return result
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def select_and_apply_pool_for_coin(
+    bitaxe_ip,
+    coin,
+    config,
+    exclude_names=(),
+    probe_hook=None,
+    log_callback=None,
+):
+    """Live-test a coin's pool groups and apply the best healthy one.
+
+    Candidates are evaluated one fee tier at a time (cheapest first); within a
+    tier every candidate is stratum-tested and the healthy one with the lowest
+    connect latency wins.  Returns (success, applied_group_name, message,
+    tried) where tried lists 'name: reason' for every candidate skipped.
+    """
+    def _log(message, level="info"):
+        if log_callback:
+            log_callback(message, level)
+
+    excluded = {str(name).lower() for name in exclude_names if name}
+    candidates = [
+        g for g in (config.get("pool_groups") or [])
+        if isinstance(g, dict)
+        and str(g.get("coin", "")).lower() == str(coin).lower()
+        and str(g.get("name", "")).lower() not in excluded
+    ]
+    if not candidates:
+        return False, None, f"no eligible pool groups are linked to coin '{coin}'", []
+
+    tried = []
+    tiers = {}
+    for group in candidates:
+        fee = group.get("fee_pct")
+        key = float(fee) if isinstance(fee, (int, float)) else None
+        tiers.setdefault(key, []).append(group)
+    ordered_tiers = sorted(
+        tiers.items(),
+        key=lambda item: (item[0] is None, item[0] if item[0] is not None else 0.0),
+    )
+    for _fee, tier_groups in ordered_tiers:
+        healthy = []
+        for group in tier_groups:
+            name = str(group.get("name"))
+            resolved, resolve_error = resolve_pool_group_user(group, config)
+            if resolve_error:
+                if probe_hook:
+                    probe_hook(name, {
+                        "ok": False,
+                        "primary": {
+                            "ok": False,
+                            "host": group.get("stratumURL"),
+                            "port": group.get("stratumPort"),
+                            "message": f"cannot test: {resolve_error}",
+                        },
+                        "fallback": None,
+                    })
+                tried.append(f"{name}: {resolve_error}")
+                continue
+            probe = test_pool_connection(resolved)
+            if probe_hook:
+                probe_hook(name, {"ok": probe["ok"], "primary": probe, "fallback": None})
+            if probe["ok"]:
+                latency = probe.get("latency_ms")
+                healthy.append((
+                    latency if isinstance(latency, (int, float)) else float("inf"),
+                    name,
+                    resolved,
+                ))
+            else:
+                tried.append(f"{name}: {probe['message']}")
+        if not healthy:
+            continue
+        healthy.sort(key=lambda item: (item[0], item[1].lower()))
+        latency, name, resolved = healthy[0]
+        for _, other_name, _ in healthy[1:]:
+            tried.append(f"{other_name}: healthy, but higher latency than '{name}'")
+        applied_ok, applied_msg = apply_pool_settings(bitaxe_ip, resolved)
+        _log(applied_msg, "info" if applied_ok else "error")
+        if not applied_ok:
+            # The miner itself is unreachable; trying other pools cannot help.
+            return False, None, applied_msg, tried
+        restart_msg = restart_bitaxe(bitaxe_ip)
+        restart_failed = "Error" in restart_msg
+        _log(restart_msg, "error" if restart_failed else "warning")
+        if restart_failed:
+            return False, name, (
+                f"{applied_msg} However, the restart failed: {restart_msg} "
+                "Restart the miner manually to connect to the new pool."
+            ), tried
+        latency_text = f"{latency:.0f} ms" if latency != float("inf") else "n/a"
+        return True, name, (
+            f"Now mining {coin} on '{name}' "
+            f"({resolved.get('stratumURL')}:{resolved.get('stratumPort')}, "
+            f"connect {latency_text}). Restart initiated."
+        ), tried
+    detail = "; ".join(tried) if tried else "no candidates could be tested"
+    return False, None, f"no healthy pool group is available for '{coin}': {detail}", tried
+
 
 def restart_bitaxe(bitaxe_ip, planned=True):
     """Restart the Bitaxe using the API."""
@@ -3771,6 +4043,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     last_hold_log_time = 0.0
     last_pause_log_time = 0.0
     last_zero_hash_log_time = 0.0
+    last_share_stall_log_time = 0.0
+    block_level_alerted = False
+    last_best_session_diff = 0.0
     last_startup_health_log_time = 0.0
 
     last_config_refresh = 0
@@ -3961,6 +4236,15 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         "waiting for the miner to return.",
                         "error",
                     )
+                    send_alert(
+                        load_config(),
+                        "miner_offline",
+                        f"{bitaxe_ip}: API failed "
+                        f"{recovery_tracker.api_failure_count} consecutive polls; "
+                        "the miner appears offline.",
+                        "error",
+                        log_callback,
+                    )
                 stop_event.wait(SAMPLE_INTERVAL)
                 continue
 
@@ -4003,6 +4287,53 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     "error",
                 )
                 break
+
+            # Durable local evidence of block-level shares: the firmware keeps
+            # no history, so the moment a session's best share reaches network
+            # difficulty, log it, persist it, and alert — before any reboot or
+            # pool response can erase the trail.
+            best_session_diff = _coerce_float(info.get("bestSessionDiff"))
+            network_difficulty = _coerce_float(info.get("networkDifficulty"))
+            if best_session_diff is not None:
+                if last_best_session_diff and best_session_diff < last_best_session_diff:
+                    block_level_alerted = False  # session counters reset (reboot)
+                last_best_session_diff = best_session_diff
+                if (
+                    not block_level_alerted
+                    and network_difficulty
+                    and best_session_diff >= network_difficulty
+                ):
+                    block_level_alerted = True
+                    block_message = (
+                        f"{bitaxe_ip} -> BLOCK-LEVEL SHARE: best session difficulty "
+                        f"{best_session_diff:.0f} meets or exceeds network difficulty "
+                        f"{network_difficulty:.0f}. If the pool accepted this share, "
+                        "a block was found. Verify pool-side records immediately."
+                    )
+                    log_callback(block_message, "success")
+                    block_payload = {
+                        "best_session_diff": best_session_diff,
+                        "network_difficulty": network_difficulty,
+                        "best_diff_all_time": _coerce_float(info.get("bestDiff")),
+                        "block_found_flag": info.get("blockFound"),
+                        "stratum_host": info.get("stratumURL"),
+                        "stratum_port": info.get("stratumPort"),
+                        "telemetry": safe_telemetry_snapshot(info),
+                    }
+                    _event("block_level_share", block_payload)
+                    append_recovery_event(
+                        recovery_tracker.event_path,
+                        {"event": "block_level_share", **block_payload},
+                    )
+                    if run_logger is not None:
+                        run_logger.dump_incident("block_level_share", block_payload)
+                    send_alert(
+                        load_config(),
+                        "block_found",
+                        block_message,
+                        "success",
+                        log_callback,
+                    )
 
             pre_reconnect_frequency = current_frequency
             pre_reconnect_voltage = current_voltage
@@ -4367,6 +4698,150 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         "info",
                     )
                     last_zero_hash_log_time = 0.0
+
+            if crash_signal is not None and crash_signal.reason == "share_stall":
+                # The miner is hashing but the pool has stopped crediting its
+                # shares (stratum desync / dead session).  The operating point
+                # is not at fault, so bypass crash recovery entirely: restart
+                # the miner at its current settings to re-establish the
+                # connection, paced by the shared restart budget.
+                _event(
+                    "pool_share_stall_detected",
+                    {"message": crash_signal.message, **crash_signal.details},
+                )
+                append_recovery_event(
+                    recovery_tracker.event_path,
+                    {"event": "pool_share_stall", **crash_signal.details},
+                )
+                if run_logger is not None:
+                    run_logger.dump_incident(
+                        "pool_share_stall",
+                        {"message": crash_signal.message, **crash_signal.details},
+                    )
+                stall_config = load_config()
+                consecutive_stalls = int(
+                    crash_signal.details.get("consecutive_stalls") or 1
+                )
+                send_alert(
+                    stall_config,
+                    "share_stall",
+                    f"{bitaxe_ip}: {crash_signal.message} "
+                    f"(occurrence {consecutive_stalls})",
+                    "error",
+                    log_callback,
+                )
+                failover_done = False
+                failover_enabled = bool(
+                    stall_config.get("recovery_share_stall_failover_enabled", True)
+                )
+                failover_after = max(
+                    1,
+                    int(stall_config.get("recovery_share_stall_failover_after", 2) or 2),
+                )
+                if failover_enabled and consecutive_stalls >= failover_after:
+                    # Rebooting has not restored share flow; the pool itself is
+                    # at fault.  Switch to the best healthy pool group for the
+                    # miner's current coin instead of rebooting into the same
+                    # broken pool again.
+                    current_host = str(info.get("stratumURL") or "").strip().lower()
+                    current_port = _coerce_int(info.get("stratumPort"))
+                    current_group = next(
+                        (
+                            g for g in stall_config.get("pool_groups", [])
+                            if isinstance(g, dict)
+                            and str(g.get("stratumURL", "")).lower() == current_host
+                            and _coerce_int(g.get("stratumPort")) == current_port
+                        ),
+                        None,
+                    )
+                    stall_coin = str((current_group or {}).get("coin") or "").strip()
+                    if current_group is None or not stall_coin:
+                        log_callback(
+                            f"{bitaxe_ip} -> Share stall persists, but the current "
+                            f"pool ({info.get('stratumURL')}:{info.get('stratumPort')}) "
+                            "does not match a coin-linked pool group; falling back "
+                            "to a plain restart.",
+                            "warning",
+                        )
+                    else:
+                        log_callback(
+                            f"{bitaxe_ip} -> POOL FAILOVER: {consecutive_stalls} "
+                            f"consecutive share stalls on "
+                            f"'{current_group.get('name')}'; live-testing the other "
+                            f"{stall_coin} pool groups (lowest fee first, latency "
+                            "tiebreak).",
+                            "error",
+                        )
+                        failover_ok, applied_group, failover_msg, skipped = (
+                            select_and_apply_pool_for_coin(
+                                bitaxe_ip,
+                                stall_coin,
+                                stall_config,
+                                exclude_names=[current_group.get("name")],
+                                log_callback=log_callback,
+                            )
+                        )
+                        failover_payload = {
+                            "success": failover_ok,
+                            "applied_group": applied_group,
+                            "from_group": current_group.get("name"),
+                            "coin": stall_coin,
+                            "message": failover_msg,
+                            "skipped": skipped,
+                            "consecutive_stalls": consecutive_stalls,
+                        }
+                        _event("pool_share_stall_failover", failover_payload)
+                        append_recovery_event(
+                            recovery_tracker.event_path,
+                            {"event": "pool_failover", **failover_payload},
+                        )
+                        log_callback(
+                            failover_msg, "warning" if failover_ok else "error"
+                        )
+                        send_alert(
+                            stall_config,
+                            "pool_failover",
+                            f"{bitaxe_ip}: {failover_msg}",
+                            "success" if failover_ok else "error",
+                            log_callback,
+                        )
+                        if failover_ok:
+                            recovery_tracker.record_restart(now)
+                            last_setting_change_time = now
+                            _reset_observation()
+                            window_hashrate_history.clear()
+                            failover_done = True
+                if failover_done:
+                    pass
+                elif recovery_tracker.restart_allowed(now):
+                    log_callback(
+                        f"{bitaxe_ip} -> POOL SHARE STALL: {crash_signal.message} "
+                        "Restarting the miner to re-establish the stratum "
+                        "connection; voltage/frequency settings are unchanged.",
+                        "error",
+                    )
+                    restart_msg = restart_bitaxe(bitaxe_ip)
+                    restart_ok = "Error" not in restart_msg
+                    log_callback(restart_msg, "warning" if restart_ok else "error")
+                    if restart_ok:
+                        recovery_tracker.record_restart(now)
+                        last_setting_change_time = now
+                        _reset_observation()
+                        window_hashrate_history.clear()
+                elif now - last_share_stall_log_time >= 600.0:
+                    log_callback(
+                        f"{bitaxe_ip} -> POOL SHARE STALL persists but the "
+                        f"restart budget is exhausted "
+                        f"({recovery_tracker.policy.max_restarts} restart(s) per "
+                        f"{recovery_tracker.policy.restart_window_seconds}s); the "
+                        "watch will retry once the budget frees. Check the pool "
+                        "and stratum settings if this continues.",
+                        "warning",
+                    )
+                    last_share_stall_log_time = now
+                stop_event.wait(SAMPLE_INTERVAL)
+                continue
+
             if unexpected_reboot and crash_signal is None and recovery_tracker.policy.enabled:
                 crash_signal = CrashSignal(
                     "unexpected_reset",

@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 from autotune import (
     apply_best_settings_for_all,
+    apply_pool_settings,
     clear_recovery_state,
     get_system_info,
     get_hardened_profile_status,
@@ -15,11 +16,16 @@ from autotune import (
     is_autotuning_active,
     monitor_and_adjust,
     restart_bitaxe,
+    select_and_apply_pool_for_coin,
+    test_pool_connection,
 )
+from notifications import send_alert
 from autotune import stop_autotuning as stop_autotune_logic
 from environment import configure_weather, get_weather_status
 from config import (
+    WALLET_PLACEHOLDER,
     add_miner,
+    resolve_pool_group_user,
     detect_miners,
     get_miners,
     load_config,
@@ -27,7 +33,9 @@ from config import (
     remove_miner,
     validate_global_settings,
     validate_miners,
+    validate_pool_groups,
     validate_scan_range,
+    validate_wallets,
     normalize_device_mac_reference,
     _normalize_mac,
 )
@@ -71,6 +79,9 @@ _autotune_lock = threading.Lock()
 _log_lock = threading.Lock()
 _scan_lock = threading.Lock()
 _apply_best_lock = threading.Lock()
+_pool_health = {}
+_pool_health_lock = threading.Lock()
+_pool_health_wake = threading.Event()
 
 
 @app.before_request
@@ -311,6 +322,284 @@ def update_settings():
 
 
 
+def _resolve_pool_group(group, config=None):
+    """Substitute the {wallet} placeholder in a group's stratum users."""
+    cfg = config if isinstance(config, dict) else load_config()
+    return resolve_pool_group_user(group, cfg)
+
+
+def _test_pool_group(group):
+    """Probe one group's primary (and distinct fallback) stratum endpoints."""
+    primary = test_pool_connection(group)
+    fallback = None
+    fallback_host = str(group.get('fallbackStratumURL') or '').strip()
+    if fallback_host:
+        try:
+            fallback_port = int(group.get('fallbackStratumPort') or 0)
+        except (TypeError, ValueError):
+            fallback_port = 0
+        if (fallback_host.lower(), fallback_port) != (
+            str(group.get('stratumURL') or '').lower(),
+            primary["port"],
+        ):
+            fallback = test_pool_connection({
+                "stratumURL": fallback_host,
+                "stratumPort": fallback_port,
+                "stratumUser": group.get('fallbackStratumUser') or group.get('stratumUser'),
+                "stratumPassword": group.get('fallbackStratumPassword') or group.get('stratumPassword'),
+            })
+    return {
+        "ok": primary["ok"] and (fallback is None or fallback["ok"]),
+        "primary": primary,
+        "fallback": fallback,
+    }
+
+
+def _record_pool_health(name, result):
+    with _pool_health_lock:
+        _pool_health[str(name)] = {**result, "checked_at": time.time()}
+
+
+def get_pool_health_snapshot():
+    now = time.time()
+    with _pool_health_lock:
+        return {
+            name: {**entry, "age_seconds": round(now - entry.get("checked_at", now), 1)}
+            for name, entry in _pool_health.items()
+        }
+
+
+@app.route('/api/pools', methods=['GET'])
+def get_pool_groups():
+    return jsonify({
+        "pool_groups": load_config().get("pool_groups", []),
+        "health": get_pool_health_snapshot(),
+    })
+
+
+@app.route('/api/pools/save', methods=['POST'])
+def save_pool_groups():
+    try:
+        payload = _json_object()
+        groups = validate_pool_groups(payload.get('pool_groups'))
+    except ValueError as exc:
+        return jsonify({"message": str(exc)}), 400
+
+    def update(config):
+        config['pool_groups'] = groups
+
+    try:
+        mutate_config(update)
+    except ValueError as exc:
+        return jsonify({"message": str(exc)}), 400
+    _pool_health_wake.set()
+    log_message(f"Saved {len(groups)} pool group(s) to config.json", "success")
+    return jsonify({"message": "Pool groups saved.", "pool_groups": groups})
+
+
+@app.route('/api/wallets', methods=['GET'])
+def get_wallets():
+    return jsonify({"wallets": load_config().get("wallets", [])})
+
+
+@app.route('/api/wallets/save', methods=['POST'])
+def save_wallets():
+    try:
+        payload = _json_object()
+        wallets = validate_wallets(payload.get('wallets'))
+    except ValueError as exc:
+        return jsonify({"message": str(exc)}), 400
+
+    def update(config):
+        config['wallets'] = wallets
+
+    try:
+        mutate_config(update)
+    except ValueError as exc:
+        return jsonify({"message": str(exc)}), 400
+    # Wallet edits change resolved stratum users; re-test the pool groups.
+    _pool_health_wake.set()
+    log_message(f"Saved {len(wallets)} wallet(s) to config.json", "success")
+    return jsonify({"message": "Wallets saved.", "wallets": wallets})
+
+
+@app.route('/api/pools/apply-coin', methods=['POST'])
+def apply_pool_for_coin():
+    """Switch a miner to the lowest-fee currently-healthy pool for a coin."""
+    try:
+        payload = _json_object()
+    except ValueError as exc:
+        return jsonify({"message": str(exc)}), 400
+
+    miner_id = str(payload.get('miner') or '').strip()
+    coin = str(payload.get('coin') or '').strip()
+    if not miner_id or not coin:
+        return jsonify({"message": "Both 'miner' and 'coin' are required."}), 400
+
+    ip = _resolve_ip_from_id(miner_id)
+    if ip is None:
+        return jsonify({"message": "Miner not found."}), 404
+
+    cfg = load_config()
+    candidates = [
+        g for g in cfg.get('pool_groups', [])
+        if isinstance(g, dict) and str(g.get('coin', '')).lower() == coin.lower()
+    ]
+    if not candidates:
+        return jsonify({"message": f"No pool groups are linked to coin '{coin}'."}), 404
+
+    log_message(
+        f"Coin switch requested: {coin} on {ip}; live-testing "
+        f"{len(candidates)} linked pool group(s) (lowest fee first, latency "
+        "tiebreak)...",
+        "info",
+    )
+    if is_autotuning_active():
+        log_message(
+            f"Switching pools on {ip} while the autotuner is running; the "
+            "reboot is registered as planned and tuning will re-settle.",
+            "warning",
+        )
+    success, applied_group, message, tried = select_and_apply_pool_for_coin(
+        ip,
+        coin,
+        cfg,
+        probe_hook=_record_pool_health,
+        log_callback=log_message,
+    )
+    if success:
+        return jsonify({
+            "message": message,
+            "applied_group": applied_group,
+            "skipped": tried,
+        })
+    log_message(f"Coin switch to {coin} failed: {message}", "error")
+    return jsonify({
+        "message": message,
+        "applied_group": applied_group,
+        "skipped": tried,
+    }), 502
+
+
+@app.route('/api/pools/test', methods=['POST'])
+def test_pool_group():
+    """Stratum health check for a pool group without touching any miner."""
+    try:
+        payload = _json_object()
+    except ValueError as exc:
+        return jsonify({"message": str(exc)}), 400
+
+    name = str(payload.get('name') or '').strip()
+    if name:
+        group = next(
+            (
+                g for g in load_config().get('pool_groups', [])
+                if isinstance(g, dict)
+                and str(g.get('name', '')).lower() == name.lower()
+            ),
+            None,
+        )
+        if group is None:
+            return jsonify({"message": f"Pool group '{name}' not found."}), 404
+    elif isinstance(payload.get('pool'), dict):
+        # Ad-hoc test of unsaved fields from the editor modal.
+        try:
+            group = validate_pool_groups([payload['pool']])[0]
+        except ValueError as exc:
+            return jsonify({"message": str(exc)}), 400
+    else:
+        return jsonify({"message": "Provide a saved group 'name' or a 'pool' object."}), 400
+
+    resolved, resolve_error = _resolve_pool_group(group)
+    if resolve_error:
+        if name:
+            _record_pool_health(group.get('name'), {
+                "ok": False,
+                "primary": {
+                    "ok": False,
+                    "host": group.get('stratumURL'),
+                    "port": group.get('stratumPort'),
+                    "message": f"cannot test: {resolve_error}",
+                },
+                "fallback": None,
+            })
+        return jsonify({"message": f"Cannot test this group: {resolve_error}"}), 400
+    result = _test_pool_group(resolved)
+    if name:
+        # Manual checks of saved groups refresh the health badge immediately.
+        _record_pool_health(group.get('name'), result)
+    primary = result["primary"]
+    fallback = result["fallback"]
+    log_message(
+        f"Pool test [{group.get('name') or primary['host']}]: {primary['message']}",
+        "success" if primary["ok"] else "error",
+    )
+    if fallback is not None:
+        log_message(
+            f"Pool test fallback: {fallback['message']}",
+            "success" if fallback["ok"] else "error",
+        )
+    return jsonify(result)
+
+
+@app.route('/api/pools/apply', methods=['POST'])
+def apply_pool_group():
+    try:
+        payload = _json_object()
+    except ValueError as exc:
+        return jsonify({"message": str(exc)}), 400
+
+    miner_id = str(payload.get('miner') or '').strip()
+    group_name = str(payload.get('name') or '').strip()
+    restart = payload.get('restart', True)
+    if not miner_id or not group_name:
+        return jsonify({"message": "Both 'miner' and 'name' are required."}), 400
+
+    ip = _resolve_ip_from_id(miner_id)
+    if ip is None:
+        return jsonify({"message": "Miner not found."}), 404
+
+    group = next(
+        (
+            g for g in load_config().get('pool_groups', [])
+            if isinstance(g, dict)
+            and str(g.get('name', '')).lower() == group_name.lower()
+        ),
+        None,
+    )
+    if group is None:
+        return jsonify({"message": f"Pool group '{group_name}' not found."}), 404
+
+    resolved, resolve_error = _resolve_pool_group(group)
+    if resolve_error:
+        return jsonify({"message": f"Cannot apply this group: {resolve_error}"}), 400
+
+    if is_autotuning_active():
+        log_message(
+            f"Switching pools on {ip} while the autotuner is running; the "
+            "reboot is registered as planned and tuning will re-settle.",
+            "warning",
+        )
+    applied_ok, applied_msg = apply_pool_settings(ip, resolved)
+    log_message(applied_msg, "info" if applied_ok else "error")
+    if not applied_ok:
+        return jsonify({"message": applied_msg}), 502
+
+    if restart:
+        restart_msg = restart_bitaxe(ip)
+        restart_failed = "Error" in restart_msg
+        log_message(restart_msg, "error" if restart_failed else "warning")
+        if restart_failed:
+            return jsonify({
+                "message": (
+                    f"{applied_msg} However, the restart failed: {restart_msg} "
+                    "Restart the miner manually to connect to the new pool."
+                ),
+            }), 502
+        return jsonify({"message": f"{applied_msg} Restart initiated."})
+    return jsonify({"message": applied_msg})
+
+
 @app.route('/api/autotune/apply-best', methods=['POST'])
 def apply_best_settings_api():
     """Apply best settings to all configured miners based on the current autotune goal and log files."""
@@ -447,6 +736,86 @@ def open_web_ui(miner_id):
 
 _daily_reset_thread_started = False
 _daily_reset_lock = threading.Lock()
+_pool_health_thread_started = False
+_pool_health_thread_lock = threading.Lock()
+
+
+def start_pool_health_watcher():
+    """Periodically stratum-test every saved pool group (default hourly).
+
+    Results feed the Pools tab health badges.  Saving the group list wakes the
+    watcher so fresh groups are tested promptly instead of waiting a full
+    interval.  Only health transitions are logged to keep the activity log
+    quiet.
+    """
+    global _pool_health_thread_started
+    with _pool_health_thread_lock:
+        if _pool_health_thread_started:
+            return
+        _pool_health_thread_started = True
+
+    def _watcher():
+        _pool_health_wake.wait(10)  # let the web server finish starting first
+        while True:
+            _pool_health_wake.clear()
+            interval = 3600
+            try:
+                cfg = load_config()
+                interval = int(cfg.get("pool_health_check_interval_seconds", 3600) or 3600)
+                if cfg.get("pool_health_check_enabled", True):
+                    groups = [
+                        g for g in cfg.get("pool_groups", [])
+                        if isinstance(g, dict) and g.get("name")
+                    ]
+                    for group in groups:
+                        name = str(group.get("name"))
+                        previous = get_pool_health_snapshot().get(name)
+                        resolved, resolve_error = _resolve_pool_group(group, cfg)
+                        if resolve_error:
+                            result = {
+                                "ok": False,
+                                "primary": {
+                                    "ok": False,
+                                    "host": group.get("stratumURL"),
+                                    "port": group.get("stratumPort"),
+                                    "message": f"cannot test: {resolve_error}",
+                                },
+                                "fallback": None,
+                            }
+                        else:
+                            result = _test_pool_group(resolved)
+                        _record_pool_health(name, result)
+                        if previous is None or previous.get("ok") != result["ok"]:
+                            log_message(
+                                f"Pool health [{name}]: "
+                                f"{result['primary']['message']}",
+                                "success" if result["ok"] else "error",
+                            )
+                            if previous is not None:
+                                # Alert only on transitions, not first checks,
+                                # so a process restart cannot spam the webhook.
+                                send_alert(
+                                    cfg,
+                                    "pool_health",
+                                    f"Pool '{name}' is now "
+                                    f"{'healthy' if result['ok'] else 'DOWN'}: "
+                                    f"{result['primary']['message']}",
+                                    "success" if result["ok"] else "error",
+                                    log_message,
+                                )
+                    current_names = {str(g.get("name")) for g in groups}
+                    with _pool_health_lock:
+                        for stale in set(_pool_health) - current_names:
+                            del _pool_health[stale]
+            except Exception as exc:
+                log_message(f"Pool health watcher error: {exc}", "error")
+            _pool_health_wake.wait(max(60, interval))
+
+    threading.Thread(
+        target=_watcher,
+        name="pool-health-watcher",
+        daemon=True,
+    ).start()
 _autostart_supervisor_started = False
 _autostart_supervisor_lock = threading.Lock()
 
@@ -546,6 +915,7 @@ def start_daily_reset_watcher():
 def create_app():
     """Gunicorn application factory that also starts background maintenance."""
     start_daily_reset_watcher()
+    start_pool_health_watcher()
     return app
 
 
@@ -555,4 +925,5 @@ def run_web_server(host='0.0.0.0', port=5050):  # noqa: S104 - intentional LAN U
 
 if __name__ == '__main__':
     start_daily_reset_watcher()
+    start_pool_health_watcher()
     run_web_server()

@@ -503,3 +503,166 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PoolGroupValidationTests(unittest.TestCase):
+    def valid_group(self, **updates):
+        group = {
+            "name": "BCH2 SoloPool",
+            "stratumURL": "BCH2.SoloPool.org",
+            "stratumPort": "8010",
+            "stratumUser": "bitcoincashii:qq0example.worker1",
+            "stratumPassword": "",
+            "fallbackStratumURL": "",
+            "fallbackStratumPort": "",
+            "fallbackStratumUser": "",
+            "fallbackStratumPassword": "",
+        }
+        group.update(updates)
+        return group
+
+    def test_valid_group_is_normalized(self):
+        validated = config.validate_pool_groups([self.valid_group()])
+        self.assertEqual(len(validated), 1)
+        entry = validated[0]
+        self.assertEqual(entry["stratumURL"], "bch2.solopool.org")
+        self.assertEqual(entry["stratumPort"], 8010)
+        self.assertEqual(entry["stratumUser"], "bitcoincashii:qq0example.worker1")
+        self.assertEqual(entry["fallbackStratumURL"], "")
+        self.assertEqual(entry["fallbackStratumPort"], "")
+
+    def test_fallback_requires_host_when_other_fields_set(self):
+        with self.assertRaises(ValueError):
+            config.validate_pool_groups(
+                [self.valid_group(fallbackStratumUser="other.worker")]
+            )
+        validated = config.validate_pool_groups([
+            self.valid_group(
+                fallbackStratumURL="backup.example.org",
+                fallbackStratumPort=3333,
+                fallbackStratumUser="other.worker",
+            )
+        ])
+        self.assertEqual(validated[0]["fallbackStratumURL"], "backup.example.org")
+        self.assertEqual(validated[0]["fallbackStratumPort"], 3333)
+
+    def test_rejects_bad_host_port_user_and_duplicates(self):
+        with self.assertRaises(ValueError):
+            config.validate_pool_groups(
+                [self.valid_group(stratumURL="stratum+tcp://pool.example:3333")]
+            )
+        with self.assertRaises(ValueError):
+            config.validate_pool_groups([self.valid_group(stratumPort="70000")])
+        with self.assertRaises(ValueError):
+            config.validate_pool_groups([self.valid_group(stratumUser="")])
+        with self.assertRaises(ValueError):
+            config.validate_pool_groups([self.valid_group(name="")])
+        with self.assertRaises(ValueError):
+            config.validate_pool_groups(
+                [self.valid_group(), self.valid_group(name="bch2 solopool")]
+            )
+
+    def test_rejects_non_list_and_too_many_groups(self):
+        with self.assertRaises(ValueError):
+            config.validate_pool_groups({"name": "x"})
+        too_many = [
+            self.valid_group(name=f"Group {i}")
+            for i in range(config.MAX_POOL_GROUPS + 1)
+        ]
+        with self.assertRaises(ValueError):
+            config.validate_pool_groups(too_many)
+
+
+class PoolGroupFeeTests(unittest.TestCase):
+    def group(self, name, fee=""):
+        return {
+            "name": name,
+            "fee_pct": fee,
+            "stratumURL": "pool.example.org",
+            "stratumPort": 3333,
+            "stratumUser": "addr.worker",
+        }
+
+    def test_fee_is_normalized_and_optional(self):
+        validated = config.validate_pool_groups([self.group("A", "1.5%")])
+        self.assertEqual(validated[0]["fee_pct"], 1.5)
+        validated = config.validate_pool_groups([self.group("A", "")])
+        self.assertEqual(validated[0]["fee_pct"], "")
+        validated = config.validate_pool_groups([self.group("A", 0)])
+        self.assertEqual(validated[0]["fee_pct"], 0.0)
+
+    def test_invalid_fee_is_rejected(self):
+        with self.assertRaises(ValueError):
+            config.validate_pool_groups([self.group("A", "free")])
+        with self.assertRaises(ValueError):
+            config.validate_pool_groups([self.group("A", 101)])
+        with self.assertRaises(ValueError):
+            config.validate_pool_groups([self.group("A", -1)])
+
+    def test_groups_are_sorted_lowest_fee_first_unknown_last(self):
+        validated = config.validate_pool_groups([
+            self.group("Expensive", 1.5),
+            self.group("Mystery", ""),
+            self.group("Cheap", 0.5),
+            self.group("Middle", 1.0),
+            self.group("Also Mystery", ""),
+        ])
+        self.assertEqual(
+            [g["name"] for g in validated],
+            ["Cheap", "Middle", "Expensive", "Also Mystery", "Mystery"],
+        )
+
+
+class WalletValidationTests(unittest.TestCase):
+    def test_valid_wallets_are_normalized_and_sorted(self):
+        validated = config.validate_wallets([
+            {"coin": "ZEC", "address": "t1abcdef"},
+            {"coin": "BCH2", "address": "bitcoincashii:qr2example"},
+        ])
+        self.assertEqual([w["coin"] for w in validated], ["BCH2", "ZEC"])
+        self.assertEqual(validated[0]["address"], "bitcoincashii:qr2example")
+
+    def test_rejects_duplicates_missing_fields_and_bad_addresses(self):
+        with self.assertRaises(ValueError):
+            config.validate_wallets([
+                {"coin": "BCH2", "address": "a1"},
+                {"coin": "bch2", "address": "a2"},
+            ])
+        with self.assertRaises(ValueError):
+            config.validate_wallets([{"coin": "", "address": "a1"}])
+        with self.assertRaises(ValueError):
+            config.validate_wallets([{"coin": "BCH2", "address": ""}])
+        with self.assertRaises(ValueError):
+            config.validate_wallets([{"coin": "BCH2", "address": "has space"}])
+        with self.assertRaises(ValueError):
+            config.validate_wallets("not-a-list")
+
+    def test_pool_groups_accept_and_normalize_coin(self):
+        validated = config.validate_pool_groups([{
+            "name": "A",
+            "coin": "BCH2",
+            "stratumURL": "pool.example.org",
+            "stratumPort": 3333,
+            "stratumUser": "{wallet}.worker",
+        }])
+        self.assertEqual(validated[0]["coin"], "BCH2")
+        self.assertEqual(validated[0]["stratumUser"], "{wallet}.worker")
+
+
+class AlertSettingsValidationTests(unittest.TestCase):
+    def test_webhook_url_and_format_validation(self):
+        validated = config.validate_global_settings({
+            "alert_webhook_url": "https://ntfy.sh/mytopic",
+            "alert_webhook_format": "ntfy",
+            "alerts_enabled": True,
+        })
+        self.assertEqual(validated["alert_webhook_format"], "ntfy")
+        self.assertEqual(validated["alert_webhook_url"], "https://ntfy.sh/mytopic")
+        validated = config.validate_global_settings({"alert_webhook_url": ""})
+        self.assertEqual(validated["alert_webhook_url"], "")
+        with self.assertRaises(ValueError):
+            config.validate_global_settings({"alert_webhook_url": "ftp://x.example"})
+        with self.assertRaises(ValueError):
+            config.validate_global_settings({"alert_webhook_url": "https://x y.example"})
+        with self.assertRaises(ValueError):
+            config.validate_global_settings({"alert_webhook_format": "email"})
