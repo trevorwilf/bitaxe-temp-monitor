@@ -3,6 +3,7 @@ import os
 import requests
 import ipaddress
 import re
+import hashlib
 import threading
 import copy
 import errno
@@ -84,6 +85,188 @@ def validate_scan_range(start_ip: str, end_ip: str, max_addresses: int = MAX_SCA
 MAX_POOL_GROUPS = 20
 MAX_WALLETS = 50
 WALLET_PLACEHOLDER = "{wallet}"
+BITCOIN_COIN = "BTC"
+BITCOIN_SOLO_POOL_GROUP_NAMES = (
+    "Braiins Bitcoin Solo",
+    "Solo CKPool Bitcoin",
+)
+_BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_BECH32_ALPHABET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+_BECH32M_CONST = 0x2BC830A3
+
+
+def _bech32_polymod(values):
+    generators = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+    checksum = 1
+    for value in values:
+        high = checksum >> 25
+        checksum = ((checksum & 0x1FFFFFF) << 5) ^ value
+        for bit, generator in enumerate(generators):
+            if (high >> bit) & 1:
+                checksum ^= generator
+    return checksum
+
+
+def _bech32_hrp_expand(hrp):
+    return [ord(char) >> 5 for char in hrp] + [0] + [
+        ord(char) & 31 for char in hrp
+    ]
+
+
+def _convert_bits(values, from_bits, to_bits, pad=False):
+    accumulator = 0
+    bit_count = 0
+    result = []
+    max_value = (1 << to_bits) - 1
+    max_accumulator = (1 << (from_bits + to_bits - 1)) - 1
+    for value in values:
+        if value < 0 or value >> from_bits:
+            return None
+        accumulator = ((accumulator << from_bits) | value) & max_accumulator
+        bit_count += from_bits
+        while bit_count >= to_bits:
+            bit_count -= to_bits
+            result.append((accumulator >> bit_count) & max_value)
+    if pad:
+        if bit_count:
+            result.append((accumulator << (to_bits - bit_count)) & max_value)
+    elif bit_count >= from_bits or (
+        bit_count and ((accumulator << (to_bits - bit_count)) & max_value)
+    ):
+        return None
+    return result
+
+
+def _valid_mainnet_segwit_address(address):
+    if not 14 <= len(address) <= 74:
+        return False
+    if address.lower() != address and address.upper() != address:
+        return False
+    normalized = address.lower()
+    separator = normalized.rfind("1")
+    if separator != 2 or normalized[:separator] != "bc":
+        return False
+    data_text = normalized[separator + 1:]
+    if len(data_text) < 7:
+        return False
+    try:
+        data = [_BECH32_ALPHABET.index(char) for char in data_text]
+    except ValueError:
+        return False
+    checksum = _bech32_polymod(_bech32_hrp_expand("bc") + data)
+    if checksum == 1:
+        encoding = "bech32"
+    elif checksum == _BECH32M_CONST:
+        encoding = "bech32m"
+    else:
+        return False
+    payload = data[:-6]
+    if not payload or payload[0] > 16:
+        return False
+    program = _convert_bits(payload[1:], 5, 8, pad=False)
+    if program is None or not 2 <= len(program) <= 40:
+        return False
+    witness_version = payload[0]
+    if witness_version == 0:
+        return encoding == "bech32" and len(program) in (20, 32)
+    return encoding == "bech32m"
+
+
+def _valid_mainnet_base58_address(address):
+    if not 26 <= len(address) <= 35:
+        return False
+    number = 0
+    try:
+        for char in address:
+            number = number * 58 + _BASE58_ALPHABET.index(char)
+    except ValueError:
+        return False
+    decoded = number.to_bytes((number.bit_length() + 7) // 8, "big")
+    decoded = b"\x00" * (len(address) - len(address.lstrip("1"))) + decoded
+    if len(decoded) != 25 or decoded[0] not in (0x00, 0x05):
+        return False
+    expected = hashlib.sha256(hashlib.sha256(decoded[:-4]).digest()).digest()[:4]
+    return decoded[-4:] == expected
+
+
+def normalize_bitcoin_mainnet_address(value):
+    """Validate a checksummed Bitcoin mainnet payout address.
+
+    Supports Base58Check P2PKH/P2SH plus Bech32 v0 and Bech32m v1+ witness
+    addresses. Bech32 addresses are stored in their canonical lowercase form.
+    """
+    address = str(value or "").strip()
+    if not address or re.search(r"[\s\x00-\x1f\x7f]", address):
+        raise ValueError("A Bitcoin mainnet payout address is required.")
+    if address.lower().startswith("bc1"):
+        if _valid_mainnet_segwit_address(address):
+            return address.lower()
+    elif _valid_mainnet_base58_address(address):
+        return address
+    raise ValueError(
+        "Invalid Bitcoin mainnet address or checksum (expected bc1..., 1..., or 3...)."
+    )
+
+
+def bitcoin_solo_pool_groups():
+    """Return the managed hosted-solo presets used by first-class BTC setup."""
+    return [
+        {
+            "name": "Braiins Bitcoin Solo",
+            "coin": BITCOIN_COIN,
+            "fee_pct": 0.5,
+            "stratumURL": "solo.stratum.braiins.com",
+            "stratumPort": 3333,
+            "stratumUser": WALLET_PLACEHOLDER,
+            "stratumPassword": "x",
+            "fallbackStratumURL": "solo.stratum.braiins.com",
+            "fallbackStratumPort": 443,
+            "fallbackStratumUser": WALLET_PLACEHOLDER,
+            "fallbackStratumPassword": "x",
+        },
+        {
+            "name": "Solo CKPool Bitcoin",
+            "coin": BITCOIN_COIN,
+            "fee_pct": 2.0,
+            "stratumURL": "stratum.ckpool.org",
+            "stratumPort": 3333,
+            "stratumUser": WALLET_PLACEHOLDER,
+            "stratumPassword": "x",
+            "fallbackStratumURL": "",
+            "fallbackStratumPort": "",
+            "fallbackStratumUser": "",
+            "fallbackStratumPassword": "",
+        },
+    ]
+
+
+def build_bitcoin_solo_setup(config, address):
+    """Build validated, idempotent BTC wallet/pool lists without other data loss."""
+    if not isinstance(config, dict):
+        raise ValueError("Configuration must be a dictionary.")
+    normalized_address = normalize_bitcoin_mainnet_address(address)
+    wallets = [
+        copy.deepcopy(wallet)
+        for wallet in (config.get("wallets") or [])
+        if not (
+            isinstance(wallet, dict)
+            and str(wallet.get("coin") or "").strip().lower()
+            == BITCOIN_COIN.lower()
+        )
+    ]
+    wallets.append({"coin": BITCOIN_COIN, "address": normalized_address})
+
+    managed_names = {name.lower() for name in BITCOIN_SOLO_POOL_GROUP_NAMES}
+    pool_groups = [
+        copy.deepcopy(group)
+        for group in (config.get("pool_groups") or [])
+        if not (
+            isinstance(group, dict)
+            and str(group.get("name") or "").strip().lower() in managed_names
+        )
+    ]
+    pool_groups.extend(bitcoin_solo_pool_groups())
+    return validate_wallets(wallets), validate_pool_groups(pool_groups)
 
 
 def validate_wallets(wallets):
@@ -115,6 +298,8 @@ def validate_wallets(wallets):
             raise ValueError(
                 f"{label} address must not contain whitespace or control characters."
             )
+        if coin.lower() == BITCOIN_COIN.lower():
+            address = normalize_bitcoin_mainnet_address(address)
         validated.append({"coin": coin, "address": address})
     validated.sort(key=lambda w: w["coin"].lower())
     return validated

@@ -117,6 +117,19 @@
 
     <!-- Pools Tab -->
     <div id="tab-pools" style="display:none">
+        <div class="shadow-md rounded-lg mb-4 bg-gray-800 px-4 py-3 border border-amber-700">
+            <h2 class="text-lg font-semibold text-amber-300">Bitcoin Solo Setup</h2>
+            <p class="text-xs text-gray-300 mb-2">Configure checksum-validated Bitcoin mainnet payouts with Braiins Solo (0.5%) preferred and Solo CKPool (2%) as an independent backup. Solo mining pays nothing unless this miner finds a network-valid block.</p>
+            <p class="mb-2">BTC payout address: <input id="bitcoin-solo-address" class="w-full mono" placeholder="bc1..., 1..., or 3..."></p>
+            <div class="flex flex-wrap items-center gap-3">
+                <label>Miner: <select id="bitcoin-solo-miner"></select></label>
+                <button class="btn tab-inactive" onclick="setupBitcoinSolo(false, this)">Save BTC Solo Setup</button>
+                <button class="btn" onclick="setupBitcoinSolo(true, this)">Save &amp; Switch Miner To BTC</button>
+            </div>
+            <p class="text-xs text-yellow-400 mt-2">Switching rewrites both Stratum slots and immediately reboots the selected miner. Verify the complete payout address in the confirmation dialog.</p>
+            <div id="bitcoin-solo-result" class="text-sm mono mt-2" style="display:none"></div>
+        </div>
+
         <div class="shadow-md rounded-lg mb-4 bg-gray-800 px-4 py-3">
             <h2 class="text-lg font-semibold text-amber-300">Mine This Coin</h2>
             <p class="text-xs text-gray-400 mb-2">Pick the coin to mine right now. The lowest-fee pool group linked to that coin that passes a live health check is applied to the miner (which reboots).</p>
@@ -579,6 +592,7 @@
     function renderMineCoinControls() {
         const coinSelect = document.getElementById('mine-coin');
         const minerSelect = document.getElementById('mine-coin-miner');
+        const bitcoinMinerSelect = document.getElementById('bitcoin-solo-miner');
         const coins = new Map();
         wallets.forEach(w => coins.set(w.coin.toLowerCase(), w.coin));
         poolGroups.forEach(g => {
@@ -604,6 +618,91 @@
             minerSelect.appendChild(option);
         });
         if (previousMiner) minerSelect.value = previousMiner;
+
+        const previousBitcoinMiner = bitcoinMinerSelect.value;
+        bitcoinMinerSelect.replaceChildren();
+        latestMinersCache.forEach(({ miner }) => {
+            const option = document.createElement('option');
+            option.value = getMinerId(miner);
+            option.textContent = `${miner.nickname || miner.ip} (${miner.ip})`;
+            bitcoinMinerSelect.appendChild(option);
+        });
+        if (previousBitcoinMiner) bitcoinMinerSelect.value = previousBitcoinMiner;
+
+        const bitcoinWallet = wallets.find(
+            wallet => String(wallet.coin || '').toLowerCase() === 'btc'
+        );
+        const addressInput = document.getElementById('bitcoin-solo-address');
+        if (bitcoinWallet && document.activeElement !== addressInput) {
+            addressInput.value = bitcoinWallet.address || '';
+        }
+    }
+
+    async function setupBitcoinSolo(activate, btn) {
+        const address = document.getElementById('bitcoin-solo-address').value.trim();
+        const minerSelect = document.getElementById('bitcoin-solo-miner');
+        const minerId = minerSelect.value;
+        if (!address) {
+            logMessage('Enter the Bitcoin mainnet payout address first.', 'warning');
+            return;
+        }
+        if (activate && !minerId) {
+            logMessage('Pick a miner before switching to BTC.', 'warning');
+            return;
+        }
+        const minerText = activate
+            ? minerSelect.options[minerSelect.selectedIndex].textContent
+            : '';
+        const action = activate
+            ? `Save the BTC solo setup and switch ${minerText} now?`
+            : 'Save the BTC solo setup without changing any miner?';
+        const rebootWarning = activate
+            ? '\n\nThe miner will be reconfigured and REBOOT immediately.'
+            : '';
+        if (!confirm(
+            `${action}\n\nPayout address:\n${address}\n\n` +
+            'Preferred: Braiins Solo (0.5%)\nBackup: Solo CKPool (2%)' +
+            rebootWarning)) return;
+
+        const resultBox = document.getElementById('bitcoin-solo-result');
+        resultBox.style.display = '';
+        resultBox.classList.remove('text-green-400', 'text-red-400');
+        resultBox.classList.add('text-yellow-400');
+        resultBox.textContent = activate
+            ? 'Validating the address, saving BTC presets, and testing the preferred pool…'
+            : 'Validating the address and saving BTC solo presets…';
+        if (btn) btn.disabled = true;
+        try {
+            const setup = await apiCall('/api/bitcoin-solo/setup', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ address })
+            });
+            if (!activate) {
+                resultBox.classList.remove('text-yellow-400');
+                resultBox.classList.add('text-green-400');
+                resultBox.textContent = `✓ ${setup.message}`;
+                logMessage(setup.message, 'success');
+                await Promise.all([fetchPools(), fetchWallets()]);
+                return;
+            }
+            const switched = await apiCall('/api/pools/apply-coin', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ miner: minerId, coin: 'BTC' })
+            });
+            resultBox.classList.remove('text-yellow-400');
+            resultBox.classList.add('text-green-400');
+            resultBox.textContent = `✓ ${switched.message}`;
+            logMessage(switched.message, 'success');
+            await Promise.all([fetchPools(), fetchWallets()]);
+        } catch (error) {
+            resultBox.classList.remove('text-yellow-400');
+            resultBox.classList.add('text-red-400');
+            resultBox.textContent = `✗ ${error.message || error}`;
+        } finally {
+            if (btn) btn.disabled = false;
+        }
     }
 
     async function mineCoinNow(btn) {
@@ -751,7 +850,7 @@
         const byCoin = new Map();
         poolGroups.forEach((group, index) => {
             const coin = (group.coin || '').trim() || null;
-            const key = coin ? coin.toLowerCase() : ' none';
+            const key = coin ? coin.toLowerCase() : '__unlinked_pool_group__';
             if (!byCoin.has(key)) byCoin.set(key, { coin, entries: [] });
             byCoin.get(key).entries.push({ group, index });
         });

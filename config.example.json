@@ -156,6 +156,8 @@
     "recovery_recurrence_window_seconds": 86400,
     "recovery_escalation_containment_seconds": 21600,
     "recovery_environment_cooler_margin_c": 5.0,
+    "pool_groups": [],
+    "wallets": [],
     "miners": [
         {
             "nickname": "Gamma",

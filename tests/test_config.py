@@ -71,6 +71,81 @@ class HostValidationTests(unittest.TestCase):
         self.assertEqual(config.device_identity_slug("1cdbd455a8dc"), "1C-DB-D4-55-A8-DC")
 
 
+class BitcoinAddressValidationTests(unittest.TestCase):
+    def test_accepts_mainnet_base58_bech32_and_bech32m(self):
+        addresses = (
+            "1BoatSLRHtKNngkdXEeobR76b53LETtpyT",
+            "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy",
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0",
+        )
+        for address in addresses:
+            with self.subTest(address=address):
+                self.assertEqual(
+                    config.normalize_bitcoin_mainnet_address(address),
+                    address,
+                )
+        self.assertEqual(
+            config.normalize_bitcoin_mainnet_address(
+                "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4"
+            ),
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+        )
+
+    def test_rejects_bad_checksums_testnet_and_mixed_case(self):
+        invalid = (
+            "1BoatSLRHtKNngkdXEeobR76b53LETtpyU",
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5",
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            "bc1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4",
+            "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqh2y7hd",
+        )
+        for address in invalid:
+            with self.subTest(address=address), self.assertRaises(ValueError):
+                config.normalize_bitcoin_mainnet_address(address)
+
+    def test_btc_wallets_get_strict_validation_without_affecting_other_coins(self):
+        wallets = config.validate_wallets([
+            {"coin": "BCH2", "address": "project-specific-address"},
+            {
+                "coin": "BTC",
+                "address": "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4",
+            },
+        ])
+        self.assertEqual(wallets[1]["address"], "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+        with self.assertRaises(ValueError):
+            config.validate_wallets([{"coin": "BTC", "address": "bc1qexample"}])
+
+    def test_managed_solo_setup_is_idempotent_and_preserves_custom_entries(self):
+        current = config.get_default_config()
+        current["wallets"] = [{"coin": "BCH2", "address": "bch-address"}]
+        current["pool_groups"] = [{
+            "name": "Custom Pool",
+            "coin": "BCH2",
+            "fee_pct": 1.0,
+            "stratumURL": "custom.example.org",
+            "stratumPort": 3333,
+            "stratumUser": "custom-user",
+        }]
+        address = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+
+        wallets, groups = config.build_bitcoin_solo_setup(current, address)
+        updated = dict(current, wallets=wallets, pool_groups=groups)
+        wallets_again, groups_again = config.build_bitcoin_solo_setup(updated, address)
+
+        self.assertEqual(wallets, wallets_again)
+        self.assertEqual(groups, groups_again)
+        self.assertEqual({wallet["coin"] for wallet in wallets}, {"BCH2", "BTC"})
+        self.assertEqual(
+            {group["name"] for group in groups},
+            {"Custom Pool", *config.BITCOIN_SOLO_POOL_GROUP_NAMES},
+        )
+        braiins = next(group for group in groups if group["name"] == "Braiins Bitcoin Solo")
+        self.assertEqual(braiins["stratumURL"], "solo.stratum.braiins.com")
+        self.assertEqual(braiins["fallbackStratumPort"], 443)
+        self.assertEqual(braiins["stratumUser"], "{wallet}")
+
+
 class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
     def test_save_falls_back_for_single_file_bind_mount(self):
         updated = config.get_default_config()

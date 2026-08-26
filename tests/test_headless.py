@@ -674,7 +674,10 @@ class WalletAndCoinRouteTests(unittest.TestCase):
     def test_wallet_save_and_get_roundtrip(self):
         response = self.client.post("/api/wallets/save", json={"wallets": [
             {"coin": "BCH2", "address": "bitcoincashii:qrnew"},
-            {"coin": "BTC", "address": "bc1qexample"},
+            {
+                "coin": "BTC",
+                "address": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            },
         ]})
         self.assertEqual(response.status_code, 200)
         listed = self.client.get("/api/wallets").get_json()["wallets"]
@@ -757,6 +760,79 @@ class WalletAndCoinRouteTests(unittest.TestCase):
             json={"miner": "AA:AA:AA:AA:AA:AA", "coin": "BCH2"},
         )
         self.assertEqual(response.status_code, 404)
+
+    def test_bitcoin_solo_setup_is_idempotent_and_preserves_other_coins(self):
+        address = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+
+        first = self.client.post(
+            "/api/bitcoin-solo/setup", json={"address": address}
+        )
+        second = self.client.post(
+            "/api/bitcoin-solo/setup", json={"address": address}
+        )
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        saved = config.load_config()
+        self.assertEqual(
+            {wallet["coin"] for wallet in saved["wallets"]},
+            {"BCH2", "BTC"},
+        )
+        managed = [
+            group for group in saved["pool_groups"]
+            if group["name"] in config.BITCOIN_SOLO_POOL_GROUP_NAMES
+        ]
+        self.assertEqual(len(managed), 2)
+        self.assertEqual(
+            next(group for group in managed if group["name"] == "Braiins Bitcoin Solo")[
+                "fallbackStratumPort"
+            ],
+            443,
+        )
+        status = self.client.get("/api/bitcoin-solo").get_json()
+        self.assertTrue(status["configured"])
+        self.assertEqual(status["address"], address)
+
+    def test_bitcoin_solo_setup_rejects_invalid_address_without_mutating(self):
+        before = config.load_config()
+        response = self.client.post(
+            "/api/bitcoin-solo/setup", json={"address": "bc1qbad-checksum"}
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("checksum", response.get_json()["message"].lower())
+        self.assertEqual(config.load_config(), before)
+
+    @mock.patch("autotune.restart_bitaxe")
+    @mock.patch("autotune.apply_pool_settings")
+    @mock.patch("autotune.test_pool_connection")
+    def test_managed_bitcoin_setup_switches_to_braiins_with_resolved_address(
+        self, probe, apply_pool, restart
+    ):
+        address = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+        probe.return_value = {
+            "ok": True,
+            "host": "solo.stratum.braiins.com",
+            "port": 3333,
+            "message": "healthy",
+            "latency_ms": 25.0,
+        }
+        apply_pool.return_value = (True, "applied")
+        restart.return_value = "192.168.1.42 -> Restart initiated."
+        self.client.post("/api/bitcoin-solo/setup", json={"address": address})
+
+        response = self.client.post(
+            "/api/pools/apply-coin",
+            json={"miner": "1C:DB:D4:55:A8:DC", "coin": "BTC"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["applied_group"], "Braiins Bitcoin Solo")
+        applied = apply_pool.call_args[0][1]
+        self.assertEqual(applied["stratumURL"], "solo.stratum.braiins.com")
+        self.assertEqual(applied["stratumUser"], address)
+        self.assertEqual(applied["fallbackStratumUser"], address)
+        restart.assert_called_once_with("192.168.1.42")
 
 
 class PoolSelectionLatencyTests(unittest.TestCase):

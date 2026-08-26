@@ -24,8 +24,10 @@ from notifications import send_alert
 from autotune import stop_autotuning as stop_autotune_logic
 from environment import configure_weather, get_weather_status
 from config import (
-    WALLET_PLACEHOLDER,
+    BITCOIN_COIN,
+    BITCOIN_SOLO_POOL_GROUP_NAMES,
     add_miner,
+    build_bitcoin_solo_setup,
     resolve_pool_group_user,
     detect_miners,
     get_miners,
@@ -422,6 +424,81 @@ def save_wallets():
     _pool_health_wake.set()
     log_message(f"Saved {len(wallets)} wallet(s) to config.json", "success")
     return jsonify({"message": "Wallets saved.", "wallets": wallets})
+
+
+@app.route('/api/bitcoin-solo', methods=['GET'])
+def get_bitcoin_solo_setup():
+    """Return the first-class hosted Bitcoin solo-mining setup status."""
+    cfg = load_config()
+    wallet = next(
+        (
+            entry for entry in cfg.get('wallets', [])
+            if isinstance(entry, dict)
+            and str(entry.get('coin') or '').lower() == BITCOIN_COIN.lower()
+        ),
+        None,
+    )
+    managed_names = {name.lower() for name in BITCOIN_SOLO_POOL_GROUP_NAMES}
+    groups = [
+        group for group in cfg.get('pool_groups', [])
+        if isinstance(group, dict)
+        and str(group.get('name') or '').lower() in managed_names
+    ]
+    return jsonify({
+        "coin": BITCOIN_COIN,
+        "address": str((wallet or {}).get('address') or ''),
+        "configured": bool(wallet and len(groups) == len(managed_names)),
+        "pool_groups": groups,
+        "selection": (
+            "Braiins Solo (0.5%) is preferred; Solo CKPool (2%) is the "
+            "independent backup when Braiins is unavailable."
+        ),
+    })
+
+
+@app.route('/api/bitcoin-solo/setup', methods=['POST'])
+def setup_bitcoin_solo():
+    """Validate the payout address and idempotently install managed BTC presets."""
+    try:
+        payload = _json_object()
+        address = str(payload.get('address') or '').strip()
+        result = {}
+
+        def update(config):
+            wallets, pool_groups = build_bitcoin_solo_setup(config, address)
+            config['wallets'] = wallets
+            config['pool_groups'] = pool_groups
+            result['wallets'] = wallets
+            result['pool_groups'] = pool_groups
+
+        mutate_config(update)
+    except ValueError as exc:
+        return jsonify({"message": str(exc)}), 400
+
+    _pool_health_wake.set()
+    managed_names = {name.lower() for name in BITCOIN_SOLO_POOL_GROUP_NAMES}
+    managed_groups = [
+        group for group in result['pool_groups']
+        if str(group.get('name') or '').lower() in managed_names
+    ]
+    log_message(
+        "Bitcoin solo setup saved with a checksum-validated BTC address and "
+        f"{len(managed_groups)} managed pool group(s).",
+        "success",
+    )
+    return jsonify({
+        "message": (
+            "Bitcoin solo setup saved. Braiins Solo is preferred and Solo "
+            "CKPool is available as the independent backup. No miner was "
+            "reconfigured or rebooted."
+        ),
+        "coin": BITCOIN_COIN,
+        "address": next(
+            wallet['address'] for wallet in result['wallets']
+            if wallet['coin'].lower() == BITCOIN_COIN.lower()
+        ),
+        "pool_groups": managed_groups,
+    })
 
 
 @app.route('/api/pools/apply-coin', methods=['POST'])

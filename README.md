@@ -243,6 +243,40 @@ Start the controller and open the web interface before enabling automatic tuning
 The default example miner is disabled and uses placeholder identity and settings.
 Replace it with data from the actual device; never enable the placeholder.
 
+### Bitcoin solo mining
+
+The **Pools** tab has a first-class **Bitcoin Solo Setup** card. Paste a Bitcoin
+mainnet payout address and choose one of two actions:
+
+- **Save BTC Solo Setup** validates the address checksum and saves the wallet and
+  managed pool presets without touching a miner.
+- **Save & Switch Miner To BTC** performs the same validation and save, live-tests
+  eligible BTC Stratum endpoints, applies the lowest-fee healthy group, and reboots
+  the selected miner after an address-and-endpoint confirmation.
+
+BTC wallet entries accept checksummed mainnet Base58 (`1...`/`3...`), Bech32 v0
+(`bc1q...`), and Bech32m v1+ (`bc1p...`) addresses. Testnet addresses, mixed-case
+Bech32 strings, and invalid checksums are rejected before configuration is saved.
+The managed hosted-solo groups are:
+
+| Priority | Service | Primary | AxeOS fallback | Found-block fee |
+|---:|---|---|---|---:|
+| 1 | Braiins Bitcoin Solo | `solo.stratum.braiins.com:3333` | `solo.stratum.braiins.com:443` | 0.5% |
+| 2 | Solo CKPool Bitcoin | `stratum.ckpool.org:3333` | Mirrors the geographically routed primary | 2% |
+
+The Stratum username is the resolved BTC wallet address. No pool account is
+required. Braiins is selected first when healthy because pool groups are evaluated
+lowest-fee-first; CKPool remains an independent group for controller-level failover.
+Saving the setup is idempotent and preserves every non-BTC wallet and non-managed
+pool group. Personal addresses remain in ignored `config.json`, not in source or
+`config.example.json`.
+
+Solo mining is lottery mining: ordinary accepted shares provide feedback but no
+payout. Only a share meeting Bitcoin's current network difficulty finds a block.
+Always verify the full resolved payout address before approving a switch. When a
+local Bitcoin node and Stratum server are available, add them as another BTC pool
+group using the node's LAN hostname/IP and Stratum port; no code change is required.
+
 ## How to use it
 
 ### Understand the three modes
