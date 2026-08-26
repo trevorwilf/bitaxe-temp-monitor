@@ -36,12 +36,19 @@ class HeadlessApiTests(unittest.TestCase):
         current = config.get_default_config()
         current["miners"] = [configured_miner()]
         config.save_config(current)
+        self.original_startup_recovery_release_done = (
+            headless._startup_recovery_release_done
+        )
+        headless._startup_recovery_release_done = False
         headless.app.config.update(TESTING=True)
         self.client = headless.app.test_client()
 
     def tearDown(self):
         config.CONFIG_FILE = self.original_config_file
         config._last_good_config = self.original_last_good
+        headless._startup_recovery_release_done = (
+            self.original_startup_recovery_release_done
+        )
         self.temp_dir.cleanup()
 
     @mock.patch("headless.get_system_info")
@@ -103,6 +110,46 @@ class HeadlessApiTests(unittest.TestCase):
 
         start_workers.return_value = ("Autotuner is already running.", 400)
         self.assertTrue(headless.start_headless_autotune_once())
+
+    @mock.patch("headless.log_message")
+    @mock.patch("headless.release_automatic_recovery_holds_for_enabled_miners")
+    def test_startup_recovery_lockout_release_runs_once_before_workers(
+        self, release_holds, log_message
+    ):
+        cfg = {
+            "headless_autostart_autotune": True,
+            "headless_clear_recovery_lockout_on_startup": True,
+        }
+        release_holds.return_value = [{
+            "released": True,
+            "miner": "Gamma",
+            "reason": "restart budget exhausted",
+            "effective_safe_frequency_mhz": 525,
+            "effective_safe_voltage_mv": 1175,
+        }]
+
+        first = headless.release_startup_recovery_lockouts_once(cfg)
+        second = headless.release_startup_recovery_lockouts_once(cfg)
+
+        self.assertEqual(len(first), 1)
+        self.assertEqual(second, [])
+        release_holds.assert_called_once_with(cfg)
+        self.assertTrue(
+            any(
+                "retrying from 525MHz/1175mV" in call.args[0]
+                for call in log_message.call_args_list
+            )
+        )
+
+    @mock.patch("headless.release_automatic_recovery_holds_for_enabled_miners")
+    def test_startup_recovery_release_is_opt_in(self, release_holds):
+        result = headless.release_startup_recovery_lockouts_once({
+            "headless_autostart_autotune": True,
+            "headless_clear_recovery_lockout_on_startup": False,
+        })
+
+        self.assertEqual(result, [])
+        release_holds.assert_not_called()
 
     @mock.patch("headless.get_hypertune_status")
     @mock.patch("headless.is_autotuning_active", return_value=True)

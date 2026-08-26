@@ -353,8 +353,18 @@ First complete Observe and Commission manually and verify that Active behaves
 correctly. Then enable:
 
 ```json
-"headless_autostart_autotune": true
+"headless_autostart_autotune": true,
+"headless_clear_recovery_lockout_on_startup": true
 ```
+
+The second option gives each newly launched headless controller one guarded retry
+after an automatic recovery/restart budget entered safe hold. It clears the
+automatic lockout and retry counters before workers start, but deliberately keeps
+the failed-profile quarantine, cooldown, crash timestamp, and learned alternate
+voltage requirements. The worker therefore retries from the constrained effective
+safe point and must still pass the startup soak and recovery gates before climbing.
+Explicit firmware, hardware, power-fault, and other manual holds are never released
+by a process restart.
 
 Install the current-user scheduled task with the same virtual-environment Python
 used during testing:
@@ -364,12 +374,30 @@ used during testing:
   -PythonExe "$PWD\.venv\Scripts\python.exe"
 ```
 
-The task starts at logon, uses the repository as its working directory, prevents
-duplicate instances, and keeps `run-headless.ps1` alive as a watchdog. A repeating
-one-minute trigger recreates a missing watchdog; the watchdog checks controller
-health before starting anything and waits if another healthy controller already
-owns the endpoint. The headless supervisor also relaunches enabled miner workers if
-they unexpectedly stop.
+That mode starts at logon. For an always-on controller that must recover after
+Windows boots without waiting for an interactive sign-in, run an elevated
+PowerShell and install the task under the local SYSTEM service account:
+
+```powershell
+.\scripts\install-windows-task.ps1 `
+  -PythonExe "$PWD\.venv\Scripts\python.exe" `
+  -RunAtStartupAsSystem
+```
+
+SYSTEM mode is appropriate only when the repository, Python interpreter, and log
+directory are on local, unencrypted paths that SYSTEM can access. It does not make
+a powered-off computer turn itself on: configure the controller machine's BIOS/UEFI
+to restore power after an AC outage, and ensure Windows can boot normally.
+
+Both modes use the repository as the working directory, prevent duplicate
+instances, and keep `run-headless.ps1` alive as a watchdog. A repeating one-minute
+trigger recreates a missing watchdog; the watchdog checks controller health before
+starting anything and waits if another healthy controller already owns the
+endpoint. The headless supervisor also relaunches enabled miner workers if they
+unexpectedly stop. Windows supports distinct startup and logon task triggers, and
+service-account principals can run without an interactive user session; see the
+[Microsoft task-trigger documentation](https://learn.microsoft.com/powershell/module/scheduledtasks/new-scheduledtasktrigger)
+and [task-principal documentation](https://learn.microsoft.com/powershell/module/scheduledtasks/new-scheduledtaskprincipal).
 
 The task does not bypass Commission, firmware capability, recovery, hard-safety, or
 setting-verification gates.

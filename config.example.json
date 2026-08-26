@@ -8,6 +8,7 @@
     "autotune_settle_time": 30,
     "hypertune_enabled": true,
     "headless_autostart_autotune": false,
+    "headless_clear_recovery_lockout_on_startup": false,
     "hypertune_mode": "observe",
     "hypertune_efficiency_enabled": true,
     "hypertune_cooling_profile": "default",

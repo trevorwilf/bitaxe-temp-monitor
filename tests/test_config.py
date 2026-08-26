@@ -168,6 +168,7 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
         self.assertTrue(loaded["recovery_safe_start_enabled"])
         self.assertTrue(loaded["hypertune_enabled"])
         self.assertFalse(loaded["headless_autostart_autotune"])
+        self.assertFalse(loaded["headless_clear_recovery_lockout_on_startup"])
         self.assertEqual(loaded["hypertune_mode"], "observe")
         self.assertTrue(loaded["hypertune_structured_logging_enabled"])
         self.assertTrue(loaded["hypertune_efficiency_enabled"])
@@ -366,6 +367,7 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
         validated = config.validate_global_settings({
             "hypertune_enabled": True,
             "headless_autostart_autotune": True,
+            "headless_clear_recovery_lockout_on_startup": True,
             "hypertune_mode": "commission",
             "hypertune_efficiency_enabled": True,
             "hypertune_cooling_profile": "dual-fan summer",
@@ -413,6 +415,9 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
         })
         self.assertEqual(validated["hypertune_cooling_profile"], "dual-fan summer")
         self.assertTrue(validated["headless_autostart_autotune"])
+        self.assertTrue(
+            validated["headless_clear_recovery_lockout_on_startup"]
+        )
         self.assertEqual(validated["hypertune_challenger_confirmations"], 2)
         self.assertEqual(validated["hypertune_mode"], "commission")
         self.assertEqual(validated["hypertune_timing_max_voltage_boost_mv"], 25)

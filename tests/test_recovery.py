@@ -513,10 +513,11 @@ class RecoveryStateTests(unittest.TestCase):
 
     def test_safe_hold_survives_process_restart(self):
         tracker = self.tracker()
-        tracker.mark_failed("manual review required", healthy_info(), now=self.now)
+        tracker.mark_manual_hold("manual review required", healthy_info(), now=self.now)
         restored = self.tracker()
         self.assertTrue(restored.hold)
         self.assertIn("manual review", restored.hold_reason)
+        self.assertFalse(restored.startup_release_allowed)
 
         # Safe hold is an explicit lockout, not an ordinary quarantine expiry.
         much_later = RecoveryTracker(
@@ -530,6 +531,74 @@ class RecoveryStateTests(unittest.TestCase):
         )
         self.assertTrue(much_later.hold)
 
+    def test_controller_start_releases_automatic_hold_but_preserves_constraints(self):
+        tracker = self.tracker()
+        tracker.record_crash(
+            CrashSignal("regulator_off", "safe recovery pair collapsed"),
+            525,
+            1150,
+            healthy_info(hashRate=0, coreVoltageActual=25),
+            now=self.now,
+        )
+        tracker.record_restart(self.now)
+        tracker.mark_failed(
+            "restart budget exhausted (2 restart(s) per 3600s)",
+            healthy_info(),
+            now=self.now,
+        )
+        previous_cooldown = tracker.cooldown_until
+        previous_last_crash = tracker.last_crash_at
+
+        restored = self.tracker()
+        self.assertTrue(restored.startup_release_allowed)
+        self.assertTrue(
+            restored.release_automatic_startup_hold(now=self.now + 1)
+        )
+
+        self.assertFalse(restored.hold)
+        self.assertFalse(restored.startup_release_allowed)
+        self.assertEqual(restored.crash_count, 0)
+        self.assertEqual(restored.crash_budget_reset_at, self.now + 1)
+        self.assertEqual(list(restored.restart_timestamps), [])
+        self.assertEqual(restored.cooldown_until, previous_cooldown)
+        self.assertEqual(restored.last_crash_at, previous_last_crash)
+        self.assertEqual(len(restored.failed_profiles), 1)
+        self.assertEqual(restored.effective_safe_point(self.now + 1), (525, 1175))
+        self.assertEqual(restored.runtime_max_frequency, 525)
+
+        persisted = self.tracker()
+        self.assertFalse(persisted.hold)
+        self.assertEqual(persisted.crash_count, 0)
+        self.assertEqual(persisted.crash_budget_reset_at, self.now + 1)
+        self.assertEqual(len(persisted.failed_profiles), 1)
+        self.assertEqual(persisted.effective_safe_point(self.now + 1), (525, 1175))
+
+        persisted.record_crash(
+            CrashSignal("zero_hash", "new post-restart failure"),
+            525,
+            1175,
+            healthy_info(hashRate=0),
+            now=self.now + 2,
+        )
+        self.assertEqual(persisted.crash_count, 1)
+        reloaded_after_new_crash = self.tracker()
+        self.assertEqual(reloaded_after_new_crash.crash_count, 1)
+
+    def test_controller_start_does_not_release_manual_hardware_hold(self):
+        tracker = self.tracker()
+        tracker.mark_manual_hold(
+            "firmware hardware fault requires review",
+            healthy_info(),
+            now=self.now,
+        )
+
+        restored = self.tracker()
+        self.assertFalse(
+            restored.release_automatic_startup_hold(now=self.now + 1)
+        )
+        self.assertTrue(restored.hold)
+        self.assertFalse(restored.startup_release_allowed)
+
     def test_explicit_clear_resets_hold_cap_and_budgets(self):
         tracker = self.tracker()
         tracker.record_crash(
@@ -540,7 +609,7 @@ class RecoveryStateTests(unittest.TestCase):
             now=self.now,
         )
         tracker.record_restart(self.now)
-        tracker.mark_failed("manual review required", healthy_info(), now=self.now)
+        tracker.mark_manual_hold("manual review required", healthy_info(), now=self.now)
 
         tracker.clear(now=self.now + 1)
 
@@ -710,6 +779,41 @@ class AdaptiveRecoveryPolicyTests(unittest.TestCase):
         self.assertEqual(failed_pair.required_min_voltage_mv, 1225)
         self.assertTrue(alternate_pair.allowed)
 
+    def test_safe_hold_uses_adaptive_alternate_when_default_pair_failed(self):
+        tracker = self.tracker()
+        tracker.record_crash(
+            CrashSignal("regulator_off", "safe-pair vcore collapsed"),
+            525,
+            1150,
+            {},
+            now=self.now,
+        )
+        tracker.mark_failed("automatic restart budget exhausted", {}, now=self.now)
+
+        self.assertEqual(
+            tracker.effective_safe_point(self.now + 1),
+            (525, 1175),
+        )
+        configured_pair = tracker.authorize_candidate(
+            525,
+            1150,
+            source="startup_recovery_profile",
+            now=self.now + 1,
+        )
+        alternate_pair = tracker.authorize_candidate(
+            525,
+            1175,
+            source="startup_recovery_profile",
+            now=self.now + 1,
+        )
+
+        self.assertFalse(configured_pair.allowed)
+        self.assertEqual(configured_pair.required_min_voltage_mv, 1175)
+        self.assertTrue(alternate_pair.allowed)
+        snapshot = tracker.status_snapshot(self.now + 1)
+        self.assertEqual(snapshot["configured_safe_voltage_mv"], 1150)
+        self.assertEqual(snapshot["effective_safe_voltage_mv"], 1175)
+
     def test_cooler_weather_requires_twice_as_many_probation_windows(self):
         tracker = self.tracker()
         tracker.record_crash(
@@ -813,6 +917,70 @@ class RecoveryOrchestrationTests(unittest.TestCase):
         with autotune._planned_restart_lock:
             autotune._planned_restart_deadlines.clear()
 
+    def test_headless_startup_helper_releases_hold_using_persisted_safe_pair(self):
+        miner = {
+            "nickname": "Gamma",
+            "type": "bitaxe-BM1370-601",
+            "ip": "192.168.1.10",
+            "mac": "AA:BB:CC:DD:EE:FF",
+            "min_freq": 1000,
+            "max_freq": 1200,
+            "min_volt": 1175,
+            "max_volt": 1340,
+            "recovery_freq": "",
+            "recovery_volt": "",
+            "enabled": True,
+        }
+        runtime_config = {
+            "miners": [miner],
+            "logs_dir": self.temp_dir.name,
+            "crash_recovery_enabled": True,
+            "recovery_policy_mode": "adaptive",
+            "recovery_cooldown_seconds": 60,
+            "recovery_quarantine_seconds": 600,
+            "recovery_regulator_alternate_voltage_delta_mv": 25,
+        }
+        state_path, event_path = recovery_paths(
+            self.temp_dir.name,
+            miner["nickname"],
+            miner["mac"],
+        )
+        seeded = RecoveryTracker(
+            RecoveryPolicy.from_config(runtime_config),
+            configured_max_frequency=miner["max_freq"],
+            safe_frequency=525,
+            safe_voltage=1150,
+            state_path=state_path,
+            event_path=event_path,
+        )
+        seeded.record_crash(
+            CrashSignal("regulator_off", "safe pair collapsed"),
+            525,
+            1150,
+            healthy_info(hashRate=0, coreVoltageActual=25),
+        )
+        seeded.mark_failed("restart budget exhausted (2 restart(s) per 3600s)")
+
+        results = autotune.release_automatic_recovery_holds_for_enabled_miners(
+            runtime_config
+        )
+
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0]["released"])
+        self.assertEqual(results[0]["effective_safe_frequency_mhz"], 525)
+        self.assertEqual(results[0]["effective_safe_voltage_mv"], 1175)
+        restored = RecoveryTracker(
+            RecoveryPolicy.from_config(runtime_config),
+            configured_max_frequency=miner["max_freq"],
+            safe_frequency=525,
+            safe_voltage=1150,
+            state_path=state_path,
+            event_path=event_path,
+        )
+        self.assertFalse(restored.hold)
+        self.assertEqual(restored.effective_safe_point(), (525, 1175))
+        self.assertEqual(len(restored.failed_profiles), 1)
+
     @mock.patch("autotune.get_system_info")
     @mock.patch("autotune.get_asic_info")
     @mock.patch("autotune.apply_system_settings")
@@ -884,6 +1052,129 @@ class RecoveryOrchestrationTests(unittest.TestCase):
         apply_settings.assert_not_called()
         self.assertTrue(
             any("Active mode start blocked" in message for message, _level in messages)
+        )
+
+    @mock.patch("autotune.get_system_info")
+    @mock.patch("autotune.get_asic_info")
+    @mock.patch("autotune.apply_system_settings")
+    def test_active_start_uses_alternate_safe_voltage_after_safe_pair_collapse(
+        self, apply_settings, get_asic, get_info
+    ):
+        class StopAfterWait:
+            def __init__(self):
+                self.stopped = False
+
+            def is_set(self):
+                return self.stopped
+
+            def wait(self, _seconds):
+                self.stopped = True
+                return True
+
+        miner = {
+            "nickname": "Gamma",
+            "type": "bitaxe-BM1370-601",
+            "ip": "192.168.1.10",
+            "mac": "AA:BB:CC:DD:EE:FF",
+            "min_freq": 1000,
+            "max_freq": 1200,
+            "start_freq": 1070,
+            "min_volt": 1175,
+            "max_volt": 1340,
+            "start_volt": 1300,
+            "max_temp": 70,
+            "max_watts": 50,
+            "max_vr_temp": 90,
+            "max_error_pct": 1.25,
+            "target_hashrate": 2400,
+            "recovery_freq": 525,
+            "recovery_volt": 1150,
+            "enabled": True,
+        }
+        runtime_config = {
+            "miners": [miner],
+            "logs_dir": self.temp_dir.name,
+            "hypertune_mode": "active",
+            "hypertune_enabled": True,
+            "hypertune_require_commission_for_active": False,
+            "hypertune_structured_logging_enabled": False,
+            "crash_recovery_enabled": True,
+            "recovery_safe_start_enabled": True,
+            "recovery_startup_soak_seconds": 0,
+            "recovery_cooldown_seconds": 0,
+            "recovery_quarantine_seconds": 600,
+            "recovery_policy_mode": "adaptive",
+            "recovery_regulator_alternate_voltage_delta_mv": 25,
+            "enforce_safe_pairing": False,
+            "flatline_detection_enabled": False,
+            "weather_tracking_enabled": False,
+            "refresh_interval": 5,
+            "autotune_settle_time": 0,
+            "voltage_step": 5,
+            "frequency_step": 5,
+            "temp_tolerance": 2,
+        }
+        state_path, event_path = recovery_paths(
+            self.temp_dir.name,
+            miner["nickname"],
+            miner["mac"],
+        )
+        seeded_tracker = RecoveryTracker(
+            RecoveryPolicy.from_config(runtime_config),
+            configured_max_frequency=miner["max_freq"],
+            safe_frequency=miner["recovery_freq"],
+            safe_voltage=miner["recovery_volt"],
+            state_path=state_path,
+            event_path=event_path,
+        )
+        seeded_tracker.record_crash(
+            CrashSignal("regulator_off", "safe recovery pair collapsed"),
+            failed_frequency=525,
+            failed_voltage=1150,
+            telemetry=healthy_info(hashRate=0, coreVoltageActual=25),
+        )
+        seeded_tracker.mark_failed("automatic restart budget exhausted", {})
+
+        get_asic.return_value = {
+            "defaultFrequency": 525,
+            "defaultVoltage": 1150,
+        }
+        get_info.return_value = healthy_info()
+        apply_settings.return_value = (True, "safe applied")
+        messages = []
+
+        with mock.patch("autotune.load_config", return_value=runtime_config):
+            autotune.monitor_and_adjust(
+                miner["ip"],
+                miner["type"],
+                5,
+                lambda message, level: messages.append((message, level)),
+                miner["min_freq"],
+                miner["max_freq"],
+                miner["min_volt"],
+                miner["max_volt"],
+                miner["max_temp"],
+                miner["max_watts"],
+                miner["start_freq"],
+                miner["start_volt"],
+                miner["max_vr_temp"],
+                miner["mac"],
+                miner["nickname"],
+                StopAfterWait(),
+            )
+
+        apply_settings.assert_called_once_with(miner["ip"], 1175, 525)
+        self.assertTrue(
+            any(
+                "Adaptive recovery changed the startup profile" in message
+                for message, _level in messages
+            )
+        )
+        self.assertFalse(
+            any(
+                "Initial settings could not be applied" in message
+                for message, _level in messages
+            )
         )
 
     @mock.patch("autotune.get_system_info")

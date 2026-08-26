@@ -4,6 +4,7 @@ param(
     [string]$PythonExe = "",
     [ValidateRange(1, 60)]
     [int]$RecoveryPollMinutes = 1,
+    [switch]$RunAtStartupAsSystem,
     [switch]$DoNotStart
 )
 
@@ -33,7 +34,6 @@ $action = New-ScheduledTaskAction `
     -Execute $powerShellExe `
     -Argument $actionArguments `
     -WorkingDirectory $repoRoot
-$logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $identity
 # RestartOnFailure is not invoked when Windows classifies a termination as an
 # operator stop (for example STATUS_CONTROL_C_EXIT). This indefinite trigger is
 # the outermost watchdog. IgnoreNew makes every tick a no-op while the long-lived
@@ -42,10 +42,27 @@ $recoveryTrigger = New-ScheduledTaskTrigger `
     -Once `
     -At (Get-Date).AddMinutes($RecoveryPollMinutes) `
     -RepetitionInterval (New-TimeSpan -Minutes $RecoveryPollMinutes)
-$principal = New-ScheduledTaskPrincipal `
-    -UserId $identity `
-    -LogonType Interactive `
-    -RunLevel Limited
+if ($RunAtStartupAsSystem) {
+    $startupTrigger = New-ScheduledTaskTrigger -AtStartup
+    $triggers = @($startupTrigger, $recoveryTrigger)
+    $principal = New-ScheduledTaskPrincipal `
+        -UserId "SYSTEM" `
+        -LogonType ServiceAccount `
+        -RunLevel Highest
+    $launchDescription = (
+        "at Windows startup under the local SYSTEM service account, without " +
+        "requiring an interactive sign-in"
+    )
+}
+else {
+    $logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $identity
+    $triggers = @($logonTrigger, $recoveryTrigger)
+    $principal = New-ScheduledTaskPrincipal `
+        -UserId $identity `
+        -LogonType Interactive `
+        -RunLevel Limited
+    $launchDescription = "at logon for $identity"
+}
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
@@ -57,11 +74,11 @@ $settings = New-ScheduledTaskSettingsSet `
 
 $task = New-ScheduledTask `
     -Action $action `
-    -Trigger @($logonTrigger, $recoveryTrigger) `
+    -Trigger $triggers `
     -Principal $principal `
     -Settings $settings `
     -Description (
-        "Runs the Bitaxe headless controller at logon, restarts it after " +
+        "Runs the Bitaxe headless controller $launchDescription, restarts it after " +
         "unexpected exits, and recovers an externally stopped watchdog. " +
         "Miner autostart remains controlled by config.json."
     )
@@ -75,6 +92,12 @@ if (-not $DoNotStart) {
 Write-Output "Installed scheduled task '$TaskName' for $identity."
 Write-Output "Controller: $repoRoot"
 Write-Output "Python: $PythonExe"
+if ($RunAtStartupAsSystem) {
+    Write-Output "Launch mode: Windows startup as SYSTEM (no interactive sign-in required)."
+}
+else {
+    Write-Output "Launch mode: user logon for $identity."
+}
 if ($DoNotStart) {
     Write-Output "The task is installed but was not started."
 }

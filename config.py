@@ -628,6 +628,11 @@ def get_default_config():
         # its controller process starts. Keep the library default off so opening
         # the web UI alone never begins writing settings unexpectedly.
         "headless_autostart_autotune": False,
+        # A fresh headless controller may release recovery holds created by
+        # exhausted automatic retry/crash budgets before starting workers. The
+        # failed-profile constraints and cooldown remain authoritative; explicit
+        # hardware/manual holds still require operator review.
+        "headless_clear_recovery_lockout_on_startup": False,
         # New installations begin with passive evidence collection. Commission
         # performs bounded lower-frequency reversibility checks; active enables
         # full maximum-TH and efficiency exploration.
@@ -1014,6 +1019,7 @@ _BOOLEAN_SETTINGS = {
     "alerts_enabled",
     "hypertune_enabled",
     "headless_autostart_autotune",
+    "headless_clear_recovery_lockout_on_startup",
     "hypertune_efficiency_enabled",
     "hypertune_maximum_soak_enabled",
     "hypertune_maximum_soak_require_restart_qualification",

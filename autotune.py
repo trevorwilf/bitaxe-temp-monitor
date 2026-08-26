@@ -347,6 +347,120 @@ def clear_recovery_state(bitaxe_ip):
         raise OSError("Recovery state could not be persisted; lockout was not cleared on disk.")
     return f"{host} -> Recovery lockout, cooldown, and failed-profile quarantine cleared."
 
+
+def release_automatic_recovery_holds_for_enabled_miners(current_config=None):
+    """Release retryable persisted holds before headless workers are created.
+
+    Unlike the operator-facing full clear, this preserves cooldowns, crash
+    attribution, and adaptive failed-profile constraints. The next worker can
+    therefore retry from the learned effective safe point instead of forgetting
+    the electrical evidence that caused the lockout.
+    """
+    current_config = current_config or load_config()
+    logs_dir = current_config.get("logs_dir", DEFAULT_LOGS_DIR) or DEFAULT_LOGS_DIR
+    results = []
+
+    for miner in current_config.get("miners", []):
+        if not isinstance(miner, dict) or not miner.get("enabled"):
+            continue
+        try:
+            device_id = canonical_device_id(miner.get("mac"), required=True)
+        except ValueError as exc:
+            results.append({
+                "released": False,
+                "reason": str(exc),
+                "miner": miner.get("nickname") or miner.get("ip") or "miner",
+            })
+            continue
+
+        with _active_recovery_tracker_lock:
+            active_tracker = _active_recovery_trackers.get(device_id)
+        if active_tracker is not None:
+            results.append({
+                "released": False,
+                "reason": "a tuning worker is already active",
+                "miner": miner.get("nickname") or miner.get("ip") or device_id,
+            })
+            continue
+
+        state_path, event_path = recovery_paths(
+            logs_dir,
+            miner.get("nickname") or "miner",
+            _normalize_mac(miner.get("mac")),
+        )
+        persisted_safe_frequency = None
+        persisted_safe_voltage = None
+        try:
+            with open(state_path, "r", encoding="utf-8") as handle:
+                persisted_state = json.load(handle)
+            if isinstance(persisted_state, dict):
+                persisted_safe_frequency = _coerce_int(
+                    persisted_state.get("safe_frequency_mhz")
+                )
+                persisted_safe_voltage = _coerce_int(
+                    persisted_state.get("safe_voltage_mv")
+                )
+        except (OSError, TypeError, ValueError):
+            pass
+
+        safe_frequency = (
+            _coerce_int(miner.get("recovery_freq"))
+            or persisted_safe_frequency
+            or _coerce_int(miner.get("min_freq"))
+            or 1
+        )
+        safe_voltage = (
+            _coerce_int(miner.get("recovery_volt"))
+            or persisted_safe_voltage
+            or _coerce_int(miner.get("min_volt"))
+            or 1
+        )
+        tracker = RecoveryTracker(
+            RecoveryPolicy.from_config(
+                effective_config_for_miner(current_config, miner)
+            ),
+            configured_max_frequency=(
+                _coerce_int(miner.get("max_freq")) or safe_frequency
+            ),
+            safe_frequency=safe_frequency,
+            safe_voltage=safe_voltage,
+            state_path=state_path,
+            event_path=event_path,
+        )
+        if not tracker.hold:
+            continue
+
+        previous_reason = tracker.hold_reason
+        effective_frequency, effective_voltage = tracker.effective_safe_point()
+        if not tracker.startup_release_allowed:
+            results.append({
+                "released": False,
+                "reason": (
+                    "manual/hardware recovery hold requires operator review: "
+                    f"{previous_reason}"
+                ),
+                "miner": miner.get("nickname") or miner.get("ip") or device_id,
+                "device_id": device_id,
+            })
+            continue
+
+        released = tracker.release_automatic_startup_hold()
+        results.append({
+            "released": released,
+            "reason": (
+                previous_reason
+                if released
+                else "the released recovery state could not be persisted"
+            ),
+            "miner": miner.get("nickname") or miner.get("ip") or device_id,
+            "device_id": device_id,
+            "effective_safe_frequency_mhz": effective_frequency,
+            "effective_safe_voltage_mv": effective_voltage,
+            "preserved_constraint_count": len(tracker.failed_profiles),
+            "runtime_max_frequency_mhz": tracker.runtime_max_frequency,
+        })
+    return results
+
 # ---- CSV metrics logging (observation-window averages) ----
 # Per-miner CSV file: logs/autotune_metrics-{name}-{mac}.csv (MAC sanitized for Windows)
 CSV_FIELDS = [
@@ -1959,17 +2073,18 @@ def _perform_crash_recovery(
         )
 
     def apply_safe(reason):
+        safe_frequency, safe_voltage = tracker.effective_safe_point()
         if apply_callback:
             return apply_callback(
-                tracker.safe_voltage,
-                tracker.safe_frequency,
+                safe_voltage,
+                safe_frequency,
                 "crash_recovery",
                 reason,
             )
         return apply_system_settings(
             bitaxe_ip,
-            tracker.safe_voltage,
-            tracker.safe_frequency,
+            safe_voltage,
+            safe_frequency,
         )
 
     if signal.manual_hold:
@@ -1978,8 +2093,7 @@ def _perform_crash_recovery(
         tracker.mark_manual_hold(signal.message, telemetry)
         return False, telemetry, signal.message
 
-    safe_freq = tracker.safe_frequency
-    safe_volt = tracker.safe_voltage
+    safe_freq, safe_volt = tracker.effective_safe_point()
     last_info = telemetry
     last_reason = "recovery was not attempted"
 
@@ -2929,6 +3043,26 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         state_path=state_path,
         event_path=event_path,
     )
+    configured_recovery_point = (recovery_frequency, recovery_voltage)
+    recovery_frequency, recovery_voltage = recovery_tracker.effective_safe_point()
+    if recovery_voltage > max_volt:
+        log_callback(
+            f"{bitaxe_ip} -> Active recovery constraints require "
+            f"{recovery_frequency}MHz/{recovery_voltage}mV, which exceeds the "
+            f"configured {max_volt}mV maximum. Tuner start cancelled; review the "
+            "persisted recovery incidents and voltage limit.",
+            "error",
+        )
+        _unregister_worker(stop_event)
+        return
+    if configured_recovery_point != (recovery_frequency, recovery_voltage):
+        log_callback(
+            f"{bitaxe_ip} -> Adaptive recovery changed the startup profile from "
+            f"{configured_recovery_point[0]}MHz/{configured_recovery_point[1]}mV "
+            f"to {recovery_frequency}MHz/{recovery_voltage}mV because the original "
+            "electrical pairing is quarantined.",
+            "warning",
+        )
     hardened_registry = HardenedProfileRegistry(
         _hardened_profile_state_path(
             bitaxe_name or configured_miner.get("nickname") or "miner",

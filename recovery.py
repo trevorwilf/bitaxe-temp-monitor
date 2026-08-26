@@ -384,6 +384,7 @@ class RecoveryTracker:
         self.runtime_max_frequency = int(configured_max_frequency)
         self.cooldown_until = 0.0
         self.crash_count = 0
+        self.crash_budget_reset_at = 0.0
         # Durable authorization boundary: unlike the rolling quarantine list,
         # this timestamp is retained after a failed profile expires.  Active
         # mode uses it to reject any commissioning receipt issued before the
@@ -408,6 +409,10 @@ class RecoveryTracker:
         self.last_reset_reason = None
         self.hold = False
         self.hold_reason = ""
+        # Automatic recovery exhaustion may be retried once by a freshly
+        # launched controller. Explicit hardware/manual holds must never gain
+        # that authorization merely because the process restarted.
+        self.startup_release_allowed = False
         self._load(now=time.time() if now is None else now)
 
     @property
@@ -422,6 +427,17 @@ class RecoveryTracker:
     def can_optimize(self, now: float | None = None) -> bool:
         now = time.time() if now is None else now
         return not self.hold and now >= self.cooldown_until
+
+    def _active_crash_budget_count(self, now: float) -> int:
+        profiles = self._active_profiles(now)
+        if self.crash_budget_reset_at <= 0:
+            return len(profiles)
+        return sum(
+            1
+            for profile in profiles
+            if float(profile.get("timestamp", 0) or 0)
+            > self.crash_budget_reset_at
+        )
 
     def update_policy(self, policy: RecoveryPolicy) -> None:
         if policy == self.policy:
@@ -638,6 +654,42 @@ class RecoveryTracker:
             active_cap = min(active_cap, self._adaptive_profile_cap(profile, now))
         return max(self.safe_frequency, active_cap)
 
+    def effective_safe_point(self, now: float | None = None) -> tuple[int, int]:
+        """Return the recovery pair after applying active electrical constraints.
+
+        The firmware/default recovery pair is normally authoritative. A regulator
+        collapse *at that pair*, however, creates an adaptive constraint requiring
+        a higher-voltage retry near the failed frequency. Returning the unchanged
+        default in that situation makes startup deny its own recovery write and can
+        leave an unattended worker in a permanent restart loop.
+
+        Keep the configured safe pair immutable and derive the effective pair from
+        the currently active constraints. This lets expiry or an explicit recovery
+        reset restore the original default without rewriting device configuration.
+        """
+        now = time.time() if now is None else float(now)
+        voltage = self.safe_voltage
+        if self.policy.policy_mode != "adaptive":
+            return self.safe_frequency, voltage
+
+        for profile in self._active_profiles(now):
+            if profile.get("legacy"):
+                continue
+            failed_frequency = int(
+                round(_number(profile.get("frequency_mhz")) or self.safe_frequency)
+            )
+            failed_voltage = int(
+                round(_number(profile.get("voltage_mv")) or self.safe_voltage)
+            )
+            radius = int(profile.get("profile_radius_mhz") or 0)
+            voltage_delta = int(profile.get("required_voltage_delta_mv") or 0)
+            if (
+                voltage_delta > 0
+                and abs(self.safe_frequency - failed_frequency) <= radius
+            ):
+                voltage = max(voltage, failed_voltage + voltage_delta)
+        return self.safe_frequency, voltage
+
     def _failure_policy(self, reason: str) -> dict:
         reason = str(reason or "unknown")
         if reason == "regulator_off":
@@ -715,14 +767,22 @@ class RecoveryTracker:
                 self.policy.policy_mode,
                 self.runtime_max_frequency,
             )
+        effective_safe_frequency, effective_safe_voltage = self.effective_safe_point(now)
         if self.hold and (
-            frequency != self.safe_frequency or voltage != self.safe_voltage
+            frequency != effective_safe_frequency
+            or voltage != effective_safe_voltage
         ):
             return CandidateAuthorization(
                 False,
-                self.hold_reason or "recovery safe hold permits only the safe profile",
+                (
+                    f"{self.hold_reason}; recovery safe hold permits only "
+                    f"{effective_safe_frequency}MHz/{effective_safe_voltage}mV"
+                    if self.hold_reason
+                    else "recovery safe hold permits only the effective safe profile"
+                ),
                 self.policy.policy_mode,
-                self.safe_frequency,
+                effective_safe_frequency,
+                effective_safe_voltage,
             )
         # Frequency-first safety derating must always remain possible. A lower
         # voltage at the same frequency still changes the electrical pairing and
@@ -922,6 +982,7 @@ class RecoveryTracker:
 
     def status_snapshot(self, now: float | None = None) -> dict:
         now = time.time() if now is None else float(now)
+        effective_safe_frequency, effective_safe_voltage = self.effective_safe_point(now)
         profiles = []
         for profile in self._active_profiles(now):
             profiles.append(
@@ -950,10 +1011,16 @@ class RecoveryTracker:
             "policy_mode": self.policy.policy_mode,
             "hold": self.hold,
             "hold_reason": self.hold_reason,
+            "startup_release_allowed": self.startup_release_allowed,
             "runtime_max_frequency_mhz": self.runtime_max_frequency,
             "configured_max_frequency_mhz": self.configured_max_frequency,
+            "configured_safe_frequency_mhz": self.safe_frequency,
+            "configured_safe_voltage_mv": self.safe_voltage,
+            "effective_safe_frequency_mhz": effective_safe_frequency,
+            "effective_safe_voltage_mv": effective_safe_voltage,
             "cooldown_until_epoch": self.cooldown_until,
             "crash_count": self.crash_count,
+            "crash_budget_reset_at_epoch": self.crash_budget_reset_at,
             "last_crash_at_epoch": self.last_crash_at,
             "constraints": profiles,
         }
@@ -989,7 +1056,7 @@ class RecoveryTracker:
                         ),
                     },
                 )
-        self.crash_count = len(self.failed_profiles)
+        self.crash_count = self._active_crash_budget_count(now)
         self.runtime_max_frequency = self._recompute_runtime_cap(now)
         changed = (
             len(self.failed_profiles) != previous_profiles
@@ -1317,6 +1384,7 @@ class RecoveryTracker:
             if self.hold
             else ""
         )
+        self.startup_release_allowed = self.hold
         append_recovery_event(
             self.event_path,
             {
@@ -1332,10 +1400,18 @@ class RecoveryTracker:
         self.fan_stall_since = None
         self._save(now)
 
-    def mark_failed(self, reason: str, telemetry: dict | None = None, now: float | None = None) -> None:
+    def mark_failed(
+        self,
+        reason: str,
+        telemetry: dict | None = None,
+        now: float | None = None,
+        *,
+        startup_release_allowed: bool = True,
+    ) -> None:
         now = time.time() if now is None else now
         self.hold = True
         self.hold_reason = reason
+        self.startup_release_allowed = bool(startup_release_allowed)
         append_recovery_event(
             self.event_path,
             {
@@ -1347,7 +1423,76 @@ class RecoveryTracker:
         self._save(now)
 
     def mark_manual_hold(self, reason: str, telemetry: dict, now: float | None = None) -> None:
-        self.mark_failed(reason, telemetry, now)
+        self.mark_failed(
+            reason,
+            telemetry,
+            now,
+            startup_release_allowed=False,
+        )
+
+    @staticmethod
+    def _legacy_hold_allows_startup_release(reason: str) -> bool:
+        """Infer retry authorization for state written before the flag existed."""
+        normalized = str(reason or "").strip().lower()
+        return (
+            "restart budget exhausted" in normalized
+            or "crash budget exhausted" in normalized
+            or "safe recovery profile could not be applied" in normalized
+            or "recovery verification" in normalized
+        )
+
+    def release_automatic_startup_hold(
+        self,
+        reason: str = "headless controller process restarted",
+        now: float | None = None,
+    ) -> bool:
+        """Release an automatic hold while retaining learned safety evidence.
+
+        This is intentionally narrower than :meth:`clear`: failed-profile
+        constraints, cooldown, failure history, and the last-crash authorization
+        boundary remain intact. Only automatic retry budgets and the lockout are
+        reset so a fresh controller process can make one guarded attempt.
+        """
+        if not self.hold or not self.startup_release_allowed:
+            return False
+
+        now = time.time() if now is None else float(now)
+        previous = {
+            "state": self.state,
+            "crash_count": self.crash_count,
+            "restart_count_in_window": len(self.restart_timestamps),
+            "runtime_max_frequency_mhz": self.runtime_max_frequency,
+            "hold_reason": self.hold_reason,
+        }
+        self.hold = False
+        self.hold_reason = ""
+        self.startup_release_allowed = False
+        self.crash_count = 0
+        self.crash_budget_reset_at = now
+        self.restart_timestamps.clear()
+        self.zero_hash_since = None
+        self.zero_hash_started_accepted = None
+        self.zero_hash_recent_starts.clear()
+        self._zero_hash_transitions.clear()
+        self._reset_share_flow_watch()
+        self.share_stall_streak = 0
+        self.fan_stall_since = None
+        self.api_failure_count = 0
+        self.api_outage_started = None
+        self.runtime_max_frequency = self._recompute_runtime_cap(now)
+        append_recovery_event(
+            self.event_path,
+            {
+                "event": "recovery_startup_lockout_released",
+                "reason": reason,
+                "previous": previous,
+                "preserved_failed_profile_count": len(self._active_profiles(now)),
+                "preserved_cooldown_until": self.cooldown_until,
+                "preserved_last_crash_at": self.last_crash_at,
+                "runtime_max_frequency_mhz": self.runtime_max_frequency,
+            },
+        )
+        return self._save(now)
 
     def clear(self, reason: str = "operator reset", now: float | None = None) -> bool:
         """Explicitly clear persisted lockout/quarantine after operator review."""
@@ -1361,6 +1506,7 @@ class RecoveryTracker:
         self.runtime_max_frequency = self.configured_max_frequency
         self.cooldown_until = 0.0
         self.crash_count = 0
+        self.crash_budget_reset_at = 0.0
         self.last_crash_at = 0.0
         self.failed_profiles = []
         self.failure_history = []
@@ -1377,6 +1523,7 @@ class RecoveryTracker:
         self.api_outage_started = None
         self.hold = False
         self.hold_reason = ""
+        self.startup_release_allowed = False
         append_recovery_event(
             self.event_path,
             {
@@ -1402,12 +1549,14 @@ class RecoveryTracker:
             "runtime_max_frequency_mhz": self.runtime_max_frequency,
             "cooldown_until": self.cooldown_until,
             "crash_count": self.crash_count,
+            "crash_budget_reset_at": self.crash_budget_reset_at,
             "last_crash_at": self.last_crash_at,
             "failed_profiles": self.failed_profiles,
             "failure_history": self.failure_history,
             "restart_timestamps": list(self.restart_timestamps),
             "last_state": self.state,
             "hold_reason": self.hold_reason,
+            "startup_release_allowed": self.startup_release_allowed,
         }
 
     def _save(self, now: float | None = None) -> bool:
@@ -1494,6 +1643,10 @@ class RecoveryTracker:
             )
             self.cooldown_until = max(0.0, float(payload.get("cooldown_until", 0) or 0))
             self.crash_count = max(0, int(payload.get("crash_count", 0) or 0))
+            self.crash_budget_reset_at = max(
+                0.0,
+                float(payload.get("crash_budget_reset_at", 0) or 0),
+            )
             loaded_profiles = unexpired_payload_profiles
             self.failed_profiles = []
             for index, item in enumerate(loaded_profiles):
@@ -1565,7 +1718,7 @@ class RecoveryTracker:
                 >= now - self.policy.recurrence_window_seconds
             ][-50:]
             if not persisted_hold:
-                self.crash_count = len(self.failed_profiles)
+                self.crash_count = self._active_crash_budget_count(now)
             restart_values = []
             for value in payload.get("restart_timestamps", []):
                 numeric = _number(value)
@@ -1578,6 +1731,16 @@ class RecoveryTracker:
                 self.hold_reason = str(
                     payload.get("hold_reason")
                     or "A previous recovery entered safe hold; review is required."
+                )
+                persisted_release_allowed = payload.get(
+                    "startup_release_allowed"
+                )
+                self.startup_release_allowed = (
+                    bool(persisted_release_allowed)
+                    if isinstance(persisted_release_allowed, bool)
+                    else self._legacy_hold_allows_startup_release(
+                        self.hold_reason
+                    )
                 )
             computed_cap = self._recompute_runtime_cap(now)
             # The persisted cap is authoritative during migration and may be

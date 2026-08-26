@@ -15,6 +15,7 @@ from autotune import (
     is_apply_best_active,
     is_autotuning_active,
     monitor_and_adjust,
+    release_automatic_recovery_holds_for_enabled_miners,
     restart_bitaxe,
     select_and_apply_pool_for_coin,
     test_pool_connection,
@@ -818,6 +819,45 @@ def start_pool_health_watcher():
     ).start()
 _autostart_supervisor_started = False
 _autostart_supervisor_lock = threading.Lock()
+_startup_recovery_release_done = False
+_startup_recovery_release_lock = threading.Lock()
+
+
+def release_startup_recovery_lockouts_once(cfg=None):
+    """Release retryable recovery holds once per headless process launch."""
+    global _startup_recovery_release_done
+    with _startup_recovery_release_lock:
+        if _startup_recovery_release_done:
+            return []
+        cfg = cfg or load_config()
+        results = []
+        if (
+            cfg.get("headless_autostart_autotune", False)
+            and cfg.get(
+                "headless_clear_recovery_lockout_on_startup",
+                False,
+            )
+        ):
+            results = release_automatic_recovery_holds_for_enabled_miners(cfg)
+        _startup_recovery_release_done = True
+
+    for result in results:
+        miner = result.get("miner") or result.get("device_id") or "miner"
+        if result.get("released"):
+            log_message(
+                f"{miner} -> Controller startup released automatic recovery "
+                f"lockout ({result.get('reason')}). Learned constraints remain; "
+                f"retrying from {result.get('effective_safe_frequency_mhz')}MHz/"
+                f"{result.get('effective_safe_voltage_mv')}mV.",
+                "warning",
+            )
+        else:
+            log_message(
+                f"{miner} -> Controller startup did not release recovery "
+                f"lockout: {result.get('reason')}",
+                "error",
+            )
+    return results
 
 
 def start_headless_autotune_once():
@@ -857,6 +897,7 @@ def start_headless_autotune_supervisor():
         while True:
             try:
                 cfg = load_config()
+                release_startup_recovery_lockouts_once(cfg)
                 if (
                     cfg.get("headless_autostart_autotune", False)
                     and not is_autotuning_active()
