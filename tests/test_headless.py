@@ -111,6 +111,17 @@ class HeadlessApiTests(unittest.TestCase):
         start_workers.return_value = ("Autotuner is already running.", 400)
         self.assertTrue(headless.start_headless_autotune_once())
 
+    @mock.patch("headless.start_pool_health_watcher")
+    @mock.patch("headless.start_headless_autotune_supervisor")
+    @mock.patch("headless.start_daily_reset_watcher")
+    def test_gunicorn_factory_starts_all_headless_maintenance(
+        self, daily_watcher, autotune_supervisor, pool_watcher
+    ):
+        self.assertIs(headless.create_app(), headless.app)
+        daily_watcher.assert_called_once_with()
+        autotune_supervisor.assert_called_once_with()
+        pool_watcher.assert_called_once_with()
+
     @mock.patch("headless.log_message")
     @mock.patch("headless.release_automatic_recovery_holds_for_enabled_miners")
     def test_startup_recovery_lockout_release_runs_once_before_workers(

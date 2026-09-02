@@ -188,13 +188,18 @@ cp -f config.example.json config.json
 
 Use a Python distribution with Tk support if the desktop GUI is required.
 
-### Docker status
+### Docker deployment
 
-The inherited Docker files describe the earlier headless controller and do not yet
-package every module used by the enhanced recovery, timing-margin, capability, and
-hardened-profile systems. **Do not use the current Docker image for Commission or
-Active mode.** Use the native virtual-environment installation until the container
-definition is brought to parity and passes the same test suite.
+The Docker image packages the complete headless controller, including recovery,
+timing-margin analysis, capability checks, structured logging, hardened profiles,
+and unattended worker supervision. Runtime state is kept outside the image in the
+Compose `data/` directory: place `config.json` at `data/config.json`, and the
+controller writes durable logs and recovery state below `data/logs/`.
+
+Start it with `docker compose up -d --build`, then open
+`http://<docker-host>:5050` from the trusted LAN. The Compose service includes an
+HTTP health check and uses a single Gunicorn worker so exactly one set of controller
+background threads owns the configured miners.
 
 ### Updating an existing installation
 

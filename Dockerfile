@@ -1,23 +1,29 @@
-# Use an official Python runtime as a parent image
-FROM python:3.10-alpine
+# Use a supported, compact Python runtime for the headless controller.
+FROM python:3.12-alpine
 
-# Set the working directory in the container
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    BITAXE_CONFIG_FILE=/data/config.json \
+    BITAXE_LOGS_DIR=/data/logs
+
 WORKDIR /app
 
-# Copy the requirements file into the container
-COPY requirements.txt .
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
 
-# Install any needed packages specified in requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt \
-    && pip uninstall --yes wheel setuptools pip
-
-# Copy only the files required by the headless application.
-COPY autotune.py config.py recovery.py headless.py cpu_voltage_scaling_safeguards.csv ./
+# Keep this explicit so runtime configuration, logs, tests, and desktop-only
+# dependencies cannot accidentally become part of the image.
+COPY autotune.py capabilities.py config.py environment.py hardened_profiles.py ./
+COPY headless.py hypertune.py notifications.py recovery.py run_logging.py ./
+COPY timing_margin.py cpu_voltage_scaling_safeguards.csv ./
 COPY templates ./templates
 
-# Make port 5000 available to the world outside this container
-EXPOSE 5000
+EXPOSE 5050
+VOLUME ["/data"]
 
-# Define the command to run the app using Gunicorn.
-# The Flask app lives in headless.py (main.py imports it as web_app).
-CMD ["gunicorn", "--workers", "1", "--threads", "8", "--bind", "0.0.0.0:5000", "headless:create_app()"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5050/api/autotune/status', timeout=3)" || exit 1
+
+# A single worker is intentional: the process also owns one set of background
+# monitoring/tuning threads, while threads handle concurrent UI requests.
+CMD ["gunicorn", "--workers", "1", "--threads", "8", "--bind", "0.0.0.0:5050", "--timeout", "60", "--graceful-timeout", "30", "--access-logfile", "-", "--error-logfile", "-", "headless:create_app()"]

@@ -1,10 +1,17 @@
 services:
   app:
-    build: .
-    container_name: bitaxe_autotuner_app
+    build:
+      context: .
+    image: bitaxe-temp-monitor:local
+    container_name: bitaxe_temp_monitor
+    init: true
     ports:
-      - "5000:5000"
+      - "5050:5050"
+    environment:
+      TZ: ${TZ:-America/Denver}
     volumes:
-      - ./config.json:/app/config.json
-      - ./logs:/app/logs
+      - ./data:/data
     restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true

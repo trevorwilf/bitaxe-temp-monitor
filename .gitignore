@@ -20,3 +20,7 @@ logs/
 # Runtime device configuration can contain private IP and MAC addresses.
 config.json
 !config.example.json
+
+
+.portainer-token
+data/

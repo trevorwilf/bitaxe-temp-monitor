@@ -36,16 +36,19 @@ First, you need to get the application code and configuration files onto your se
 
 ## Step 2: Create or Update Your Configuration
 
-The application uses a runtime `config.json` file for settings. If one is not
-already present, copy the safe example before launching:
+The application uses a runtime `config.json` file for settings. Runtime state is
+stored in `data/` so configuration, logs, recovery state, and tuning evidence remain
+available when the container is replaced. If a configuration is not already
+present, copy the safe example before launching:
 
 ```bash
-test -f config.json || cp config.example.json config.json
+mkdir -p data/logs
+test -f data/config.json || cp config.example.json data/config.json
 ```
 
 You can then edit `config.json`, or configure miners through the web interface.
-The Compose configuration persists both `config.json` and the `logs/` metrics
-directory on the host.
+The Compose configuration mounts the entire `data/` directory at `/data` in the
+container.
 
 -----
 
@@ -72,7 +75,7 @@ With the files in place, you can now launch the application using a single Docke
 The application is now running and accessible on your network.
 
 > **Security note:** The web interface has no built-in authentication and can
-> change miner hardware settings. Do not expose port 5000 to the public
+> change miner hardware settings. Do not expose port 5050 to the public
 > internet; restrict it to a trusted LAN, firewall, VPN, or authenticated proxy.
 
 1.  **Find your server's IP address** by running this command in the server's terminal:
@@ -81,10 +84,10 @@ The application is now running and accessible on your network.
     hostname -I
     ```
 
-2.  **Open a web browser** on your computer and navigate to the server's IP address on port `5000`:
+2.  **Open a web browser** on your computer and navigate to the server's IP address on port `5050`:
 
     ```
-    http://<your_server_ip_address>:5000
+    http://<your_server_ip_address>:5050
     ```
 
 -----

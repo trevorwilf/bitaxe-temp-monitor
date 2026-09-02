@@ -1033,6 +1033,7 @@ def start_daily_reset_watcher():
 def create_app():
     """Gunicorn application factory that also starts background maintenance."""
     start_daily_reset_watcher()
+    start_headless_autotune_supervisor()
     start_pool_health_watcher()
     return app
 
