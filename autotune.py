@@ -2928,11 +2928,13 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         startup_system_info,
         asic_info,
         hypertune_mode if hypertune_mode != "legacy" else "active",
+        fan_telemetry_enabled=config.get("fan_telemetry_enabled", True),
     )
     passive_capability_assessment = assess_capability(
         startup_system_info,
         asic_info,
         "active",
+        fan_telemetry_enabled=config.get("fan_telemetry_enabled", True),
     )
     capability_control_authorized = bool(
         passive_capability_assessment.allowed
@@ -3151,6 +3153,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                             "autotune_settle_time",
                             "enforce_safe_pairing",
                             "hypertune_enabled",
+                            "fan_telemetry_enabled",
                             "hypertune_efficiency_enabled",
                             "hypertune_coarse_frequency_step_mhz",
                             "hypertune_voltage_step_mv",
@@ -5359,7 +5362,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     if fan_auto_number is not None:
                         fan_auto_read = bool(fan_auto_number)
             fan_stall_warning = (
-                fan_rpm_read is not None
+                config.get("fan_telemetry_enabled", True)
+                and fan_rpm_read is not None
                 and fan_rpm_read <= 0
                 and fan_command_read is not None
                 and fan_command_read >= 20.0
@@ -5607,7 +5611,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             if pressure_threshold is None:
                 pressure_threshold = 90.0
             cooling_pressure_active = bool(
-                config.get("hypertune_cooling_pressure_enabled", True)
+                config.get("fan_telemetry_enabled", True)
+                and config.get("hypertune_cooling_pressure_enabled", True)
                 and avg_fan_speed is not None
                 and avg_fan_speed >= pressure_threshold
             )
@@ -6969,8 +6974,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         )
                         and input_mv is not None
                         and input_mv >= recovery_tracker.policy.min_input_voltage_mv
-                        and avg_fan_speed is not None
-                        and avg_fan_speed < 90.0
+                        and (
+                            not config.get("fan_telemetry_enabled", True)
+                            or (avg_fan_speed is not None and avg_fan_speed < 90.0)
+                        )
                     )
 
                     if current_frequency > safety_min_frequency:
@@ -7126,7 +7133,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     and _coerce_float(info.get("vrTemp")) >= 0
                     and input_voltage_mv(info) is not None
                     and input_voltage_mv(info) >= recovery_tracker.policy.min_input_voltage_mv
-                    and avg_fan_speed is not None
+                    and (
+                        not config.get("fan_telemetry_enabled", True)
+                        or avg_fan_speed is not None
+                    )
                     and cooling_pressure_direct_headroom
                     and (
                         current_frequency < min_freq
@@ -8037,6 +8047,13 @@ def _apply_best_settings_for_all(log_callback=None):
             )
             continue
 
+        if goal == "sound" and not device_cfg.get("fan_telemetry_enabled", True):
+            skipped.append({
+                "name": name, "mac": mac, "ip": ip,
+                "reason": "sound optimization requires fan telemetry; choose best_hashrate or efficiency",
+            })
+            continue
+
         csv_path = _find_metrics_csv_for_mac(mac, logs_dir=logs_dir)
         if not csv_path or not os.path.exists(csv_path):
             skipped.append({"name": name, "mac": mac, "ip": ip, "reason": "no logfile"})
@@ -8155,7 +8172,10 @@ def _apply_best_settings_for_all(log_callback=None):
                 }
             )
             continue
-        capability = assess_capability(live_info, get_asic_info(ip), "active")
+        capability = assess_capability(
+            live_info, get_asic_info(ip), "active",
+            fan_telemetry_enabled=device_cfg.get("fan_telemetry_enabled", True),
+        )
         if not capability.allowed:
             skipped.append(
                 {

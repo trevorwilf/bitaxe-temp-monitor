@@ -216,6 +216,8 @@ def assess_capability(
     system_info: dict,
     asic_info: Optional[dict],
     requested_mode: str,
+    *,
+    fan_telemetry_enabled: bool = True,
 ) -> CapabilityAssessment:
     """Assess whether a device can safely enter the requested controller mode."""
     mode = _text(requested_mode).lower()
@@ -272,6 +274,7 @@ def assess_capability(
             missing = [
                 field
                 for field in capability.required_control_fields
+                if fan_telemetry_enabled or field not in ("fanspeed", "fanrpm")
                 if not _present(info, field)
             ]
             if missing:

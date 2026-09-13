@@ -430,6 +430,33 @@ class ApplyBestTests(unittest.TestCase):
         self.assertEqual(miner["start_volt"], 1150)
 
     @mock.patch("autotune.apply_system_settings")
+    def test_apply_best_uses_external_cooling_policy(self, apply_settings):
+        current = config.load_config()
+        current["miners"][0]["policy_overrides"] = {"fan_telemetry_enabled": False}
+        config.save_config(current)
+        self.get_system_info.return_value.pop("fanspeed")
+        self.get_system_info.return_value.pop("fanrpm")
+        apply_settings.return_value = (True, "applied")
+
+        result = autotune.apply_best_settings_for_all()
+
+        self.assertEqual(len(result["applied"]), 1, result)
+        apply_settings.assert_called_once()
+
+    @mock.patch("autotune.apply_system_settings")
+    def test_apply_best_sound_skips_external_cooling(self, apply_settings):
+        current = config.load_config()
+        current["autotune_goal"] = "sound"
+        current["miners"][0]["policy_overrides"] = {"fan_telemetry_enabled": False}
+        config.save_config(current)
+
+        result = autotune.apply_best_settings_for_all()
+
+        apply_settings.assert_not_called()
+        self.assertEqual(result["applied"], [])
+        self.assertIn("sound optimization requires fan telemetry", result["skipped"][0]["reason"])
+
+    @mock.patch("autotune.apply_system_settings")
     def test_apply_best_fails_closed_for_unregistered_hardware(self, apply_settings):
         self.get_system_info.return_value.update(
             {"ASICModel": "UNREVIEWED", "boardVersion": "999"}

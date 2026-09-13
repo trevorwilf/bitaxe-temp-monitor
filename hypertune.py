@@ -210,6 +210,7 @@ class OptimizerPolicy:
     # Under pressure the optimizer uses direct thermal/electrical gates, smaller
     # steps, and additional confirmation instead of refusing every experiment.
     cooling_pressure_enabled: bool = True
+    fan_telemetry_enabled: bool = True
     cooling_pressure_fan_pct: float = 90.0
     cooling_pressure_frequency_step_mhz: int = 5
     cooling_pressure_voltage_step_mv: int = 5
@@ -245,6 +246,7 @@ class OptimizerPolicy:
         coarse_step = max(minimum_step, coarse_step)
         return cls(
             enabled=bool(config.get("hypertune_enabled", True)),
+            fan_telemetry_enabled=bool(config.get("fan_telemetry_enabled", True)),
             efficiency_enabled=bool(
                 config.get("hypertune_efficiency_enabled", True)
             ),
@@ -838,7 +840,8 @@ class HypertuneController:
     def _cooling_pressure(self, observation: TuningObservation) -> dict:
         fan = observation.fan_speed_pct
         active = bool(
-            self.policy.cooling_pressure_enabled
+            self.policy.fan_telemetry_enabled
+            and self.policy.cooling_pressure_enabled
             and fan is not None
             and math.isfinite(float(fan))
             and float(fan) >= self.policy.cooling_pressure_fan_pct
@@ -868,6 +871,7 @@ class HypertuneController:
             )
         return {
             "active": active,
+            "fan_telemetry_enabled": self.policy.fan_telemetry_enabled,
             "fan_speed_pct": _rounded_or_none(fan),
             "fan_auto": observation.fan_auto,
             "fan_rpm": _rounded_or_none(observation.fan_rpm),
@@ -969,11 +973,12 @@ class HypertuneController:
             observation.min_input_voltage_mv is not None,
             "input-voltage telemetry is required",
         )
-        gate(
-            "fan_available",
-            observation.fan_speed_pct is not None or observation.fan_rpm is not None,
-            "fan percentage or RPM telemetry is required",
-        )
+        if self.policy.fan_telemetry_enabled:
+            gate(
+                "fan_available",
+                observation.fan_speed_pct is not None or observation.fan_rpm is not None,
+                "fan percentage or RPM telemetry is required",
+            )
         gate(
             "error_limit",
             for_voltage
@@ -1511,7 +1516,7 @@ class HypertuneController:
         safe, reason = self._eligible(reference, for_voltage=True)
         if not safe:
             return False, f"voltage probe prohibited: {reason}"
-        if reference.fan_speed_pct is None:
+        if self.policy.fan_telemetry_enabled and reference.fan_speed_pct is None:
             return False, "voltage probe prohibited without fan-reserve telemetry"
         if reference.asic_temp_slope_c_per_min is None:
             return False, "voltage probe prohibited without an ASIC temperature trend"

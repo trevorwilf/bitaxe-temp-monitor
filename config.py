@@ -809,6 +809,9 @@ def get_default_config():
         # remains the smallest physical clock step; the optimizer shrinks from the
         # coarse step to that value after a marginal-gain reversal.
         "hypertune_enabled": True,
+        # Disable when cooling is powered externally and AxeOS fan readings
+        # do not describe the physical fan. Thermal/electrical limits still apply.
+        "fan_telemetry_enabled": True,
         # A headless deployment can opt into starting all enabled miners whenever
         # its controller process starts. Keep the library default off so opening
         # the web UI alone never begins writing settings unexpectedly.
@@ -1193,6 +1196,7 @@ _FLOAT_SETTINGS = {
     "recovery_environment_cooler_margin_c": (0.0, 30.0),
 }
 _BOOLEAN_SETTINGS = {
+    "fan_telemetry_enabled",
     "enforce_safe_pairing",
     "daily_reset_enabled",
     "flatline_detection_enabled",
@@ -1227,6 +1231,7 @@ _BOOLEAN_SETTINGS = {
 
 PER_DEVICE_POLICY_KEYS = frozenset(
     {
+        "fan_telemetry_enabled",
         "voltage_step",
         "frequency_step",
         "temp_tolerance",

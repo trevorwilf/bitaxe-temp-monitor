@@ -1646,6 +1646,7 @@
                     <label class="flex items-center"><input type="checkbox" id="gs-recovery_share_stall_failover_enabled" ${configData.recovery_share_stall_failover_enabled !== false ? 'checked' : ''}> Fail Over To Another Pool When Stalls Persist</label>
                     <label class="flex items-center"><input type="checkbox" id="gs-alerts_enabled" ${configData.alerts_enabled !== false ? 'checked' : ''}> Send Webhook Alerts</label>
                     <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hypertune_enabled" ${configData.hypertune_enabled !== false ? 'checked' : ''}> Enable Reversible Frontier Hypertuning</label>
+                    <label class="flex items-center"><input type="checkbox" id="gs-fan_telemetry_enabled" ${configData.fan_telemetry_enabled !== false ? 'checked' : ''}> Use AxeOS Fan Telemetry (disable for externally powered cooling; per-miner overrides take precedence)</label>
                     <label class="flex items-center font-semibold"><input type="checkbox" id="gs-headless_autostart_autotune" ${configData.headless_autostart_autotune ? 'checked' : ''}> Start Enabled Miners When Headless Controller Starts</label>
                     <label class="flex items-center font-semibold"><input type="checkbox" id="gs-headless_clear_recovery_lockout_on_startup" ${configData.headless_clear_recovery_lockout_on_startup ? 'checked' : ''}> On Headless Startup, Retry Automatic Recovery Lockouts</label>
                     <label class="flex items-center font-semibold"><input type="checkbox" id="gs-hypertune_cooling_pressure_enabled" ${configData.hypertune_cooling_pressure_enabled !== false ? 'checked' : ''}> Use Adaptive Cooling-Pressure Steps</label>
@@ -1829,6 +1830,7 @@
         configData.alert_webhook_url = document.getElementById('gs-alert_webhook_url').value.trim();
         configData.alert_webhook_format = document.getElementById('gs-alert_webhook_format').value;
         configData.hypertune_enabled = document.getElementById('gs-hypertune_enabled').checked;
+        configData.fan_telemetry_enabled = document.getElementById('gs-fan_telemetry_enabled').checked;
         configData.headless_autostart_autotune = document.getElementById('gs-headless_autostart_autotune').checked;
         configData.headless_clear_recovery_lockout_on_startup = document.getElementById('gs-headless_clear_recovery_lockout_on_startup').checked;
         configData.hypertune_cooling_pressure_enabled = document.getElementById('gs-hypertune_cooling_pressure_enabled').checked;
@@ -1997,6 +1999,7 @@
                     crash_recovery_enabled: configData.crash_recovery_enabled,
                     recovery_safe_start_enabled: configData.recovery_safe_start_enabled,
                     hypertune_enabled: configData.hypertune_enabled,
+                    fan_telemetry_enabled: configData.fan_telemetry_enabled,
                     headless_autostart_autotune: configData.headless_autostart_autotune,
                     headless_clear_recovery_lockout_on_startup: configData.headless_clear_recovery_lockout_on_startup,
                     hypertune_timing_margin_enabled: configData.hypertune_timing_margin_enabled,

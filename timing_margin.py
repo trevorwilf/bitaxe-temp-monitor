@@ -39,6 +39,7 @@ class TimingMarginPhase(str, Enum):
 @dataclass(frozen=True)
 class TimingMarginPolicy:
     enabled: bool = True
+    fan_telemetry_enabled: bool = True
     voltage_step_mv: int = 5
     max_probe_boost_mv: int = 25
     max_no_improvement_steps: int = 2
@@ -108,6 +109,7 @@ class TimingMarginPolicy:
 
         return cls(
             enabled=bool(config.get("hypertune_timing_margin_enabled", True)),
+            fan_telemetry_enabled=bool(config.get("fan_telemetry_enabled", True)),
             voltage_step_mv=integer(
                 "hypertune_timing_voltage_step_mv",
                 integer("hypertune_voltage_step_mv", 5, 1),
@@ -742,7 +744,8 @@ class TimingMarginController:
     def _cooling_pressure(self, observation: TuningObservation) -> dict:
         fan = self._finite(observation.fan_speed_pct)
         active = bool(
-            self.policy.cooling_pressure_enabled
+            self.policy.fan_telemetry_enabled
+            and self.policy.cooling_pressure_enabled
             and fan is not None
             and fan >= self.policy.cooling_pressure_fan_pct
         )
@@ -759,6 +762,7 @@ class TimingMarginController:
             confirmations += self.policy.cooling_pressure_extra_confirmations
         return {
             "active": active,
+            "fan_telemetry_enabled": self.policy.fan_telemetry_enabled,
             "fan_speed_pct": self._round(fan, 3),
             "fan_auto": observation.fan_auto,
             "fan_rpm": self._round(observation.fan_rpm, 3),

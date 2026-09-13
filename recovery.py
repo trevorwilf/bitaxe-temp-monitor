@@ -174,6 +174,7 @@ def _rejected_share_count(info: dict):
 @dataclass(frozen=True)
 class RecoveryPolicy:
     enabled: bool = True
+    fan_telemetry_enabled: bool = True
     zero_hash_seconds: int = 30
     api_failure_threshold: int = 3
     verify_seconds: int = 120
@@ -205,6 +206,7 @@ class RecoveryPolicy:
         config = config if isinstance(config, dict) else {}
         return cls(
             enabled=bool(config.get("crash_recovery_enabled", True)),
+            fan_telemetry_enabled=bool(config.get("fan_telemetry_enabled", True)),
             zero_hash_seconds=max(5, int(config.get("recovery_zero_hash_seconds", 30) or 30)),
             api_failure_threshold=max(1, int(config.get("recovery_api_failure_threshold", 3) or 3)),
             verify_seconds=max(10, int(config.get("recovery_verify_seconds", 120) or 120)),
@@ -1179,7 +1181,8 @@ class RecoveryTracker:
         fan_pct = _number(info.get("fanspeed"))
         asic_temp = _number(info.get("temp"))
         fan_stalled = bool(
-            fan_rpm is not None
+            self.policy.fan_telemetry_enabled
+            and fan_rpm is not None
             and fan_rpm <= 0
             and fan_pct is not None
             and fan_pct >= 20.0
@@ -1811,10 +1814,11 @@ def evaluate_recovery_health(
 
     fan_rpm = _number(info.get("fanrpm"))
     temp = _number(info.get("temp"))
-    if fan_rpm is None:
-        reasons.append("fan RPM unavailable")
-    elif fan_rpm <= 0 and (temp is None or temp >= 40.0):
-        reasons.append("fan RPM is zero")
+    if policy.fan_telemetry_enabled:
+        if fan_rpm is None:
+            reasons.append("fan RPM unavailable")
+        elif fan_rpm <= 0 and (temp is None or temp >= 40.0):
+            reasons.append("fan RPM is zero")
 
     hash_values = [
         value

@@ -593,6 +593,7 @@ class BitaxeAutotuningApp:
                 new_settings["crash_recovery_enabled"] = recovery_var.get()
                 new_settings["recovery_safe_start_enabled"] = safe_start_var.get()
                 new_settings["hypertune_enabled"] = hypertune_var.get()
+                new_settings["fan_telemetry_enabled"] = fan_telemetry_var.get()
                 new_settings["hypertune_efficiency_enabled"] = hypertune_efficiency_var.get()
                 new_settings["hypertune_mode"] = hypertune_mode_var.get()
                 new_settings["hypertune_structured_logging_enabled"] = structured_logging_var.get()
@@ -810,6 +811,17 @@ class BitaxeAutotuningApp:
             activeforeground="black",
         )
         safe_start_checkbox.pack(pady=5)
+
+        fan_telemetry_var = tk.BooleanVar(
+            value=config.get("fan_telemetry_enabled", True)
+        )
+        tk.Checkbutton(
+            settings_content,
+            text="Use AxeOS Fan Telemetry (disable for external cooling; per-miner overrides win)",
+            variable=fan_telemetry_var,
+            font=("Arial", 10),
+            bg="white",
+        ).pack(pady=5)
 
         recovery_policy_frame = tk.Frame(settings_content, bg="white")
         recovery_policy_frame.pack(fill=tk.X, padx=20, pady=5)

@@ -313,7 +313,8 @@ Confirm in **Live Hypertuning State** that:
 - Mode is `observe`.
 - Logging is healthy with zero failures and drops.
 - Device identity and firmware capability are correct.
-- ASIC, VR, power, fan, input-voltage, error, and domain telemetry are available.
+- ASIC, VR, power, input-voltage, error, and domain telemetry are available;
+  fan telemetry is also required when `fan_telemetry_enabled` is `true`.
 - Outdoor weather is valid if configured.
 - No unexplained crash or recovery hold is active.
 
@@ -519,6 +520,37 @@ transition.
     requires sustained healthy telemetry before recovery is accepted.
 5.  **Graceful Exit**: On shutdown, the current state is logged and the app exits cleanly.
 
+### Externally powered fans
+
+Set `fan_telemetry_enabled` to `false` when the fan is hardwired to a separate
+power supply and the Bitaxe no longer controls or measures it. The default is
+`true` for miners using the onboard fan connection.
+
+For one miner, open **AutoTuner Settings** and add these entries to its
+**Policy Overrides (JSON)**, preserving any existing overrides:
+
+```json
+{
+  "fan_telemetry_enabled": false,
+  "hypertune_cooling_profile": "external-fan"
+}
+```
+
+Alternatively, clear **Use AxeOS Fan Telemetry** in Global Settings to change the
+fleet default. Per-miner overrides take precedence. Stop autotuning before
+changing settings and restart the worker afterward. Use a new cooling-profile
+label after a physical cooling change so hardened profiles from the previous
+cooling setup are not restored as qualified for the new setup.
+
+With fan telemetry disabled, missing/zero RPM and reported fan duty do not block
+startup, commissioning, frequency/voltage tuning, or recovery verification.
+Fan-stall detection and fan-duty cooling-pressure adjustments are disabled.
+Temperature limits and trends, regulator temperature, power, input voltage,
+firmware faults, and mining-health checks continue to apply. Fan values may
+still appear in diagnostic logs, but do not influence tuning. **Apply Best**
+with the `sound` goal skips these miners with an explanation; select
+`best_hashrate` or `efficiency` instead.
+
 ### Fault-aware recovery
 
 Recovery is enabled by default and runs independently of the slower observation
@@ -547,7 +579,7 @@ window. Its default sequence is:
    available.
 5. Allow at most two automatic restarts per rolling hour by default.
 6. Require 120 continuous seconds of fault-free telemetry, adequate actual VCORE and
-   frequency, acceptable input voltage, working fan RPM, and at least 50% of the
+   frequency, acceptable input voltage, working fan RPM (when fan telemetry is enabled), and at least 50% of the
    recovery profile's expected hashrate.
 7. Hold the verified safe profile for a 30-minute cooldown. The tuner cannot climb
    during this soak period and cannot exceed the derated failed-profile cap afterward.
@@ -641,7 +673,7 @@ The controller deliberately separates two questions:
    that could confirm or reject the diagnosis.
 2. **Is a voltage experiment independently safe?** Valid telemetry, no pause/fault,
    ASIC and VR temperature guardbands and slopes, input-voltage reserve, power
-   reserve, a healthy fan tachometer, the configured VCORE ceiling, and
+   reserve, a healthy fan tachometer when fan telemetry and cooling-pressure checks apply, the configured VCORE ceiling, and
    actual-VCORE telemetry are mandatory gates. Diagnostic evidence never overrides a
    failed safety gate. High fan duty activates stricter cooling-pressure policy
    instead of failing this test by itself.
@@ -723,7 +755,7 @@ new policy.
 VCORE tests now distinguish thermal settling from steady-state qualification.
 During the settling windows, hard gates remain immediate: ASIC/VR temperature
 limits and guardbands, power, input voltage, firmware fault/pause state, fan
-tachometer, VCORE ceiling, and readback integrity can all abort a trial. Only the
+tachometer (when enabled and under cooling pressure), VCORE ceiling, and readback integrity can all abort a trial. Only the
 ordinary near-zero steady-state slope gate is relaxed, and separate runaway-slope
 limits still apply. Once settled, a multi-window temperature regression and the
 domain/error/hash-yield comparison must pass. A successful candidate then follows
