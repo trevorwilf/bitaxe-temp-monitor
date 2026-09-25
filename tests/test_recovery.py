@@ -7,6 +7,7 @@ import unittest
 from unittest import mock
 
 import autotune
+from capabilities import OutputCurrentPolicy
 from hypertune import OperatingPoint
 from recovery import (
     CrashSignal,
@@ -32,7 +33,9 @@ def healthy_info(**updates):
         "hashRate": 1100,
         "hashRate_1m": 1080,
         "expectedHashrate": 1070,
+        "errorPercentage": 0.1,
         "power": 20.0,
+        "current": 13000,
         "voltage": 5289,
         "temp": 53,
         "vrTemp": 58,
@@ -64,6 +67,95 @@ class RecoveryDetectionTests(unittest.TestCase):
             )
         )
 
+    def test_hard_current_is_immediate_even_during_settling_or_recovery_disabled(self):
+        for enabled in (True, False):
+            tracker = self.make_tracker(enabled=enabled)
+            signal = tracker.inspect(healthy_info(current=27000), 1070, 1150, False, now=100)
+            self.assertEqual(signal.reason, "output_overcurrent")
+            self.assertTrue(signal.manual_hold)
+
+    def test_explicit_lower_current_guard_is_retained_across_sparse_polls(self):
+        tracker = RecoveryTracker(RecoveryPolicy(), 1000, 525, 1150,
+                                  output_current_policy=OutputCurrentPolicy(20, 22))
+        signal = tracker.inspect(healthy_info(current=22000), 1070, 1150, False, now=100)
+        self.assertEqual(signal.reason, "output_overcurrent")
+        signal = tracker.inspect({"current": 22000}, 1070, 1150, False, now=101)
+        self.assertEqual(signal.reason, "output_overcurrent")
+
+    def test_current_pressure_or_missing_telemetry_blocks_optimization_not_recovery_derate(self):
+        tracker = self.make_tracker()
+        for current in (25000, None, float("nan"), -322):
+            self.assertIsNone(tracker.inspect(healthy_info(current=current), 1070, 1150, True, now=100))
+            self.assertFalse(tracker.can_optimize(now=100))
+            upward = tracker.authorize_candidate(905, 1225, current_frequency_mhz=900,
+                                                  current_voltage_mv=1200, now=100)
+            self.assertFalse(upward.allowed)
+            safe = tracker.authorize_candidate(525, 1150, current_frequency_mhz=900,
+                                               current_voltage_mv=1200, now=100)
+            self.assertTrue(safe.allowed)
+
+    def test_current_and_fault_aliases_do_not_apply_gamma_units_to_unknown_board(self):
+        tracker = self.make_tracker()
+        self.assertIsNone(tracker.inspect(healthy_info(boardVersion="999", current=50000),
+                                         1070, 1150, True, now=100))
+        signal = tracker.inspect(healthy_info(powerFault="IOUT Overcurrent Fault"),
+                                 1070, 1150, False, now=101)
+        self.assertEqual(signal.reason, "output_overcurrent")
+
+    def test_electrical_containment_prohibits_combined_frequency_drop_and_voltage_rise(self):
+        tracker = self.make_tracker()
+        tracker.record_crash(CrashSignal("output_overcurrent", "27 A guard"),
+                             950, 1225, healthy_info(), now=100)
+        result = tracker.authorize_candidate(900, 1230, current_frequency_mhz=950,
+                                             current_voltage_mv=1225, now=101)
+        self.assertFalse(result.allowed)
+        self.assertIn("containment", result.reason)
+        self.assertEqual(tracker.effective_safe_point(now=101), (525, 1150))
+
+    def test_repeated_latched_fault_is_one_incident_with_one_clearing_restart(self):
+        tracker = self.make_tracker()
+        signal = tracker.inspect(
+            healthy_info(power_fault="Power Fault Detected."),
+            expected_hashrate=1070,
+            configured_voltage=1300,
+            detection_allowed=True,
+            now=100,
+        )
+        self.assertEqual(signal.reason, "power_fault")
+        # Before any hold exists the signal is a fresh crash.
+        self.assertEqual(tracker.classify_repeat_fault(signal, 1070, 1300, now=100), "new")
+
+        tracker.record_crash(signal, 1070, 1300, healthy_info(), now=100)
+        tracker.mark_manual_hold(signal.message, healthy_info(), now=100)
+        safe_frequency, safe_voltage = tracker.effective_safe_point()
+
+        # Still reported at the safe point: latched, one restart is warranted.
+        self.assertEqual(
+            tracker.classify_repeat_fault(signal, safe_frequency, safe_voltage, now=107),
+            "latched",
+        )
+        tracker.note_latched_fault_restart(now=107)
+        self.assertEqual(
+            tracker.classify_repeat_fault(signal, safe_frequency, safe_voltage, now=114),
+            "held",
+        )
+        self.assertEqual(tracker.crash_count, 1)
+
+        # A different point or a different fault is a new incident.
+        self.assertEqual(
+            tracker.classify_repeat_fault(signal, safe_frequency + 25, safe_voltage, now=120),
+            "new",
+        )
+        other = CrashSignal("hardware_fault", "Firmware reported a hardware fault: x", manual_hold=True)
+        self.assertEqual(
+            tracker.classify_repeat_fault(other, safe_frequency, safe_voltage, now=120),
+            "new",
+        )
+
+        # Verified recovery re-arms the single clearing restart.
+        tracker.mark_success(healthy_info(), now=200)
+        self.assertIsNone(tracker.latched_fault_restart_at)
+
     def test_explicit_power_and_hardware_faults_are_immediate(self):
         tracker = self.make_tracker()
         signal = tracker.inspect(
@@ -73,7 +165,7 @@ class RecoveryDetectionTests(unittest.TestCase):
             True,
             now=100,
         )
-        self.assertEqual(signal.reason, "power_fault")
+        self.assertEqual(signal.reason, "output_overcurrent")
 
         signal = tracker.inspect(
             healthy_info(hardware_fault="ASIC init failed"),
@@ -336,6 +428,20 @@ class RecoveryVerificationTests(unittest.TestCase):
         self.assertTrue(healthy)
         self.assertEqual(reasons, [])
 
+    def test_stale_moving_averages_never_qualify_recovery(self):
+        for updates in (
+            {"hashRate": 0, "hashRate_1m": 2200, "hashRate_10m": 2200},
+            {"hashRate": None, "hashRate_1m": 2200},
+            {"coreVoltageActual": 21, "hashRate_1m": 2200},
+            {"hashrateMonitor": {"asics": [{"domains": [0, 0, 0, 0]}]}},
+            {"hashrateMonitor": {"asics": [{"domains": [250, 0, 250, 250]}]}},
+            {"current": None}, {"current": float("nan")}, {"current": 25000},
+        ):
+            with self.subTest(updates=updates):
+                healthy, reasons = self.check(healthy_info(**updates))
+                self.assertFalse(healthy)
+                self.assertTrue(reasons)
+
     def test_verification_rejects_each_critical_failure(self):
         cases = {
             "fault": healthy_info(power_fault="overcurrent"),
@@ -366,6 +472,35 @@ class RecoveryVerificationTests(unittest.TestCase):
                 healthy, reasons = self.check(info)
                 self.assertFalse(healthy)
                 self.assertTrue(reasons)
+
+    @mock.patch("autotune.get_system_info")
+    def test_recovery_wait_preserves_explicit_lower_current_guard(self, get_info):
+        class ClockEvent:
+            now = 0.0
+
+            def is_set(self):
+                return False
+
+            def wait(self, seconds):
+                self.now += seconds
+                return False
+
+        clock = ClockEvent()
+        # Sparse recovery polls still inherit the attached board's verified
+        # current semantics, and never silently revert to the default 25/27 A.
+        get_info.return_value = {
+            key: value for key, value in healthy_info(current=13000).items()
+            if key not in ("ASICModel", "boardVersion", "version")
+        }
+        with mock.patch("autotune.time.monotonic", side_effect=lambda: clock.now):
+            recovered, _, reasons = autotune._wait_for_hashrate_recovery(
+                "192.168.1.10", wait_seconds=30, stop_event=clock,
+                expected_hashrate_ghs=1070, recovery_frequency=525, recovery_voltage=1150,
+                policy=RecoveryPolicy(verify_seconds=10, boot_timeout_seconds=30, poll_seconds=5),
+                output_current_policy=OutputCurrentPolicy(10, 12),
+            )
+        self.assertFalse(recovered)
+        self.assertTrue(any("current" in reason for reason in reasons))
 
     @mock.patch("autotune.get_system_info")
     def test_post_restart_health_soak_resets_after_api_gap(self, get_info):
@@ -563,7 +698,7 @@ class RecoveryStateTests(unittest.TestCase):
         self.assertEqual(restored.cooldown_until, previous_cooldown)
         self.assertEqual(restored.last_crash_at, previous_last_crash)
         self.assertEqual(len(restored.failed_profiles), 1)
-        self.assertEqual(restored.effective_safe_point(self.now + 1), (525, 1175))
+        self.assertEqual(restored.effective_safe_point(self.now + 1), (525, 1150))
         self.assertEqual(restored.runtime_max_frequency, 525)
 
         persisted = self.tracker()
@@ -571,7 +706,7 @@ class RecoveryStateTests(unittest.TestCase):
         self.assertEqual(persisted.crash_count, 0)
         self.assertEqual(persisted.crash_budget_reset_at, self.now + 1)
         self.assertEqual(len(persisted.failed_profiles), 1)
-        self.assertEqual(persisted.effective_safe_point(self.now + 1), (525, 1175))
+        self.assertEqual(persisted.effective_safe_point(self.now + 1), (525, 1150))
 
         persisted.record_crash(
             CrashSignal("zero_hash", "new post-restart failure"),
@@ -776,10 +911,10 @@ class AdaptiveRecoveryPolicyTests(unittest.TestCase):
         alternate_pair = tracker.authorize_candidate(900, 1225, now=self.now + 1)
 
         self.assertFalse(failed_pair.allowed)
-        self.assertEqual(failed_pair.required_min_voltage_mv, 1225)
-        self.assertTrue(alternate_pair.allowed)
+        self.assertIsNone(failed_pair.required_min_voltage_mv)
+        self.assertFalse(alternate_pair.allowed)
 
-    def test_safe_hold_uses_adaptive_alternate_when_default_pair_failed(self):
+    def test_safe_hold_never_boosts_voltage_when_default_pair_failed(self):
         tracker = self.tracker()
         tracker.record_crash(
             CrashSignal("regulator_off", "safe-pair vcore collapsed"),
@@ -792,7 +927,7 @@ class AdaptiveRecoveryPolicyTests(unittest.TestCase):
 
         self.assertEqual(
             tracker.effective_safe_point(self.now + 1),
-            (525, 1175),
+            (525, 1150),
         )
         configured_pair = tracker.authorize_candidate(
             525,
@@ -807,12 +942,12 @@ class AdaptiveRecoveryPolicyTests(unittest.TestCase):
             now=self.now + 1,
         )
 
-        self.assertFalse(configured_pair.allowed)
-        self.assertEqual(configured_pair.required_min_voltage_mv, 1175)
-        self.assertTrue(alternate_pair.allowed)
+        self.assertTrue(configured_pair.allowed)
+        self.assertIsNone(configured_pair.required_min_voltage_mv)
+        self.assertFalse(alternate_pair.allowed)
         snapshot = tracker.status_snapshot(self.now + 1)
         self.assertEqual(snapshot["configured_safe_voltage_mv"], 1150)
-        self.assertEqual(snapshot["effective_safe_voltage_mv"], 1175)
+        self.assertEqual(snapshot["effective_safe_voltage_mv"], 1150)
 
     def test_cooler_weather_requires_twice_as_many_probation_windows(self):
         tracker = self.tracker()
@@ -895,6 +1030,14 @@ class AdaptiveRecoveryPolicyTests(unittest.TestCase):
 
 class RecoveryOrchestrationTests(unittest.TestCase):
     def setUp(self):
+        for target, value in (("autotune.configure_weather", None),
+                              ("autotune.get_weather_snapshot", {"enabled": False, "valid": False})):
+            weather = mock.patch(target, return_value=value)
+            weather.start()
+            self.addCleanup(weather.stop)
+        fault_evidence = mock.patch("autotune._capture_regulator_fault_evidence", return_value={})
+        fault_evidence.start()
+        self.addCleanup(fault_evidence.stop)
         self.temp_dir = tempfile.TemporaryDirectory()
         state_path, event_path = recovery_paths(self.temp_dir.name, "Gamma")
         self.tracker = RecoveryTracker(
@@ -968,7 +1111,7 @@ class RecoveryOrchestrationTests(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertTrue(results[0]["released"])
         self.assertEqual(results[0]["effective_safe_frequency_mhz"], 525)
-        self.assertEqual(results[0]["effective_safe_voltage_mv"], 1175)
+        self.assertEqual(results[0]["effective_safe_voltage_mv"], 1150)
         restored = RecoveryTracker(
             RecoveryPolicy.from_config(runtime_config),
             configured_max_frequency=miner["max_freq"],
@@ -978,7 +1121,7 @@ class RecoveryOrchestrationTests(unittest.TestCase):
             event_path=event_path,
         )
         self.assertFalse(restored.hold)
-        self.assertEqual(restored.effective_safe_point(), (525, 1175))
+        self.assertEqual(restored.effective_safe_point(), (525, 1150))
         self.assertEqual(len(restored.failed_profiles), 1)
 
     @mock.patch("autotune.get_system_info")
@@ -1057,7 +1200,7 @@ class RecoveryOrchestrationTests(unittest.TestCase):
     @mock.patch("autotune.get_system_info")
     @mock.patch("autotune.get_asic_info")
     @mock.patch("autotune.apply_system_settings")
-    def test_active_start_uses_alternate_safe_voltage_after_safe_pair_collapse(
+    def test_active_start_preserves_safe_voltage_after_safe_pair_collapse(
         self, apply_settings, get_asic, get_info
     ):
         class StopAfterWait:
@@ -1163,8 +1306,10 @@ class RecoveryOrchestrationTests(unittest.TestCase):
                 StopAfterWait(),
             )
 
-        apply_settings.assert_called_once_with(miner["ip"], 1175, 525)
-        self.assertTrue(
+        apply_settings.assert_called_once()
+        self.assertEqual(apply_settings.call_args.args, (miner["ip"], 1150, 525))
+        self.assertEqual(apply_settings.call_args.kwargs["output_current_policy"], OutputCurrentPolicy())
+        self.assertFalse(
             any(
                 "Adaptive recovery changed the startup profile" in message
                 for message, _level in messages
@@ -1317,7 +1462,7 @@ class RecoveryOrchestrationTests(unittest.TestCase):
             live["uptimeSeconds"] = int(live.get("uptimeSeconds", 1000)) + 5
             return dict(live)
 
-        def apply_live(_host, voltage, frequency):
+        def apply_live(_host, voltage, frequency, **_safety_options):
             live["frequency"] = int(frequency)
             live["actualFrequency"] = int(frequency)
             live["coreVoltage"] = int(voltage)
@@ -1383,13 +1528,17 @@ class RecoveryOrchestrationTests(unittest.TestCase):
         class StopAfterWait:
             def __init__(self):
                 self.stopped = False
+                self.now = time.time()
+                self.waits = 0
 
             def is_set(self):
                 return self.stopped
 
-            def wait(self, _seconds):
-                self.stopped = True
-                return True
+            def wait(self, seconds):
+                self.now += seconds
+                self.waits += 1
+                self.stopped = self.stopped or self.waits >= 20
+                return self.stopped
 
         miner = {
             "nickname": "Gamma",
@@ -1424,7 +1573,7 @@ class RecoveryOrchestrationTests(unittest.TestCase):
             "recovery_startup_soak_seconds": 0,
             "enforce_safe_pairing": False,
             "flatline_detection_enabled": False,
-            "refresh_interval": 5,
+            "refresh_interval": 10,
             "autotune_settle_time": 0,
             "voltage_step": 5,
             "frequency_step": 5,
@@ -1467,14 +1616,22 @@ class RecoveryOrchestrationTests(unittest.TestCase):
         self.assertTrue(saved)
         get_asic.return_value = {"defaultFrequency": 525, "defaultVoltage": 1150}
         get_info.return_value = live
-        apply_settings.return_value = (True, "applied")
+        clock = StopAfterWait()
+
+        def apply_bridge(_host, _voltage, _frequency, **_safety_options):
+            clock.stopped = True
+            return True, "applied"
+
+        apply_settings.side_effect = apply_bridge
         messages = []
 
-        with mock.patch("autotune.load_config", return_value=runtime_config):
+        with mock.patch("autotune.load_config", return_value=runtime_config), mock.patch(
+            "autotune.time.time", side_effect=lambda: clock.now
+        ):
             autotune.monitor_and_adjust(
                 miner["ip"],
                 miner["type"],
-                5,
+                10,
                 lambda message, level: messages.append((message, level)),
                 miner["min_freq"],
                 miner["max_freq"],
@@ -1487,17 +1644,14 @@ class RecoveryOrchestrationTests(unittest.TestCase):
                 miner["max_vr_temp"],
                 miner["mac"],
                 miner["nickname"],
-                StopAfterWait(),
+                clock,
             )
 
-        self.assertNotIn(
-            mock.call(miner["ip"], 1150, 530),
-            apply_settings.call_args_list,
-        )
         self.assertEqual(
-            apply_settings.call_args_list,
-            [mock.call(miner["ip"], 1175, 580)],
+            [call.args for call in apply_settings.call_args_list],
+            [(miner["ip"], 1175, 580)],
         )
+        self.assertEqual(apply_settings.call_args.kwargs["output_current_policy"], OutputCurrentPolicy())
         self.assertTrue(
             any("safely reattached" in message for message, _level in messages)
         )
@@ -1646,7 +1800,9 @@ class RecoveryOrchestrationTests(unittest.TestCase):
                 StopAfterWait(),
             )
 
-        apply_settings.assert_called_once_with(miner["ip"], 1150, 525)
+        apply_settings.assert_called_once()
+        self.assertEqual(apply_settings.call_args.args, (miner["ip"], 1150, 525))
+        self.assertEqual(apply_settings.call_args.kwargs["output_current_policy"], OutputCurrentPolicy())
 
     @mock.patch("autotune._wait_for_hashrate_recovery")
     @mock.patch("autotune.restart_bitaxe")
@@ -1746,7 +1902,9 @@ class RecoveryOrchestrationTests(unittest.TestCase):
             "enforce_safe_pairing": False,
             "crash_recovery_enabled": True,
         }
-        with mock.patch("autotune.load_config", return_value=runtime_config):
+        with mock.patch("autotune.load_config", return_value=runtime_config), mock.patch(
+            "autotune.get_system_info", return_value=healthy_info()
+        ):
             autotune.monitor_and_adjust(
                 "192.168.1.10",
                 "Gamma",
@@ -1770,8 +1928,86 @@ class RecoveryOrchestrationTests(unittest.TestCase):
     @mock.patch("autotune.get_system_info")
     @mock.patch("autotune.get_asic_info")
     @mock.patch("autotune.apply_system_settings")
-    def test_zero_hash_never_enters_the_upward_tuning_path(
+    def test_invalid_or_zero_hash_and_missing_current_cannot_mask_overtemperature(
         self, apply_settings, get_asic, get_info
+    ):
+        class ClockStop:
+            def __init__(self):
+                self.now = time.time()
+                self.waits = 0
+                self.stopped = False
+
+            def is_set(self):
+                return self.stopped
+
+            def set(self):
+                self.stopped = True
+
+            def wait(self, seconds):
+                self.now += seconds
+                self.waits += 1
+                self.stopped = self.stopped or self.waits >= 4
+                return self.stopped
+
+        for telemetry_update in ({"current": None}, {"hashRate": None}, {"hashRate": 0}):
+            with self.subTest(telemetry_update=telemetry_update):
+                miner = {
+                    "nickname": "Gamma", "type": "Gamma", "ip": "192.168.1.10",
+                    "mac": "AA:BB:CC:DD:EE:FF", "min_freq": 500, "max_freq": 700,
+                    "start_freq": 625, "min_volt": 1000, "max_volt": 1250,
+                    "start_volt": 1150, "max_temp": 70, "max_watts": 50,
+                    "max_vr_temp": 90, "max_error_pct": 1.25, "target_hashrate": 1400,
+                    "recovery_freq": 525, "recovery_volt": 1150, "enabled": True,
+                }
+                runtime_config = {
+                    "miners": [miner], "logs_dir": self.temp_dir.name,
+                    "hypertune_mode": "active", "hypertune_enabled": True,
+                    "hypertune_require_commission_for_active": False,
+                    "recovery_safe_start_enabled": False, "crash_recovery_enabled": True,
+                    "enforce_safe_pairing": False, "weather_tracking_enabled": False,
+                    "flatline_detection_enabled": False, "refresh_interval": 10,
+                    "autotune_settle_time": 0, "frequency_step": 25, "voltage_step": 5,
+                }
+                healthy = healthy_info(frequency=625, actualFrequency=625, expectedHashrate=1275)
+                fault = {**healthy, "temp": 75, **telemetry_update}
+                reads = [0]
+
+                def read_info(_host):
+                    reads[0] += 1
+                    return dict(healthy if reads[0] == 1 else fault)
+
+                clock = ClockStop()
+                get_info.side_effect = read_info
+                get_asic.return_value = {"defaultFrequency": 525, "defaultVoltage": 1150}
+                apply_settings.reset_mock()
+
+                def apply_point(_host, voltage, frequency, **_guards):
+                    if frequency < 625:
+                        clock.stopped = True
+                    return True, "applied"
+
+                apply_settings.side_effect = apply_point
+                messages = []
+                with mock.patch("autotune.load_config", return_value=runtime_config), mock.patch(
+                    "autotune.time.time", side_effect=lambda: clock.now
+                ):
+                    autotune.monitor_and_adjust(
+                        miner["ip"], miner["type"], 10,
+                        lambda message, level: messages.append(message),
+                        500, 700, 1000, 1250, 70, 50, 625, 1150, 90,
+                        miner["mac"], miner["nickname"], clock,
+                    )
+                self.assertTrue(any("Safety limit exceeded" in message for message in messages), messages)
+                self.assertTrue(any(call.args[2] < 625 for call in apply_settings.call_args_list))
+                self.assertTrue(all(call.args[1] <= 1150 and call.args[2] <= 625
+                                    for call in apply_settings.call_args_list))
+
+    @mock.patch("autotune.get_system_info")
+    @mock.patch("autotune.get_asic_info")
+    @mock.patch("autotune.apply_system_settings")
+    @mock.patch("autotune.restart_bitaxe", return_value="Error: offline test restart unavailable")
+    def test_zero_hash_never_enters_the_upward_tuning_path(
+        self, _restart, apply_settings, get_asic, get_info
     ):
         class StopAfterWaits:
             def __init__(self, limit):
@@ -1892,8 +2128,8 @@ class RecoveryOrchestrationTests(unittest.TestCase):
         # Zero hash must never be interpreted as spare tuning headroom.
         self.assertGreaterEqual(apply_settings.call_count, 1)
         self.assertEqual(
-            apply_settings.call_args_list,
-            [mock.call("192.168.1.10", 1150, 525)]
+            [call.args for call in apply_settings.call_args_list],
+            [("192.168.1.10", 1150, 525)]
             * apply_settings.call_count,
         )
 

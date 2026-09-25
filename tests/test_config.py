@@ -25,6 +25,33 @@ class ConfigIsolationMixin:
 
 
 class HostValidationTests(unittest.TestCase):
+    def test_regulator_current_limits_may_only_be_lowered(self):
+        expected = {"regulator_current_warning_a": 23.0, "regulator_current_hard_limit_a": 25.0}
+        self.assertEqual(config.validate_global_settings(expected), expected)
+        self.assertEqual(config.validate_device_policy_overrides(expected), expected)
+        for updates in (
+            {"regulator_current_warning_a": 25.1},
+            {"regulator_current_hard_limit_a": 27.1},
+            {"regulator_current_warning_a": 25, "regulator_current_hard_limit_a": 24},
+            {"regulator_current_hard_limit_a": float("nan")},
+            {"regulator_current_warning_a": False},
+        ):
+            with self.subTest(updates=updates), self.assertRaises(ValueError):
+                config.validate_global_settings(updates)
+
+    def test_timing_episode_budgets_cannot_be_unbounded(self):
+        defaults = config.get_default_config()
+        self.assertEqual(defaults["hypertune_timing_max_episode_seconds"], 1200)
+        for settings in (
+            {"hypertune_timing_max_episode_seconds": 1201},
+            {"hypertune_timing_max_episode_voltage_steps": 6},
+            {"hypertune_timing_qualification_window_seconds": 179},
+            {"hypertune_timing_min_recovery_yield_ratio": .89},
+            {"hypertune_timing_min_recovery_domain_ratio": .79},
+        ):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                config.validate_global_settings(settings)
+
     def test_accepts_ipv4_and_dns_hostname(self):
         self.assertEqual(config.normalize_miner_host("192.168.1.42"), "192.168.1.42")
         self.assertEqual(config.normalize_miner_host("BitAxe.Local."), "bitaxe.local")
@@ -142,8 +169,31 @@ class BitcoinAddressValidationTests(unittest.TestCase):
         )
         braiins = next(group for group in groups if group["name"] == "Braiins Bitcoin Solo")
         self.assertEqual(braiins["stratumURL"], "solo.stratum.braiins.com")
-        self.assertEqual(braiins["fallbackStratumPort"], 443)
+        self.assertEqual(braiins["fallbackStratumURL"], "stratum.ckpool.org")
+        self.assertEqual(braiins["fallbackStratumPort"], 3333)
         self.assertEqual(braiins["stratumUser"], "{wallet}")
+
+    def test_managed_presets_install_reciprocal_independent_fallbacks(self):
+        groups = config.validate_pool_groups(config.bitcoin_solo_pool_groups())
+        for group, other in ((groups[0], groups[1]), (groups[1], groups[0])):
+            with self.subTest(group=group["name"]):
+                self.assertNotEqual(group["stratumURL"], group["fallbackStratumURL"])
+                self.assertEqual(group["fallbackStratumURL"], other["stratumURL"])
+                self.assertEqual(group["fallbackStratumPort"], other["stratumPort"])
+                self.assertEqual(group["fallbackStratumUser"], "{wallet}")
+                self.assertEqual(group["fallbackStratumPassword"], "x")
+
+    def test_setup_refreshes_legacy_same_provider_and_blank_fallbacks(self):
+        current = config.get_default_config()
+        legacy = config.bitcoin_solo_pool_groups()
+        legacy[0].update(fallbackStratumURL="solo.stratum.braiins.com", fallbackStratumPort=443)
+        legacy[1].update(fallbackStratumURL="", fallbackStratumPort="",
+                         fallbackStratumUser="", fallbackStratumPassword="")
+        current["pool_groups"] = legacy
+        _, groups = config.build_bitcoin_solo_setup(
+            current, "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+        )
+        self.assertEqual(groups, config.validate_pool_groups(config.bitcoin_solo_pool_groups()))
 
 
 class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
@@ -210,6 +260,14 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
         normalized = config.validate_tuning_settings(miner)
         self.assertEqual(normalized["start_freq"], 600)
         self.assertEqual(normalized["max_watts"], 50.0)
+        self.assertEqual(normalized["hard_max_watts"], "")
+
+        miner["hard_max_watts"] = "45.5"
+        normalized = config.validate_tuning_settings(miner)
+        self.assertEqual(normalized["hard_max_watts"], 45.5)
+        with self.assertRaises(ValueError):
+            config.validate_tuning_settings({**miner, "hard_max_watts": "0"})
+        del miner["hard_max_watts"]
 
         miner["recovery_freq"] = "525"
         miner["recovery_volt"] = "1150"

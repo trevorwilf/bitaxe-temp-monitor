@@ -18,6 +18,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from capabilities import OutputCurrentPolicy, assess_output_current, resolve_output_current_policy
+
 
 RECOVERY_STATE_VERSION = 2
 _state_lock = threading.Lock()
@@ -57,6 +59,15 @@ def _truthy_fault(value) -> str:
     if text.lower() in {"", "0", "false", "none", "null", "ok", "clear"}:
         return ""
     return text
+
+
+def _firmware_fault(info: dict, *keys: str) -> str:
+    return next((value for key in keys if (value := _truthy_fault(info.get(key)))), "")
+
+
+def _overcurrent_fault(value: str) -> bool:
+    normalized = str(value).lower().replace("-", "").replace(" ", "")
+    return "overcurrent" in normalized or "ioutoc" in normalized
 
 
 def _json_safe(value):
@@ -112,7 +123,10 @@ def safe_telemetry_snapshot(info: dict) -> dict:
         "fanspeed",
         "fanrpm",
         "power_fault",
+        "powerFault",
         "hardware_fault",
+        "hardwareFault",
+        "asicFault",
         "resetReason",
         "miningPaused",
         "uptimeSeconds",
@@ -200,11 +214,15 @@ class RecoveryPolicy:
     recurrence_window_seconds: int = 86400
     escalation_containment_seconds: int = 21600
     environment_cooler_margin_c: float = 5.0
+    regulator_current_warning_a: float = 25.0
+    regulator_current_hard_limit_a: float = 27.0
 
     @classmethod
     def from_config(cls, config: dict) -> "RecoveryPolicy":
         config = config if isinstance(config, dict) else {}
         return cls(
+            regulator_current_warning_a=config.get("regulator_current_warning_a", 25.0),
+            regulator_current_hard_limit_a=config.get("regulator_current_hard_limit_a", 27.0),
             enabled=bool(config.get("crash_recovery_enabled", True)),
             fan_telemetry_enabled=bool(config.get("fan_telemetry_enabled", True)),
             zero_hash_seconds=max(5, int(config.get("recovery_zero_hash_seconds", 30) or 30)),
@@ -376,8 +394,11 @@ class RecoveryTracker:
         state_path: str = "",
         event_path: str = "",
         now: float | None = None,
+        output_current_policy: OutputCurrentPolicy | None = None,
     ):
         self.policy = policy
+        self.output_current_policy = output_current_policy
+        self.current_assessment = None
         self.configured_max_frequency = int(configured_max_frequency)
         self.safe_frequency = int(safe_frequency)
         self.safe_voltage = int(safe_voltage)
@@ -386,6 +407,7 @@ class RecoveryTracker:
         self.runtime_max_frequency = int(configured_max_frequency)
         self.cooldown_until = 0.0
         self.crash_count = 0
+        self.latched_fault_restart_at = None
         self.crash_budget_reset_at = 0.0
         # Durable authorization boundary: unlike the rolling quarantine list,
         # this timestamp is retained after a failed profile expires.  Active
@@ -428,7 +450,11 @@ class RecoveryTracker:
 
     def can_optimize(self, now: float | None = None) -> bool:
         now = time.time() if now is None else now
-        return not self.hold and now >= self.cooldown_until
+        current_safe = self.output_current_policy is None or (
+            self.current_assessment is not None
+            and self.current_assessment.valid and not self.current_assessment.pressure
+        )
+        return not self.hold and now >= self.cooldown_until and current_safe
 
     def _active_crash_budget_count(self, now: float) -> int:
         profiles = self._active_profiles(now)
@@ -657,49 +683,22 @@ class RecoveryTracker:
         return max(self.safe_frequency, active_cap)
 
     def effective_safe_point(self, now: float | None = None) -> tuple[int, int]:
-        """Return the recovery pair after applying active electrical constraints.
+        """Return the fixed recovery pair, never a fault-induced voltage boost.
 
-        The firmware/default recovery pair is normally authoritative. A regulator
-        collapse *at that pair*, however, creates an adaptive constraint requiring
-        a higher-voltage retry near the failed frequency. Returning the unchanged
-        default in that situation makes startup deny its own recovery write and can
-        leave an unattended worker in a permanent restart loop.
-
-        Keep the configured safe pair immutable and derive the effective pair from
-        the currently active constraints. This lets expiry or an explicit recovery
-        reset restore the original default without rewriting device configuration.
+        Regulator-off telemetry cannot distinguish undervoltage from a latched
+        overcurrent shutdown. Raising voltage to recover it is unsafe; only the
+        verified default/operator recovery pair may be retried within budget.
         """
-        now = time.time() if now is None else float(now)
-        voltage = self.safe_voltage
-        if self.policy.policy_mode != "adaptive":
-            return self.safe_frequency, voltage
-
-        for profile in self._active_profiles(now):
-            if profile.get("legacy"):
-                continue
-            failed_frequency = int(
-                round(_number(profile.get("frequency_mhz")) or self.safe_frequency)
-            )
-            failed_voltage = int(
-                round(_number(profile.get("voltage_mv")) or self.safe_voltage)
-            )
-            radius = int(profile.get("profile_radius_mhz") or 0)
-            voltage_delta = int(profile.get("required_voltage_delta_mv") or 0)
-            if (
-                voltage_delta > 0
-                and abs(self.safe_frequency - failed_frequency) <= radius
-            ):
-                voltage = max(voltage, failed_voltage + voltage_delta)
-        return self.safe_frequency, voltage
+        return self.safe_frequency, self.safe_voltage
 
     def _failure_policy(self, reason: str) -> dict:
         reason = str(reason or "unknown")
-        if reason == "regulator_off":
+        if reason in {"regulator_off", "output_overcurrent", "power_fault", "hardware_fault"}:
             return {
-                "kind": "profile_electrical",
+                "kind": "output_overcurrent" if reason == "output_overcurrent" else "profile_electrical",
                 "derate_step_mhz": self.policy.derate_step_mhz,
                 "quarantine_seconds": self.policy.quarantine_seconds,
-                "required_voltage_delta_mv": self.policy.regulator_alternate_voltage_delta_mv,
+                "required_voltage_delta_mv": 0,
                 "profile_radius_mhz": max(5, self.policy.probation_release_step_mhz),
             }
         if reason == "zero_hash":
@@ -762,6 +761,43 @@ class RecoveryTracker:
             if current_frequency_mhz is not None
             else frequency
         )
+        current_voltage = int(current_voltage_mv) if current_voltage_mv is not None else voltage
+        upward = frequency > current_frequency or voltage > current_voltage
+        exact_safe = (frequency, voltage) == self.effective_safe_point(now)
+        electrical_constraints = [
+            profile for profile in self._active_profiles(now)
+            if profile.get("reason") in {"regulator_off", "output_overcurrent", "power_fault", "hardware_fault"}
+        ]
+        # A lower clock must not act as a loophole for a simultaneous VCORE boost.
+        # Neither legacy nor shadow mode disables confirmed electrical containment.
+        if upward and not exact_safe:
+            containing = [
+                profile for profile in electrical_constraints
+                if now < float(profile.get("containment_until", 0) or 0)
+            ]
+            if containing:
+                return CandidateAuthorization(
+                    False, "electrical fault containment prohibits upward frequency or voltage changes",
+                    self.policy.policy_mode, self.runtime_max_frequency,
+                    constraint_ids=tuple(str(item.get("constraint_id", "")) for item in containing),
+                )
+            if self.output_current_policy is not None and (
+                self.current_assessment is None or not self.current_assessment.valid
+                or self.current_assessment.pressure
+            ):
+                return CandidateAuthorization(
+                    False, "fresh regulator output-current headroom required for upward changes",
+                    self.policy.policy_mode, self.runtime_max_frequency,
+                )
+        if not exact_safe and any(
+            frequency >= int(profile.get("frequency_mhz") or 0)
+            and voltage >= int(profile.get("voltage_mv") or 0)
+            for profile in electrical_constraints
+        ):
+            return CandidateAuthorization(
+                False, "failed electrical operating region remains quarantined",
+                self.policy.policy_mode, self.runtime_max_frequency,
+            )
         if source in {"crash_recovery", "persisted_recovery_state"}:
             return CandidateAuthorization(
                 True,
@@ -1117,21 +1153,53 @@ class RecoveryTracker:
         now: float | None = None,
     ) -> CrashSignal | None:
         """Classify fast crash signatures from one telemetry response."""
-        if not self.policy.enabled or not isinstance(info, dict):
+        if not isinstance(info, dict):
             return None
         now = time.time() if now is None else now
 
-        power_fault = _truthy_fault(info.get("power_fault"))
+        resolved = resolve_output_current_policy(info, {
+            "regulator_current_warning_a": self.policy.regulator_current_warning_a,
+            "regulator_current_hard_limit_a": self.policy.regulator_current_hard_limit_a,
+        })
+        if resolved is not None:
+            previous = self.output_current_policy
+            self.output_current_policy = OutputCurrentPolicy(
+                warning_a=min(resolved.warning_a, previous.warning_a) if previous else resolved.warning_a,
+                hard_limit_a=min(resolved.hard_limit_a, previous.hard_limit_a) if previous else resolved.hard_limit_a,
+            )
+        elif (
+            (info.get("ASICModel") or info.get("asicModel"))
+            and (info.get("boardVersion") or info.get("board"))
+            and (info.get("version") or info.get("axeOSVersion"))
+        ):
+            # A caller must independently reject device-identity changes. Do not
+            # reinterpret an explicitly different board's current using Gamma units.
+            self.output_current_policy = None
+            self.current_assessment = None
+        if self.output_current_policy is not None:
+            self.current_assessment = assess_output_current(info, self.output_current_policy)
+            if self.current_assessment.hard_fault:
+                return CrashSignal(
+                    "output_overcurrent", "; ".join(self.current_assessment.reasons),
+                    restart_recommended=False, manual_hold=True,
+                    details={"output_current_a": self.current_assessment.current_a,
+                             "hard_limit_a": self.output_current_policy.hard_limit_a},
+                )
+
+        if not self.policy.enabled:
+            return None
+
+        power_fault = _firmware_fault(info, "power_fault", "powerFault")
         if power_fault:
             return CrashSignal(
-                "power_fault",
+                "output_overcurrent" if _overcurrent_fault(power_fault) else "power_fault",
                 f"Voltage regulator reported a power fault: {power_fault}",
                 restart_recommended=False,
                 manual_hold=True,
                 details={"fault": power_fault},
             )
 
-        hardware_fault = _truthy_fault(info.get("hardware_fault"))
+        hardware_fault = _firmware_fault(info, "hardware_fault", "hardwareFault", "asicFault")
         if hardware_fault:
             return CrashSignal(
                 "hardware_fault",
@@ -1388,6 +1456,7 @@ class RecoveryTracker:
             else ""
         )
         self.startup_release_allowed = self.hold
+        self.latched_fault_restart_at = None
         append_recovery_event(
             self.event_path,
             {
@@ -1421,6 +1490,51 @@ class RecoveryTracker:
                 "event": "recovery_failed",
                 "reason": reason,
                 "telemetry": safe_telemetry_snapshot(telemetry or {}),
+            },
+        )
+        self._save(now)
+
+    def classify_repeat_fault(
+        self,
+        signal: CrashSignal | None,
+        current_frequency,
+        current_voltage,
+        now: float | None = None,
+    ) -> str:
+        """Classify a manual-hold fault that the firmware is still reporting.
+
+        Returns ``"new"`` when the signal must be handled as a fresh crash,
+        ``"latched"`` when the same fault persists at the effective safe point
+        and no clearing restart has been issued yet, and ``"held"`` when it
+        persists after that restart.  A regulator fault latches until the board
+        reboots, so re-recording it on every poll would inflate the crash count
+        and cooldown without changing anything.
+        """
+        if signal is None or not signal.manual_hold or not self.hold:
+            return "new"
+        if str(self.hold_reason or "") != str(signal.message or ""):
+            return "new"
+        safe_frequency, safe_voltage = self.effective_safe_point()
+        try:
+            at_safe_point = (
+                int(round(float(current_frequency))) == int(safe_frequency)
+                and int(round(float(current_voltage))) == int(safe_voltage)
+            )
+        except (TypeError, ValueError):
+            return "new"
+        if not at_safe_point:
+            return "new"
+        return "held" if self.latched_fault_restart_at is not None else "latched"
+
+    def note_latched_fault_restart(self, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        self.latched_fault_restart_at = now
+        append_recovery_event(
+            self.event_path,
+            {
+                "event": "latched_fault_restart",
+                "hold_reason": self.hold_reason,
+                "crash_count": self.crash_count,
             },
         )
         self._save(now)
@@ -1471,6 +1585,7 @@ class RecoveryTracker:
         self.hold_reason = ""
         self.startup_release_allowed = False
         self.crash_count = 0
+        self.latched_fault_restart_at = None
         self.crash_budget_reset_at = now
         self.restart_timestamps.clear()
         self.zero_hash_since = None
@@ -1509,6 +1624,7 @@ class RecoveryTracker:
         self.runtime_max_frequency = self.configured_max_frequency
         self.cooldown_until = 0.0
         self.crash_count = 0
+        self.latched_fault_restart_at = None
         self.crash_budget_reset_at = 0.0
         self.last_crash_at = 0.0
         self.failed_profiles = []
@@ -1712,6 +1828,11 @@ class RecoveryTracker:
                         "legacy": bool(profile.get("legacy", legacy)),
                     }
                 )
+                if profile.get("reason") in {"regulator_off", "output_overcurrent", "power_fault", "hardware_fault"}:
+                    # Old versions prescribed an automatic +25 mV alternate
+                    # following regulator-off. Preserve quarantine, not that unsafe
+                    # prescription, when loading existing state.
+                    profile["required_voltage_delta_mv"] = 0
                 self.failed_profiles.append(profile)
             self.failure_history = [
                 item
@@ -1773,20 +1894,30 @@ def evaluate_recovery_health(
     recovery_frequency: float,
     recovery_voltage: float,
     policy: RecoveryPolicy,
+    output_current_policy: OutputCurrentPolicy | None = None,
 ) -> tuple[bool, list[str]]:
     """Return whether one telemetry poll is healthy enough for verification."""
     reasons = []
     if not isinstance(info, dict):
         return False, ["telemetry unavailable"]
 
-    power_fault = _truthy_fault(info.get("power_fault"))
-    hardware_fault = _truthy_fault(info.get("hardware_fault"))
+    power_fault = _firmware_fault(info, "power_fault", "powerFault")
+    hardware_fault = _firmware_fault(info, "hardware_fault", "hardwareFault", "asicFault")
     if power_fault:
         reasons.append(f"power fault: {power_fault}")
     if hardware_fault:
         reasons.append(f"hardware fault: {hardware_fault}")
     if bool(info.get("miningPaused", False)):
         reasons.append("mining paused")
+
+    current_policy = output_current_policy or resolve_output_current_policy(info, {
+        "regulator_current_warning_a": policy.regulator_current_warning_a,
+        "regulator_current_hard_limit_a": policy.regulator_current_hard_limit_a,
+    })
+    if current_policy is not None:
+        current = assess_output_current(info, current_policy)
+        if not current.valid or current.pressure:
+            reasons.extend(current.reasons)
 
     actual_voltage = _number(info.get("coreVoltageActual"))
     if actual_voltage is None:
@@ -1820,18 +1951,26 @@ def evaluate_recovery_health(
         elif fan_rpm <= 0 and (temp is None or temp >= 40.0):
             reasons.append("fan RPM is zero")
 
-    hash_values = [
-        value
-        for value in (
-            _number(info.get("hashRate")),
-            _number(info.get("hashRate_1m")),
-        )
-        if value is not None
-    ]
-    observed_hash = max(hash_values) if hash_values else None
+    # Moving averages remain high after a latched power shutdown and must never
+    # stand in for fresh hashing evidence during recovery qualification.
+    observed_hash = _number(info.get("hashRate"))
     required_hash = max(1.0, float(expected_hashrate or 0.0) * policy.min_hashrate_ratio)
     if observed_hash is None or observed_hash < required_hash:
         value_text = "unavailable" if observed_hash is None else f"{observed_hash:.0f} GH/s"
         reasons.append(f"hashrate {value_text} below {required_hash:.0f} GH/s")
+
+    monitor = info.get("hashrateMonitor")
+    if monitor is not None:
+        asics = monitor.get("asics") if isinstance(monitor, dict) else None
+        if not isinstance(asics, list) or not asics:
+            reasons.append("ASIC domain telemetry unavailable")
+        else:
+            for asic in asics:
+                domains = asic.get("domains") if isinstance(asic, dict) else None
+                if not isinstance(domains, list) or not domains or any(
+                    _number(value) is None or _number(value) <= 0 for value in domains
+                ):
+                    reasons.append("ASIC domains are unavailable or not all hashing")
+                    break
 
     return not reasons, reasons

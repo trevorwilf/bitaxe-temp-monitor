@@ -5,6 +5,9 @@ from capabilities import (
     capability_context,
     lookup_capability,
     parse_firmware_version,
+    OutputCurrentPolicy,
+    resolve_output_current_policy,
+    assess_output_current,
 )
 
 
@@ -22,6 +25,7 @@ def gamma_info(**updates):
         "expectedHashrate": 1070,
         "temp": 52,
         "power": 19,
+        "current": 12000,
         "voltage": 5200,
         "fanspeed": 60,
         "fanrpm": 5000,
@@ -32,6 +36,31 @@ def gamma_info(**updates):
 
 
 class CapabilityRegistryTests(unittest.TestCase):
+    def test_current_units_and_thresholds_are_board_specific(self):
+        policy = resolve_output_current_policy(gamma_info())
+        self.assertEqual(assess_output_current(gamma_info(current=23000), policy).current_a, 23.0)
+        self.assertTrue(assess_output_current(gamma_info(current=25000), policy).pressure)
+        self.assertTrue(assess_output_current(gamma_info(current=27000), policy).hard_fault)
+        for changes in ({"boardVersion": "602"}, {"boardVersion": "999"},
+                        {"ASICModel": "BM1366"}, {"version": "v3.0.0"}):
+            self.assertIsNone(resolve_output_current_policy(gamma_info(**changes)))
+
+    def test_current_missing_nonfinite_or_negative_fails_closed(self):
+        for value in (None, float("nan"), float("inf"), -1, True, "NaN"):
+            info = gamma_info(current=value)
+            policy = resolve_output_current_policy(info)
+            self.assertFalse(assess_output_current(info, policy).valid)
+
+    def test_current_policy_cannot_raise_hardware_guards(self):
+        policy = resolve_output_current_policy(gamma_info(), {
+            "regulator_current_warning_a": 100, "regulator_current_hard_limit_a": 100,
+        })
+        self.assertEqual((policy.warning_a, policy.hard_limit_a), (25, 27))
+        with self.assertRaises(ValueError):
+            OutputCurrentPolicy(hard_limit_a=30)
+        context = capability_context(gamma_info())
+        self.assertIsNotNone(resolve_output_current_policy(context))
+
     def test_gamma_601_active_capability_is_registered(self):
         assessment = assess_capability(
             gamma_info(),

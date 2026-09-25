@@ -25,6 +25,110 @@ CONTROL_MODES = frozenset({"commission", "active"})
 KNOWN_MODES = frozenset({"observe", "commission", "active"})
 
 
+@dataclass(frozen=True)
+class OutputCurrentAssessment:
+    valid: bool
+    current_a: Optional[float]
+    pressure: bool
+    hard_fault: bool
+    reasons: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class OutputCurrentPolicy:
+    """Software guard below the verified Gamma 601 TPS546 30 A trip.
+
+    This is *output* current, not 5 V input current. Never infer units from the
+    numeric magnitude, derive current from reported watts, or change hardware
+    protection registers. The sampled guard cannot exclude sub-sample peaks.
+    """
+
+    warning_a: float = 25.0
+    hard_limit_a: float = 27.0
+    telemetry_field: str = "current"
+    scale_to_amps: float = 0.001
+
+    def __post_init__(self):
+        if not (
+            math.isfinite(self.warning_a)
+            and math.isfinite(self.hard_limit_a)
+            and 0 < self.warning_a <= 25.0
+            and self.warning_a <= self.hard_limit_a <= 27.0
+        ):
+            raise ValueError("current limits must be positive, warning <= hard, and <=25/27 A")
+        if self.telemetry_field != "current" or self.scale_to_amps != 0.001:
+            raise ValueError("verified Gamma 601 telemetry is current in output milliamps")
+
+    def assess_amps(self, value) -> OutputCurrentAssessment:
+        try:
+            current = float(value) if value is not None and not isinstance(value, bool) else None
+        except (TypeError, ValueError, OverflowError):
+            current = None
+        if current is None or not math.isfinite(current) or current < 0:
+            return OutputCurrentAssessment(
+                False, None, False, False, ("regulator output current unavailable or invalid",)
+            )
+        hard = current >= self.hard_limit_a
+        pressure = current >= self.warning_a
+        reasons = (
+            (f"regulator output current {current:.3f} A reaches hard guard {self.hard_limit_a:.3f} A",)
+            if hard else
+            (f"regulator output current {current:.3f} A reaches exploration guard {self.warning_a:.3f} A",)
+            if pressure else ()
+        )
+        return OutputCurrentAssessment(True, current, pressure, hard, reasons)
+
+
+def resolve_output_current_policy(
+    system_info: dict, config: Optional[dict] = None,
+) -> Optional[OutputCurrentPolicy]:
+    """Return policy only for the exact board/firmware with verified units.
+
+    Other Gamma boards intentionally do not inherit the 601 current semantics.
+    Invalid manually edited config cannot raise or disable these guards.
+    """
+    info = system_info if isinstance(system_info, dict) else {}
+    firmware = parse_firmware_version(
+        info.get("version") or info.get("axeOSVersion") or info.get("firmware_version")
+    )
+    if not (
+        _normalized_asic(info.get("ASICModel") or info.get("asicModel") or info.get("asic_model")) == "BM1370"
+        and _normalized_board(info.get("boardVersion") or info.get("board") or info.get("board_version")) == "601"
+        and firmware is not None and firmware[0] == 2
+    ):
+        return None
+    settings = config if isinstance(config, dict) else {}
+
+    def limit(key, maximum):
+        value = settings.get(key, maximum)
+        try:
+            numeric = float(value) if not isinstance(value, bool) else maximum
+        except (TypeError, ValueError, OverflowError):
+            numeric = maximum
+        return min(maximum, numeric) if math.isfinite(numeric) and numeric > 0 else maximum
+
+    hard = limit("regulator_current_hard_limit_a", 27.0)
+    warning = min(hard, limit("regulator_current_warning_a", 25.0))
+    return OutputCurrentPolicy(warning_a=warning, hard_limit_a=hard)
+
+
+def output_current_amps(info: dict, policy: Optional[OutputCurrentPolicy]):
+    if policy is None or not isinstance(info, dict):
+        return None
+    value = info.get(policy.telemetry_field)
+    try:
+        amps = float(value) * policy.scale_to_amps if value is not None and not isinstance(value, bool) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return policy.assess_amps(amps).current_a
+
+
+def assess_output_current(
+    info: dict, policy: OutputCurrentPolicy,
+) -> OutputCurrentAssessment:
+    return policy.assess_amps(output_current_amps(info, policy))
+
+
 def _text(value) -> str:
     return str(value or "").strip()
 
@@ -178,6 +282,7 @@ def capability_context(
         "firmware_version": _text(firmware),
         "firmware_major": version[0] if version else None,
         "asic_count": capability.asic_count if capability else None,
+        "output_current_unit": "mA" if resolve_output_current_policy(system_info) else None,
     }
     fingerprint_input = json.dumps(
         context,

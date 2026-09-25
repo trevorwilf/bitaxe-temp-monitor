@@ -266,12 +266,24 @@ The managed hosted-solo groups are:
 
 | Priority | Service | Primary | AxeOS fallback | Found-block fee |
 |---:|---|---|---|---:|
-| 1 | Braiins Bitcoin Solo | `solo.stratum.braiins.com:3333` | `solo.stratum.braiins.com:443` | 0.5% |
-| 2 | Solo CKPool Bitcoin | `stratum.ckpool.org:3333` | Mirrors the geographically routed primary | 2% |
+| 1 | Braiins Bitcoin Solo | `solo.stratum.braiins.com:3333` | `stratum.ckpool.org:3333` | 0.5% |
+| 2 | Solo CKPool Bitcoin | `stratum.ckpool.org:3333` | `solo.stratum.braiins.com:3333` | 2% |
 
 The Stratum username is the resolved BTC wallet address. No pool account is
 required. Braiins is selected first when healthy because pool groups are evaluated
-lowest-fee-first; CKPool remains an independent group for controller-level failover.
+lowest-fee-first. Both presets install the other provider in AxeOS's fallback slot,
+so provider failover does not depend on the tuner running. Both endpoints use
+plain TCP Stratum V1; the fallback provider's own found-block fee applies there.
+To explicitly use CKPool as primary and Braiins as fallback, apply the named
+**Solo CKPool Bitcoin** preset rather than the automatic coin selector. Automatic
+coin selection remains lowest-fee-first and can choose Braiins again when healthy.
+Existing saved groups are not silently overwritten by a software update: save the
+BTC Solo Setup again to refresh the managed presets, then apply the desired preset
+to update and restart the miner. Test both endpoints before switching.
+Pool application supports both legacy flat settings and the indexed `pools` API
+used by ESP-Miner v2.15.1. It preserves the selected slots' protocol, TLS, and
+difficulty options and verifies saved endpoint/user readback before restarting.
+An HTTP success response alone is not treated as a successful pool change.
 Saving the setup is idempotent and preserves every non-BTC wallet and non-managed
 pool group. Personal addresses remain in ignored `config.json`, not in source or
 `config.example.json`.
@@ -630,7 +642,7 @@ Important recovery settings are available in **Global Settings**:
 | `recovery_policy_mode` | `adaptive` | `legacy`, decision-only `shadow`, or enforced adaptive constraints |
 | `recovery_probation_healthy_windows` | `3` | Complete preflight-qualified boundary windows required per release step |
 | `recovery_probation_release_step_mhz` | `5` | Frequency headroom released after each probation qualification |
-| `recovery_regulator_alternate_voltage_delta_mv` | `25` | Minimum alternate voltage delta when retrying near a regulator-collapse point |
+| `recovery_regulator_alternate_voltage_delta_mv` | `25` | Legacy compatibility setting; no automatic voltage boost after electrical failure |
 | `recovery_zero_hash_quarantine_seconds` | `3600` | Local constraint lifetime for confirmed zero-hash failures |
 | `recovery_unexpected_reset_quarantine_seconds` | `21600` | Constraint lifetime for resets and API-outage resets |
 | `recovery_recurrence_window_seconds` | `86400` | Window used to recognize a repeated related failure |
@@ -640,9 +652,11 @@ Important recovery settings are available in **Global Settings**:
 Adaptive recovery treats the original fixed frequency cap as containment, not a
 permanent diagnosis. After cooldown, complete windows at the current boundary must
 pass every ordinary optimizer preflight gate before the cap is released in small
-steps. A regulator-off collapse also quarantines the failed frequency/voltage pairing:
-when that frequency is eventually retried, the candidate must use the configured
-alternate-voltage delta. Confirmed zero hash gets a shorter localized constraint;
+steps. A regulator-off or output-overcurrent event quarantines the failed load
+region, including higher frequency/higher voltage combinations. It does **not**
+prescribe an automatic voltage increase. Recovery retains the fixed safe pair,
+and electrical containment cannot combine a frequency decrease with a voltage
+increase. Confirmed zero hash gets a shorter localized constraint;
 unplanned resets get a system-level constraint; explicit firmware power or hardware
 faults enter manual safe hold. A related second failure inside the recurrence window
 uses the longer escalation containment. Every live tuner write, plus the manual
@@ -655,7 +669,35 @@ expiry, so upgrading the controller cannot release a live safety boundary.
 
 The legacy repeated-flatline/history recovery remains available only when
 `crash_recovery_enabled` is disabled. It is superseded by the fault-aware path during
-normal operation.
+normal operation. Disabling that optional recovery path does not disable the
+instantaneous current or thermal guards.
+
+### Regulator output-current protection
+
+For the registered Gamma 601 / BM1370 / AxeOS 2.x combination, the API's `current`
+field is interpreted as regulator **output milliamperes**, not 5 V input current.
+Unknown hardware does not inherit these units. The controller records normalized
+mean, p95, maximum, and slope in amperes; one invalid current sample invalidates
+current evidence for the window.
+
+| Setting | Default | Behavior |
+|---|---:|---|
+| `regulator_current_warning_a` | `25.0` | At or above this value, stop upward frequency/VCORE exploration and qualification |
+| `regulator_current_hard_limit_a` | `27.0` | At or above this value, abort the timing episode and contain the load immediately |
+
+These software thresholds may be lowered, not raised above 25/27 A. Every upward
+settings write rechecks fresh identity, firmware context, current, live mining,
+fault flags, and the caller's hard safety limits—including startup, commissioning,
+and **Apply Best Settings**. Lowering the load remains possible during a fault.
+Missing current pauses learning; it never suppresses another thermal or electrical
+fault. A 5-second poll cannot catch every fast transient, so this is an additional
+guard, not a replacement for firmware/regulator protections.
+
+Recovery qualification requires current live hashrate and measured VCORE; a high
+one-minute average with zero live hash cannot qualify. Before an electrical-fault
+recovery restart, after reducing the load, a bounded best-effort log read records
+only recognized TPS status register values and fault labels. Retained firmware
+logs may describe an older event and are never used alone to authorize a write.
 
 ### Domain-aware timing-margin recovery
 
@@ -686,13 +728,35 @@ is qualified. A qualified result creates a persisted, expiring voltage floor for
 frequency and higher frequencies, preventing the optimizer from immediately returning
 to the known-low-margin pairing.
 
-The diagnosis is bounded. It stops at the miner's configured voltage ceiling or after
-the configured maximum boost/no-improvement allowance. An unsafe or ineffective probe
-rolls VCORE back, reduces frequency, and places the failed exact frequency/voltage
-pair on cooldown. A material outdoor or ASIC-temperature change can permit a later
-retry because thermal environment changes silicon timing margin. Ordinary frequency
-candidates are checked against both learned floors and exact-pair cooldowns before
-any device write.
+Collapsed-domain diagnosis uses a persisted episode: at most five voltage rungs,
+at most +25 mV above its original baseline, and at most 20 minutes. Flat intermediate
+responses do not end this ladder early. For example, a domain recovering only at
+1225 mV can be discovered from a 1200 or 1215 mV origin if independent safety checks
+continue to pass. Temperature-trend settling is a temporary deferral, not evidence
+that the exact frequency/voltage pair deserves an hour-long rejection. Deferrals
+consume the same deadline; noise and process restarts cannot renew the budget.
+
+Unhealthy diagnostic windows default to 60 seconds. They never count as optimizer,
+commissioning, hardened-profile, or saved-best evidence. A recovered candidate must
+then pass at least two independent 180-second windows: all four Gamma domains
+productive, weakest/strongest domain ratio at least 0.80, expected-hashrate yield
+at least 0.90, acceptable errors, and complete measured readback/current evidence.
+This is provisional recovery—not a long-term stability claim. Normal healthy
+optimization windows retain their configured duration.
+
+If the safe ladder is exhausted, one voltage-first reapproach is allowed from a
+previously verified healthy lower-frequency anchor. The anchor requires at least
+360 seconds of consecutive healthy evidence. Without that evidence, no anchor is
+invented. There is no A-B-A return to an already collapsed baseline. Existing
+healthy-domain error/yield comparisons retain their bounded A-B-A verification.
+Hard faults always hand control to containment without another voltage increase.
+Episode deadlines are checked at sample cadence and produce a lower-load fallback
+with a separate five-minute deferral, not a fabricated hardware-failure record.
+
+Real failed diagnostics use context-specific cooldowns; hard electrical faults use
+quarantine that cannot be released merely by a weather change. Firmware, cooling,
+or current-limit changes retire current qualification while keeping old evidence
+as history. External operator setting changes relinquish active control.
 
 This prevents the former 895/1,175 → 900/1,175 loop in which 895 MHz could be called
 “recovered” solely because errors were near zero even though one ASIC domain had
@@ -705,14 +769,23 @@ near-zero fractions, min/max and min/median ratios, collapsed-domain indexes, ph
 decisions, voltage-safety gates, and learned floors are also exposed through the
 structured journal, legacy metrics CSV, and `GET /api/autotune/status`.
 
-Important settings are available in both Global Settings UIs:
+Timing settings below are validated configuration keys. Newly added episode/current
+keys can also be supplied through per-device policy overrides; they do not require
+a dedicated control in the Global Settings dialog.
 
 | Setting | Default | Purpose |
 |---|---:|---|
 | `hypertune_timing_margin_enabled` | `true` | Enables the Active-mode timing-margin controller |
 | `hypertune_timing_voltage_step_mv` | `5` | VCORE change for one same-frequency diagnostic step |
 | `hypertune_timing_max_voltage_boost_mv` | `25` | Maximum bounded boost above the failed baseline |
-| `hypertune_timing_max_no_improvement_steps` | `2` | Non-improving steps allowed before rollback/derate |
+| `hypertune_timing_max_no_improvement_steps` | `2` | Legacy healthy-domain error/yield probes only; does not truncate a collapsed-domain ladder |
+| `hypertune_timing_max_episode_seconds` | `1200` | Absolute episode wall-clock cap, including deferrals and retry |
+| `hypertune_timing_max_episode_voltage_steps` | `5` | Maximum bounded voltage ladder rungs |
+| `hypertune_timing_diagnostic_window_seconds` | `60` | Failed-rung diagnostic duration (60–90 seconds) |
+| `hypertune_timing_qualification_window_seconds` | `180` | Minimum full recovered-candidate window duration |
+| `hypertune_timing_min_recovery_domain_ratio` | `0.80` | Recovery-specific weakest/strongest domain ratio |
+| `hypertune_timing_min_recovery_yield_ratio` | `0.90` | Recovery-specific measured/expected hashrate fraction |
+| `hypertune_timing_domain_reapproach_enabled` | `true` | Allows at most one verified lower-frequency, voltage-first reapproach |
 | `hypertune_timing_confirmation_windows` | `2` | Repeated healthy windows required to learn a voltage floor |
 | `hypertune_timing_error_trigger_windows` | `1` | Consecutive excessive-error windows required to act |
 | `hypertune_timing_domain_trigger_windows` | `1` | Consecutive domain-degradation windows required to act |
@@ -748,9 +821,9 @@ fingerprint, so a controller restart does not lose the handoff.
 
 On upgrade to the settling-aware rejection policy, cooldown/frontier counts created
 by the former immediate-slope rule are marked superseded and released. Their reason
-remains in the state file for audit, and conservative learned voltage floors remain
-available, but a historical false transient cannot harden a lower maximum under the
-new policy.
+remains in the state file for audit. The episode-policy schema upgrade retains old
+weaker-qualified floors as historical evidence, not current authority; a historical
+false transient cannot harden a lower maximum under the new policy.
 
 VCORE tests now distinguish thermal settling from steady-state qualification.
 During the settling windows, hard gates remain immediate: ASIC/VR temperature
@@ -758,8 +831,9 @@ limits and guardbands, power, input voltage, firmware fault/pause state, fan
 tachometer (when enabled and under cooling pressure), VCORE ceiling, and readback integrity can all abort a trial. Only the
 ordinary near-zero steady-state slope gate is relaxed, and separate runaway-slope
 limits still apply. Once settled, a multi-window temperature regression and the
-domain/error/hash-yield comparison must pass. A successful candidate then follows
-an A-B-A sequence:
+domain/error/hash-yield comparison must pass. Healthy-domain error/yield candidates
+then follow an A-B-A sequence (collapsed-domain recovery uses the stronger
+non-retriggering qualification described above):
 
 1. **A:** record the original frequency/VCORE behavior;
 2. **B:** apply the bounded VCORE increase and require settled improvement;
@@ -793,7 +867,7 @@ promoted when it improves efficiency without crossing that measured TH/s floor.
 | `hypertune_timing_settling_max_temperature_slope_c_per_min` | `0.75` | Immediate ASIC runaway limit during settling |
 | `hypertune_timing_settling_max_vr_temperature_slope_c_per_min` | `1.0` | Immediate VR runaway limit during settling |
 | `hypertune_timing_thermal_regression_windows` | `4` | Settled samples retained for the thermal trend gate |
-| `hypertune_timing_aba_verification_enabled` | `true` | Requires the complete A-B-A-B voltage response before learning a floor |
+| `hypertune_timing_aba_verification_enabled` | `true` | Requires A-B-A-B for healthy-domain error/yield probes, never a return to a dead-domain baseline |
 | `hypertune_maximum_soak_enabled` | `true` | Parks a confirmed maximum for long-horizon hardening |
 | `hypertune_maximum_soak_require_restart_qualification` | `true` | Delays efficiency descent until restart qualification |
 | `hypertune_efficiency_noninferiority_margin_pct` | `0.5` | Minimum statistical TH/s margin protected during efficiency descent |
@@ -872,6 +946,11 @@ Each miner row has two independent controls:
   policy keys. Hardware bounds such as `min_freq`, `max_freq`, `max_temp`, and
   `max_watts` remain ordinary per-miner fields. Weather location, daily resets,
   log destinations, and other process-wide settings cannot be overridden per miner.
+- `hard_max_watts` (optional): the absolute power trip used by the instantaneous
+  and averaged safety derates. `max_watts` is the tuner's power *budget*: the
+  optimizer stops exploring at 95% of it. When `hard_max_watts` is blank the
+  derates trip at `max_watts`, as before. Example: `max_watts: 47` with
+  `hard_max_watts: 45` explores up to about 44.7 W and derates above 45 W.
 
 For example:
 
@@ -1217,6 +1296,7 @@ Important optimizer settings are available in **Global Settings**:
 | `hypertune_coarse_frequency_step_mhz` | `25` | Initial frequency search step |
 | `frequency_step` | `5` | Minimum fine-search and safety adjustment step |
 | `hypertune_voltage_step_mv` | `5` | Small diagnosed voltage-probe/descent step |
+| `hypertune_max_voltage_climb_mv` | `0` | Cap on how far a voltage climb may rise above its bridge origin before rolling back without a frequency gain (`0` = bounded only by `max_volt` and the safety gates) |
 | `hypertune_challenger_confirmations` | `2` | Independent A-B-A wins required to promote a challenger |
 | `hypertune_qualification_windows` | `3` | Stable windows required to persist a final profile |
 | `hypertune_noise_floor_pct` | `0.5` | Minimum material hashrate difference before a trial can win |

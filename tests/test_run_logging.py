@@ -236,6 +236,52 @@ class RunLoggerTests(unittest.TestCase):
             logger.health()["incidents_coalesced"], 1
         )
 
+    def test_current_statistics_preserve_unknowns_and_survive_session_restart(self):
+        point = {"frequency_mhz": 950, "voltage_mv": 1225}
+        for samples in (
+            [{"output_current_a": None}, {"output_current_a": float("nan")}],
+            [{"output_current_a": 23, "output_current_p95_a": 23.5,
+              "output_current_max_a": 24, "output_current_slope_a_per_min": -0.1,
+              "window_kind": "diagnostic", "window_duration_seconds": 90}],
+            [{"output_current_a": 24, "output_current_p95_a": 24.2,
+              "output_current_max_a": 24.5, "output_current_slope_a_per_min": 0.2,
+              "window_kind": "qualification", "window_duration_seconds": 180}],
+        ):
+            logger = RunLogger(self.temp_dir.name, "miner", "active")
+            for sample in samples:
+                logger.emit("window_completed", {"observation": {
+                    "point": point, "median_hashrate_ghs": 1900, **sample,
+                }})
+            logger.close("test_complete")
+            summary_path = next((Path(self.temp_dir.name) / "structured" / "summaries").glob("daily-*.json"))
+            row = json.loads(summary_path.read_text(encoding="utf-8"))["points"]["950/1225"]
+            if len(samples) == 2:
+                self.assertIsNone(row["output_current_a_mean"])
+                self.assertIsNone(row["output_current_max_a"])
+                self.assertEqual(row["output_current_samples"], 0)
+        self.assertEqual(row["windows"], 4)
+        self.assertEqual(row["qualification_windows"], 3)
+        self.assertEqual(row["diagnostic_windows"], 1)
+        self.assertEqual(row["observed_duration_seconds"], 270)
+        self.assertEqual(row["output_current_a_mean"], 23.5)
+        self.assertEqual(row["output_current_samples"], 2)
+        self.assertEqual(row["output_current_p95_a_max"], 24.2)
+        self.assertEqual(row["output_current_max_a"], 24.5)
+        self.assertEqual(row["output_current_slope_a_per_min_max"], 0.2)
+
+    def test_current_fault_incidents_always_preserve_prefault_samples(self):
+        logger = RunLogger(self.temp_dir.name, "miner", "active")
+        logger.record_sample({"output_current_a": 26.5, "current": 26500})
+        first = logger.dump_incident("output_overcurrent", {"fault": True})
+        second = logger.dump_incident("output_overcurrent", {"fault": True})
+        logger.close("test_complete")
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        root = Path(self.temp_dir.name) / "structured" / "incidents"
+        self.assertEqual(len(list(root.glob("*.json"))), 2)
+        incident = json.loads(next(root.glob(f"incident-{first}.json")).read_text(encoding="utf-8"))
+        self.assertEqual(incident["samples"][0]["telemetry"]["output_current_a"], 26.5)
+
 
 if __name__ == "__main__":
     unittest.main()

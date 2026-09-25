@@ -209,7 +209,7 @@ def normalize_bitcoin_mainnet_address(value):
 
 
 def bitcoin_solo_pool_groups():
-    """Return the managed hosted-solo presets used by first-class BTC setup."""
+    """Return hosted-solo presets with independent, on-device pool failover."""
     return [
         {
             "name": "Braiins Bitcoin Solo",
@@ -219,8 +219,8 @@ def bitcoin_solo_pool_groups():
             "stratumPort": 3333,
             "stratumUser": WALLET_PLACEHOLDER,
             "stratumPassword": "x",
-            "fallbackStratumURL": "solo.stratum.braiins.com",
-            "fallbackStratumPort": 443,
+            "fallbackStratumURL": "stratum.ckpool.org",
+            "fallbackStratumPort": 3333,
             "fallbackStratumUser": WALLET_PLACEHOLDER,
             "fallbackStratumPassword": "x",
         },
@@ -232,10 +232,10 @@ def bitcoin_solo_pool_groups():
             "stratumPort": 3333,
             "stratumUser": WALLET_PLACEHOLDER,
             "stratumPassword": "x",
-            "fallbackStratumURL": "",
-            "fallbackStratumPort": "",
-            "fallbackStratumUser": "",
-            "fallbackStratumPassword": "",
+            "fallbackStratumURL": "solo.stratum.braiins.com",
+            "fallbackStratumPort": 3333,
+            "fallbackStratumUser": WALLET_PLACEHOLDER,
+            "fallbackStratumPassword": "x",
         },
     ]
 
@@ -829,6 +829,8 @@ def get_default_config():
         "hypertune_cooling_profile": "default",
         "hypertune_coarse_frequency_step_mhz": 25,
         "hypertune_voltage_step_mv": 5,
+        # 0 = a voltage climb is bounded only by max_volt and the safety gates.
+        "hypertune_max_voltage_climb_mv": 0,
         "hypertune_challenger_confirmations": 2,
         "hypertune_qualification_windows": 3,
         "hypertune_noise_floor_pct": 0.5,
@@ -929,6 +931,13 @@ def get_default_config():
         "hypertune_timing_settling_max_vr_temperature_slope_c_per_min": 1.0,
         "hypertune_timing_thermal_regression_windows": 4,
         "hypertune_timing_aba_verification_enabled": True,
+        "hypertune_timing_max_episode_seconds": 1200,
+        "hypertune_timing_max_episode_voltage_steps": 5,
+        "hypertune_timing_diagnostic_window_seconds": 60,
+        "hypertune_timing_qualification_window_seconds": 180,
+        "hypertune_timing_min_recovery_domain_ratio": 0.80,
+        "hypertune_timing_min_recovery_yield_ratio": 0.90,
+        "hypertune_timing_domain_reapproach_enabled": True,
         # Long-horizon, per-device accreditation. A frontier winner is only a
         # candidate until it has survived a continuous soak, independent days,
         # planned restart verification, and (for automatic restoration) a
@@ -987,6 +996,10 @@ def get_default_config():
         "recovery_poll_seconds": 5,
         "recovery_min_input_voltage_mv": 4750.0,
         "recovery_min_hashrate_ratio": 0.50,
+        # Verified Gamma 601 output-current guards; these never alter the TPS546
+        # hardware warning/trip registers and may only be lowered by operators.
+        "regulator_current_warning_a": 25.0,
+        "regulator_current_hard_limit_a": 27.0,
         # Pool share-flow watch: restart a healthy-looking miner whose shares
         # the pool has stopped accepting (stratum-session desync).
         "recovery_share_stall_enabled": True,
@@ -1055,6 +1068,7 @@ def _new_miner(miner_type, ip, nickname="", mac=""):
         "start_volt": "",
         "max_temp": "",
         "max_watts": "",
+        "hard_max_watts": "",
         "max_vr_temp": "",
         "max_error_pct": DEFAULT_MAX_ERROR_PCT,
         "target_hashrate": "",
@@ -1072,6 +1086,7 @@ _INTEGER_SETTINGS = {
     "autotune_settle_time": (0, 3600),
     "hypertune_coarse_frequency_step_mhz": (1, 1000),
     "hypertune_voltage_step_mv": (1, 1000),
+    "hypertune_max_voltage_climb_mv": (0, 1000),
     "hypertune_challenger_confirmations": (1, 20),
     "hypertune_qualification_windows": (1, 1000),
     "hypertune_event_queue_size": (10, 1000000),
@@ -1107,6 +1122,10 @@ _INTEGER_SETTINGS = {
     "hypertune_timing_evidence_ttl_seconds": (60, 2592000),
     "hypertune_timing_learned_floor_ttl_seconds": (60, 31536000),
     "hypertune_timing_max_records": (10, 100000),
+    "hypertune_timing_max_episode_seconds": (60, 1200),
+    "hypertune_timing_max_episode_voltage_steps": (1, 5),
+    "hypertune_timing_diagnostic_window_seconds": (60, 90),
+    "hypertune_timing_qualification_window_seconds": (180, 3600),
     "hardened_profile_min_eligible_windows": (1, 1000000),
     "hardened_profile_min_recent_eligible_windows": (1, 1000),
     "hardened_profile_required_distinct_days": (1, 3660),
@@ -1153,6 +1172,8 @@ _FLOAT_SETTINGS = {
     "hashrate_drop_threshold_pct": (0.0, 100.0),
     "recovery_min_input_voltage_mv": (3000.0, 6000.0),
     "recovery_min_hashrate_ratio": (0.05, 1.0),
+    "regulator_current_warning_a": (1.0, 25.0),
+    "regulator_current_hard_limit_a": (1.0, 27.0),
     "hypertune_noise_floor_pct": (0.0, 25.0),
     "hypertune_efficiency_hashrate_tolerance_pct": (0.0, 25.0),
     "hypertune_efficiency_noninferiority_margin_pct": (0.0, 25.0),
@@ -1184,6 +1205,8 @@ _FLOAT_SETTINGS = {
     "hypertune_timing_retry_backoff_multiplier": (1.0, 100.0),
     "hypertune_timing_settling_max_temperature_slope_c_per_min": (0.0, 100.0),
     "hypertune_timing_settling_max_vr_temperature_slope_c_per_min": (0.0, 100.0),
+    "hypertune_timing_min_recovery_domain_ratio": (0.80, 1.0),
+    "hypertune_timing_min_recovery_yield_ratio": (0.90, 1.0),
     "hardened_profile_soak_hours": (0.0, 8760.0),
     "hardened_profile_weather_guardband_c": (0.0, 50.0),
     "hardened_profile_min_weather_span_c": (0.0, 100.0),
@@ -1221,6 +1244,7 @@ _BOOLEAN_SETTINGS = {
     "hypertune_cooling_pressure_enabled",
     "hypertune_timing_margin_enabled",
     "hypertune_timing_aba_verification_enabled",
+    "hypertune_timing_domain_reapproach_enabled",
     "hardened_profiles_enabled",
     "hardened_profile_auto_restart_tests_enabled",
     "hardened_profile_require_weather_match",
@@ -1258,6 +1282,8 @@ PER_DEVICE_POLICY_KEYS = frozenset(
         "recovery_poll_seconds",
         "recovery_min_input_voltage_mv",
         "recovery_min_hashrate_ratio",
+        "regulator_current_warning_a",
+        "regulator_current_hard_limit_a",
         "recovery_share_stall_enabled",
         "recovery_share_stall_seconds",
         "recovery_share_reject_storm_count",
@@ -1356,6 +1382,11 @@ def validate_global_settings(settings):
             if not isinstance(settings[key], bool):
                 raise ValueError(f"{key} must be true or false.")
             validated[key] = settings[key]
+
+    warning = validated.get("regulator_current_warning_a")
+    hard = validated.get("regulator_current_hard_limit_a")
+    if warning is not None and hard is not None and warning > hard:
+        raise ValueError("regulator_current_warning_a must not exceed regulator_current_hard_limit_a.")
 
     retry_base = validated.get("hypertune_timing_retry_cooldown_seconds")
     retry_maximum = validated.get(
@@ -1547,7 +1578,14 @@ def validate_tuning_settings(miner):
         "recovery_freq",
         "recovery_volt",
     )
-    float_fields = ("max_temp", "max_watts", "max_vr_temp", "max_error_pct", "target_hashrate")
+    float_fields = (
+        "max_temp",
+        "max_watts",
+        "hard_max_watts",
+        "max_vr_temp",
+        "max_error_pct",
+        "target_hashrate",
+    )
     required = {"min_freq", "max_freq", "min_volt", "max_volt", "max_temp", "max_watts"}
 
     for key in integer_fields:

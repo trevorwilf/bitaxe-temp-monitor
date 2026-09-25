@@ -24,6 +24,44 @@ def event(sequence, event_type, **correlation):
 
 
 class ReplayAuditTests(unittest.TestCase):
+    def test_current_replay_separates_pressure_fault_and_unknown_without_inference(self):
+        rows = []
+        for sequence, values in enumerate((
+            {},
+            {"output_current_a": float("nan")},
+            {"output_current_a": 23, "output_current_max_a": 25},
+            {"output_current_a": 24, "output_current_max_a": 27},
+        ), 1):
+            row = event(sequence, "window_completed")
+            row["payload"] = {"observation": {"power_w": 20, **values}}
+            rows.append(row)
+        report = replay_policy(rows, limits={
+            "regulator_current_warning_a": 25,
+            "regulator_current_hard_limit_a": 27,
+        })
+        self.assertEqual([row["sequence"] for row in report["inconclusive_output_current_windows"]], [1, 2])
+        self.assertEqual([row["sequence"] for row in report["output_current_pressure_windows"]], [3, 4])
+        self.assertEqual(report["hard_safety_violations"][0]["sequence"], 4)
+        self.assertEqual(report["hard_safety_violations"][0]["failed"], ["output_current_hard_limit_a"])
+        self.assertFalse(report["policy_invariants"]["output_current_evidence_conclusive"])
+        legacy = replay_policy(rows[:2])
+        self.assertEqual(legacy["inconclusive_output_current_windows"], [])
+        self.assertEqual(legacy["hard_safety_violations"], [])
+
+    def test_short_diagnostic_windows_are_not_replayed_as_qualification(self):
+        point = {"frequency_mhz": 930, "voltage_mv": 1225}
+        started = event(1, "timing_margin_probe_requested")
+        started["payload"] = {"point": point}
+        rows = [started]
+        for sequence, kind in enumerate(("diagnostic", "diagnostic", "qualification"), 2):
+            row = event(sequence, "window_completed")
+            row["payload"] = {"observation": {"point": point, "window_kind": kind}}
+            rows.append(row)
+        report = replay_policy(rows, settling_windows=0)
+        self.assertEqual(report["diagnostic_window_count"], 2)
+        self.assertEqual(report["voltage_probes"][0]["diagnostic_windows"], 2)
+        self.assertEqual(report["voltage_probes"][0]["qualification_windows"], 1)
+
     def test_policy_replay_identifies_repeated_bridge_frontier(self):
         rows = [event(1, "session_started")]
         for sequence, source, target in (

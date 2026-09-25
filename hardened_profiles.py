@@ -22,8 +22,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from capabilities import OutputCurrentPolicy, resolve_output_current_policy
+
 
 REGISTRY_VERSION = 1
+QUALIFICATION_EVIDENCE_VERSION = 2
 LEVELS = (
     "unobserved",
     "candidate",
@@ -258,12 +261,16 @@ class HardenedProfileRegistry:
         device_context: dict,
         cooling_profile: str,
         policy: HardeningPolicy,
+        output_current_policy: Optional[OutputCurrentPolicy] = None,
     ):
         self.path = path
         self.device_id = str(device_id)
         self.device_context = _json_safe(dict(device_context or {}))
         self.cooling_profile = str(cooling_profile or "default").strip() or "default"
         self.policy = policy
+        self.output_current_policy = (
+            output_current_policy or resolve_output_current_policy(self.device_context)
+        )
         self.last_error: Optional[str] = None
         self._lock = threading.RLock()
         self.data = {
@@ -275,14 +282,19 @@ class HardenedProfileRegistry:
         }
         self._load()
         self.context_id = self._context_id(
-            self.device_context, self.cooling_profile
+            self.device_context, self.cooling_profile, self.output_current_policy
         )
         with self._lock:
             self._ensure_context()
 
     @staticmethod
-    def _context_id(device_context: dict, cooling_profile: str) -> str:
+    def _context_id(
+        device_context: dict, cooling_profile: str, output_current_policy=None
+    ) -> str:
         payload = {
+            # Preserve earlier contexts as history, but never reuse their soak
+            # or restart accreditation without the newly required evidence.
+            "qualification_evidence_version": QUALIFICATION_EVIDENCE_VERSION,
             "capability_fingerprint": device_context.get("fingerprint"),
             "capability_id": device_context.get("capability_id"),
             "firmware_version": device_context.get("firmware_version"),
@@ -290,6 +302,13 @@ class HardenedProfileRegistry:
             "board_version": device_context.get("board_version"),
             "asic_count": device_context.get("asic_count"),
             "cooling_profile": cooling_profile,
+            "output_current_policy": (
+                {
+                    "warning_a": output_current_policy.warning_a,
+                    "hard_limit_a": output_current_policy.hard_limit_a,
+                }
+                if output_current_policy is not None else None
+            ),
         }
         canonical = json.dumps(
             payload, sort_keys=True, separators=(",", ":"), allow_nan=False
@@ -329,6 +348,7 @@ class HardenedProfileRegistry:
                 "context_id": self.context_id,
                 "device_context": dict(self.device_context),
                 "cooling_profile": self.cooling_profile,
+                "qualification_evidence_version": QUALIFICATION_EVIDENCE_VERSION,
                 "profiles": {},
                 "restore_request": None,
                 "created_at_epoch": time.time(),
@@ -481,7 +501,7 @@ class HardenedProfileRegistry:
         max_error_pct: float,
         min_input_voltage_mv: float,
     ) -> dict:
-        """Return accreditation eligibility using hard limits, not exploration headroom."""
+        """Require full qualification evidence and healthy electrical headroom."""
         normalized = _point_dict(point)
         reasons = []
 
@@ -511,6 +531,48 @@ class HardenedProfileRegistry:
         collapsed_domains = tuple(
             getattr(observation, "collapsed_domain_indexes", ()) or ()
         )
+
+        require(
+            getattr(observation, "window_kind", "qualification") == "qualification",
+            "diagnostic_window",
+        )
+        measured_duration = getattr(observation, "window_duration_seconds", None)
+        if measured_duration is not None:
+            require(
+                (_number(measured_duration) or 0.0) > 0.0,
+                "window_duration_invalid",
+            )
+        if self.output_current_policy is not None:
+            current_values = [
+                _number(getattr(observation, name, None))
+                for name in (
+                    "output_current_a", "output_current_p95_a", "output_current_max_a"
+                )
+            ]
+            current_complete = all(
+                value is not None and value > 0 for value in current_values
+            ) and _number(
+                getattr(observation, "output_current_slope_a_per_min", None)
+            ) is not None
+            require(current_complete, "output_current_telemetry_invalid")
+            if current_complete:
+                mean_current, p95_current, peak_current = current_values
+                require(
+                    mean_current <= peak_current and p95_current <= peak_current,
+                    "output_current_telemetry_inconsistent",
+                )
+                assessments = [
+                    self.output_current_policy.assess_amps(value)
+                    for value in current_values
+                ]
+                require(
+                    not any(item.hard_fault for item in assessments),
+                    "output_current_hard_limit",
+                )
+                require(
+                    not any(item.pressure for item in assessments),
+                    "output_current_headroom",
+                )
 
         require(bool(getattr(observation, "valid", False)), "telemetry_invalid")
         require(
@@ -584,6 +646,22 @@ class HardenedProfileRegistry:
             ),
             "error_pct": _round(getattr(observation, "error_pct", None)),
             "power_w": _round(getattr(observation, "power_w", None)),
+            "output_current_a": _round(
+                getattr(observation, "output_current_a", None)
+            ),
+            "output_current_p95_a": _round(
+                getattr(observation, "output_current_p95_a", None)
+            ),
+            "output_current_max_a": _round(
+                getattr(observation, "output_current_max_a", None)
+            ),
+            "output_current_slope_a_per_min": _round(
+                getattr(observation, "output_current_slope_a_per_min", None)
+            ),
+            "window_duration_seconds": _round(
+                getattr(observation, "window_duration_seconds", None)
+            ),
+            "window_kind": getattr(observation, "window_kind", "qualification"),
             "joules_per_th": _round(
                 getattr(observation, "joules_per_th", None)
             ),
@@ -650,6 +728,18 @@ class HardenedProfileRegistry:
             max_error_pct=max_error_pct,
             min_input_voltage_mv=min_input_voltage_mv,
         )
+        duration = _number(window_seconds)
+        if duration is None or duration <= 0:
+            eligibility["eligible"] = False
+            eligibility["reasons"].append("window_duration_invalid")
+            duration = 0.0
+        measured_duration = _number(
+            getattr(observation, "window_duration_seconds", None)
+        )
+        if measured_duration is not None:
+            # A short diagnostic must never receive the configured full-window
+            # soak credit, even if a caller mislabels its window kind.
+            duration = min(duration, max(0.0, measured_duration))
         if not self.policy.enabled:
             return {**eligibility, "recorded": False, "reason": "disabled"}
 
@@ -666,7 +756,6 @@ class HardenedProfileRegistry:
 
             last_eligible = _number(evidence.get("last_eligible_at_epoch"))
             last_session = evidence.get("last_session_id")
-            duration = max(0.0, float(window_seconds))
             continuous = bool(
                 eligibility["eligible"]
                 and last_eligible is not None
@@ -755,6 +844,7 @@ class HardenedProfileRegistry:
                         sessions.pop(key, None)
 
                 sample = self._sample_from_observation(observation, now)
+                sample["credited_duration_seconds"] = _round(duration)
                 samples = evidence.setdefault("recent_samples", [])
                 samples.append(sample)
                 evidence["recent_samples"] = _bounded_history(
@@ -871,6 +961,7 @@ class HardenedProfileRegistry:
         summary: Optional[dict] = None,
         environment_bucket: str = "",
         session_id: str = "",
+        criteria_version: str = "",
         now: Optional[float] = None,
     ) -> dict:
         if kind not in {"maximum", "efficient"}:
@@ -889,6 +980,7 @@ class HardenedProfileRegistry:
                     "qualified_at_utc": _utc_iso(now),
                     "environment_bucket": str(environment_bucket or ""),
                     "session_id": str(session_id or ""),
+                    "criteria_version": str(criteria_version or ""),
                     "summary": _json_safe(summary or {}),
                 }
             profile["updated_at_epoch"] = now
@@ -1728,6 +1820,9 @@ class HardenedProfileRegistry:
         within_window_p10 = values("hashrate_p10_ghs")
         errors = values("error_pct")
         powers = values("power_w")
+        currents = values("output_current_a")
+        current_p95s = values("output_current_p95_a")
+        current_peaks = values("output_current_max_a")
         efficiencies = values("joules_per_th")
         asic_temps = values("asic_temp_c")
         vr_temps = values("vr_temp_c")
@@ -1758,6 +1853,13 @@ class HardenedProfileRegistry:
             "error_pct_p95": _round(_percentile(errors, 0.95), 4),
             "power_w_p50": _round(_percentile(powers, 0.50), 3),
             "power_w_p95": _round(_percentile(powers, 0.95), 3),
+            "output_current_a_p50": _round(_percentile(currents, 0.50), 3),
+            "output_current_p95_a_p95": _round(
+                _percentile(current_p95s, 0.95), 3
+            ),
+            "output_current_max_a": _round(
+                max(current_peaks) if current_peaks else None, 3
+            ),
             "joules_per_th_p50": _round(
                 _percentile(efficiencies, 0.50), 4
             ),
@@ -1964,6 +2066,7 @@ class HardenedProfileRegistry:
                 "context_id": self.context_id,
                 "device_context": dict(self.device_context),
                 "cooling_profile": self.cooling_profile,
+                "qualification_evidence_version": QUALIFICATION_EVIDENCE_VERSION,
                 "profile_count": len(profiles),
                 "counts_by_level": counts,
                 "current_profile": current,

@@ -368,6 +368,8 @@ class RunLogger:
             "recovery_failed",
             "hard_temperature",
             "hard_power",
+            "hard_current",
+            "output_overcurrent",
         }
         critical = str(severity).lower() in {
             "critical",
@@ -500,6 +502,14 @@ class RunLogger:
                     "error_samples": 0,
                     "power_w_sum": 0.0,
                     "power_samples": 0,
+                    "output_current_a_sum": 0.0,
+                    "output_current_samples": 0,
+                    "output_current_p95_a_max": None,
+                    "output_current_max_a": None,
+                    "output_current_slope_a_per_min_max": None,
+                    "qualification_windows": 0,
+                    "diagnostic_windows": 0,
+                    "observed_duration_seconds": 0.0,
                     "asic_temp_c_max": None,
                     "vr_temp_c_max": None,
                     "outdoor_temperature_c_min": None,
@@ -507,12 +517,24 @@ class RunLogger:
                 },
             )
             row["windows"] += 1
+            kind = observation.get("window_kind", "qualification")
+            kind_counter = (
+                "qualification_windows" if kind == "qualification"
+                else "diagnostic_windows"
+            )
+            row[kind_counter] = int(row.get(kind_counter) or 0) + 1
+            duration = self._numeric(observation.get("window_duration_seconds"))
+            if duration is not None and duration > 0:
+                row["observed_duration_seconds"] = (
+                    float(row.get("observed_duration_seconds") or 0.0) + duration
+                )
             metric_map = {
                 "hashrate": self._numeric(
                     observation.get("median_hashrate_ghs")
                 ),
                 "error": self._numeric(observation.get("error_pct")),
                 "power": self._numeric(observation.get("power_w")),
+                "output_current": self._numeric(observation.get("output_current_a")),
                 "asic": self._numeric(observation.get("asic_temp_c")),
                 "vr": self._numeric(observation.get("vr_temp_c")),
                 "outdoor": self._numeric(
@@ -538,6 +560,20 @@ class RunLogger:
             if metric_map["power"] is not None:
                 row["power_w_sum"] += metric_map["power"]
                 row["power_samples"] += 1
+            current = metric_map["output_current"]
+            if current is not None and current >= 0:
+                row["output_current_a_sum"] += current
+                row["output_current_samples"] += 1
+            for field, destination in (
+                ("output_current_p95_a", "output_current_p95_a_max"),
+                ("output_current_max_a", "output_current_max_a"),
+                ("output_current_slope_a_per_min", "output_current_slope_a_per_min_max"),
+            ):
+                value = self._numeric(observation.get(field))
+                if value is None or (field != "output_current_slope_a_per_min" and value < 0):
+                    continue
+                previous = row.get(destination)
+                row[destination] = value if previous is None else max(previous, value)
             for metric, destination in (
                 ("asic", "asic_temp_c_max"),
                 ("vr", "vr_temp_c_max"),
@@ -601,6 +637,20 @@ class RunLogger:
             windows = max(0, int(row.get("windows") or 0))
             error_samples = max(0, int(row.get("error_samples") or 0))
             power_samples = max(0, int(row.get("power_samples") or 0))
+            current_samples = max(0, int(row.get("output_current_samples") or 0))
+            row.setdefault("output_current_samples", current_samples)
+            row.setdefault(
+                "output_current_a_sum",
+                (self._numeric(row.get("output_current_a_mean")) or 0.0)
+                * current_samples,
+            )
+            row.setdefault("output_current_p95_a_max", None)
+            row.setdefault("output_current_max_a", None)
+            row.setdefault("output_current_slope_a_per_min_max", None)
+            # Old journals had only qualification windows and no duration.
+            row.setdefault("qualification_windows", windows)
+            row.setdefault("diagnostic_windows", 0)
+            row.setdefault("observed_duration_seconds", 0.0)
             row.setdefault(
                 "hashrate_ghs_sum",
                 (self._numeric(row.get("hashrate_ghs_mean")) or 0.0)
@@ -628,11 +678,16 @@ class RunLogger:
             windows = max(1, int(row.get("windows") or 0))
             error_samples = max(0, int(row.get("error_samples") or 0))
             power_samples = max(0, int(row.get("power_samples") or 0))
+            current_samples = max(0, int(row.get("output_current_samples") or 0))
             row["hashrate_ghs_mean"] = round(
                 float(row.pop("hashrate_ghs_sum", 0.0)) / windows, 6
             )
             error_sum = float(row.pop("error_pct_sum", 0.0))
             power_sum = float(row.pop("power_w_sum", 0.0))
+            current_sum = float(row.pop("output_current_a_sum", 0.0))
+            row["output_current_a_mean"] = (
+                round(current_sum / current_samples, 6) if current_samples else None
+            )
             row["error_pct_mean"] = (
                 round(error_sum / error_samples, 6)
                 if error_samples

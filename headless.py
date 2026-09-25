@@ -450,8 +450,10 @@ def get_bitcoin_solo_setup():
         "configured": bool(wallet and len(groups) == len(managed_names)),
         "pool_groups": groups,
         "selection": (
-            "Braiins Solo (0.5%) is preferred; Solo CKPool (2%) is the "
-            "independent backup when Braiins is unavailable."
+            "Automatic coin selection prefers healthy groups by fee: Braiins "
+            "Solo (0.5%), then Solo CKPool (2%). Each preset installs the other "
+            "provider as the miner's independent fallback. Apply a named preset "
+            "to choose its primary explicitly."
         ),
     })
 
@@ -488,8 +490,8 @@ def setup_bitcoin_solo():
     )
     return jsonify({
         "message": (
-            "Bitcoin solo setup saved. Braiins Solo is preferred and Solo "
-            "CKPool is available as the independent backup. No miner was "
+            "Bitcoin solo setup saved. Both Braiins Solo and Solo CKPool "
+            "presets include the other provider as an on-device fallback. No miner was "
             "reconfigured or rebooted."
         ),
         "coin": BITCOIN_COIN,
@@ -758,6 +760,7 @@ def _start_autotuning_workers():
                     miner.get("nickname"),
                     autotune_stop_event,
                 ),
+                kwargs={"hard_max_watts": miner.get("hard_max_watts")},
                 daemon=True,
             )
             thread.start()

@@ -13,6 +13,13 @@ The search is intentionally conservative:
 * Frequency steps shrink and reverse when marginal hashrate turns negative.
 * Voltage is probed only after the frequency frontier is bracketed and only when
   telemetry indicates a cool, electrically healthy timing-margin problem.
+* A hash-equivalent voltage step is kept as a *bridge* and the optimizer keeps
+  climbing voltage one step at a time, re-probing the coarse frequency step at
+  each level, for as long as every step stays inside the electrical/thermal
+  gates.  The climb ends when a higher frequency wins, when a step is unsafe or
+  loses hashrate, or when the voltage ceiling (``max_volt`` or
+  ``hypertune_max_voltage_climb_mv``) is reached; a climb that never unlocked
+  frequency rolls back to its origin.
 * Once maximum sustainable hashrate is qualified, voltage/power are minimized under
   a fixed, noise-aware hashrate floor.
 """
@@ -29,6 +36,15 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Dict, Iterable, List, Optional, Tuple
+
+from capabilities import OutputCurrentPolicy
+
+
+# Bump whenever the win/qualification criteria change materially.  Durable
+# "maximum" qualifications stamped with an older version are still valid soak
+# evidence, but the optimizer must not park on them after a restart: it re-runs
+# the frontier search under the current criteria instead.
+OPTIMIZER_CRITERIA_VERSION = "2026-09-25.current-headroom.qualified-windows"
 
 
 class TunePhase(str, Enum):
@@ -111,6 +127,15 @@ class TuningObservation:
     weather_valid_ratio: Optional[float] = None
     asic_outdoor_delta_c: Optional[float] = None
     vr_outdoor_delta_c: Optional[float] = None
+    sample_count: Optional[int] = None
+    # Regulator output current, in amps, normalized only for a known capability.
+    # Missing values remain unknown, never zero or inferred from reported power.
+    output_current_a: Optional[float] = None
+    output_current_p95_a: Optional[float] = None
+    output_current_max_a: Optional[float] = None
+    output_current_slope_a_per_min: Optional[float] = None
+    window_duration_seconds: Optional[float] = None
+    window_kind: str = "qualification"
 
     @property
     def hash_yield_per_mhz(self) -> Optional[float]:
@@ -132,6 +157,15 @@ class TuningObservation:
             "median_hashrate_ghs": self.median_hashrate_ghs,
             "p10_hashrate_ghs": self.p10_hashrate_ghs,
             "hashrate_mad_ghs": self.hashrate_mad_ghs,
+            "sample_count": self.sample_count,
+            "window_duration_seconds": _rounded_or_none(self.window_duration_seconds),
+            "window_kind": self.window_kind,
+            "output_current_a": _rounded_or_none(self.output_current_a),
+            "output_current_p95_a": _rounded_or_none(self.output_current_p95_a),
+            "output_current_max_a": _rounded_or_none(self.output_current_max_a),
+            "output_current_slope_a_per_min": _rounded_or_none(
+                self.output_current_slope_a_per_min
+            ),
             "actual_frequency_mhz": self.actual_frequency_mhz,
             "actual_voltage_mv": self.actual_voltage_mv,
             "expected_hashrate_ghs": self.expected_hashrate_ghs,
@@ -191,6 +225,10 @@ class OptimizerPolicy:
     min_frequency_step_mhz: int = 5
     coarse_frequency_step_mhz: int = 25
     voltage_step_mv: int = 5
+    # Maximum cumulative voltage (mV) a bridge climb may add above its origin
+    # before rolling back when no frequency gain follows.  0 means the climb is
+    # bounded only by max_volt and the live safety gates.
+    max_voltage_climb_mv: int = 0
     challenger_confirmations: int = 2
     qualification_windows: int = 3
     noise_floor_pct: float = 0.5
@@ -256,6 +294,7 @@ class OptimizerPolicy:
                 "hypertune_voltage_step_mv",
                 integer("voltage_step", 5),
             ),
+            max_voltage_climb_mv=integer("hypertune_max_voltage_climb_mv", 0, 0),
             challenger_confirmations=integer(
                 "hypertune_challenger_confirmations", 2
             ),
@@ -546,8 +585,10 @@ class HypertuneController:
         store_path: Optional[str] = None,
         voltage_floor_by_frequency: Optional[List[Tuple[int, int]]] = None,
         context: Optional[dict] = None,
+        output_current_policy: Optional[OutputCurrentPolicy] = None,
     ):
         self.policy = policy
+        self.output_current_policy = output_current_policy
         self.min_frequency = int(min_frequency)
         self.configured_max_frequency = int(max_frequency)
         self.min_voltage = int(min_voltage)
@@ -589,7 +630,9 @@ class HypertuneController:
         self.voltage_probe_attempted = False
         self.voltage_bridge_origin: Optional[OperatingPoint] = None
         self.frequency_gain_after_bridge = False
+        self.last_rejection_unsafe = False
         self.last_frequency_rejection: Optional[TuningObservation] = None
+        self.last_frequency_rejection_unsafe = False
         self.confirm_windows = 0
         self.confirmation_required_windows = self.policy.qualification_windows
         self.efficiency_voltage_exhausted = False
@@ -674,7 +717,9 @@ class HypertuneController:
         self.voltage_probe_attempted = False
         self.voltage_bridge_origin = None
         self.frequency_gain_after_bridge = False
+        self.last_rejection_unsafe = False
         self.last_frequency_rejection = None
+        self.last_frequency_rejection_unsafe = False
         self.confirm_windows = 0
         self.confirmation_required_windows = self.policy.qualification_windows
         self.efficiency_voltage_exhausted = False
@@ -691,6 +736,11 @@ class HypertuneController:
 
     def observe_only(self, observation: TuningObservation) -> TuneDecision:
         """Capture evidence without ever requesting an operating-point change."""
+        if observation.window_kind != "qualification":
+            return self._hold("diagnostic window cannot qualify optimizer evidence")
+        if not self._current_headroom_available(observation):
+            self.preflight(observation)
+            return self._hold("regulator current evidence is unsafe or inconclusive")
         if observation.valid and observation.median_hashrate_ghs > 0:
             self._profile(observation.point).add(
                 observation, self.policy.max_profile_observations
@@ -716,6 +766,11 @@ class HypertuneController:
         runtime_max_frequency: Optional[int] = None,
         target_hashrate_cap: Optional[float] = None,
     ) -> TuneDecision:
+        if observation.window_kind != "qualification":
+            return self._hold("diagnostic window cannot qualify optimizer evidence")
+        if not self._current_headroom_available(observation):
+            self.preflight(observation)
+            return self._hold("regulator current evidence is unsafe or inconclusive")
         if observation.valid and observation.median_hashrate_ghs > 0:
             self._profile(observation.point).add(
                 observation, self.policy.max_profile_observations
@@ -791,6 +846,7 @@ class HypertuneController:
         champion_stats = self.profiles.get(self.champion)
         return {
             "phase": self.phase.value,
+            "voltage_climb": self._voltage_climb_status(),
             "role": self.role.value,
             "champion": self.champion.as_dict(),
             "maximum_champion": (
@@ -882,6 +938,59 @@ class HypertuneController:
             "qualification_windows": qualification_windows,
         }
 
+    def _current_safety_gates(self, observation: TuningObservation) -> List[dict]:
+        """Keep every optimizer path, including A-B-A returns, below pressure.
+
+        The worker owns fast containment. This gate also prevents an ordinary
+        optimizer/commissioning path from issuing an upward return or promoting
+        evidence after the timing controller has correctly refused an increase.
+        """
+        policy = self.output_current_policy
+        if policy is None:
+            return []
+        values = [observation.output_current_a]
+        values.extend(
+            value
+            for value in (
+                observation.output_current_p95_a,
+                observation.output_current_max_a,
+            )
+            if value is not None
+        )
+        assessments = [policy.assess_amps(value) for value in values]
+        trend = observation.output_current_slope_a_per_min
+        trend_valid = trend is None or (
+            not isinstance(trend, bool)
+            and isinstance(trend, (int, float))
+            and math.isfinite(trend)
+        )
+        return [
+            {
+                "name": "output_current_available",
+                "passed": all(item.valid for item in assessments) and trend_valid,
+                "detail": "valid regulator output-current telemetry is required",
+            },
+            {
+                "name": "output_current_headroom",
+                "passed": not any(item.pressure for item in assessments),
+                "detail": (
+                    "regulator output current must remain below "
+                    f"{policy.warning_a:.3f}A before optimization or qualification"
+                ),
+            },
+            {
+                "name": "output_current_hard_limit",
+                "passed": not any(item.hard_fault for item in assessments),
+                "detail": (
+                    "regulator output current must remain below "
+                    f"{policy.hard_limit_a:.3f}A controller containment limit"
+                ),
+            },
+        ]
+
+    def _current_headroom_available(self, observation: TuningObservation) -> bool:
+        return all(item["passed"] for item in self._current_safety_gates(observation))
+
     def preflight(
         self, observation: TuningObservation, for_voltage: bool = False
     ) -> dict:
@@ -931,6 +1040,12 @@ class HypertuneController:
         def gate(name: str, passed: bool, detail: str) -> None:
             gates.append({"name": name, "passed": bool(passed), "detail": detail})
 
+        gates.extend(self._current_safety_gates(observation))
+        gate(
+            "qualification_window",
+            observation.window_kind == "qualification",
+            "short diagnostic windows cannot qualify optimizer evidence",
+        )
         gate("telemetry_valid", observation.valid, "observation telemetry must be valid")
         gate(
             "mining_active",
@@ -1072,6 +1187,14 @@ class HypertuneController:
             "gates": gates,
             "cooling_pressure": cooling_pressure,
             "effective_limits": {
+                "output_current_warning_a": (
+                    self.output_current_policy.warning_a
+                    if self.output_current_policy is not None else None
+                ),
+                "output_current_hard_limit_a": (
+                    self.output_current_policy.hard_limit_a
+                    if self.output_current_policy is not None else None
+                ),
                 "asic_guardband_c": asic_guardband,
                 "vr_guardband_c": vr_guardband,
                 "max_asic_slope_c_per_min": max_asic_slope,
@@ -1180,8 +1303,20 @@ class HypertuneController:
         ):
             # Preserve the failed upward frontier as timing-margin evidence. The
             # deliberate lower-neighbor probe must not overwrite it before the
-            # voltage diagnosis runs.
-            self.last_frequency_rejection = candidate
+            # voltage diagnosis runs, and the finer steps that follow a rejected
+            # coarse step must not erase the coarse step's stronger evidence.
+            # A gate rejection never displaces a real (safe) measurement.
+            current = self.last_frequency_rejection
+            if (
+                current is None
+                or self.last_frequency_rejection_unsafe
+                or (
+                    not self.last_rejection_unsafe
+                    and candidate.point.frequency_mhz >= current.point.frequency_mhz
+                )
+            ):
+                self.last_frequency_rejection = candidate
+                self.last_frequency_rejection_unsafe = self.last_rejection_unsafe
         self._after_rejection(kind)
 
         if self.phase == TunePhase.MAXIMIZE:
@@ -1219,12 +1354,7 @@ class HypertuneController:
             [before.p10_hashrate_ghs, after.p10_hashrate_ghs]
         )
         champion_stats = self._profile(self.champion)
-        noise = max(
-            champion_stats.noise_abs_ghs(self.policy),
-            1.4826 * before.hashrate_mad_ghs,
-            1.4826 * after.hashrate_mad_ghs,
-            reference_hash * self.policy.noise_floor_pct / 100.0,
-        )
+        noise = self._comparison_noise_ghs(before, candidate, after, champion_stats)
         delta = candidate.median_hashrate_ghs - reference_hash
         p10_delta = candidate.p10_hashrate_ghs - reference_p10
         diagnostics = {
@@ -1249,6 +1379,7 @@ class HypertuneController:
 
         safe, unsafe_reason = self._eligible(candidate, for_voltage="voltage" in kind)
         diagnostics["preflight"] = self.last_preflight
+        self.last_rejection_unsafe = not safe
         if not safe:
             return result("reject", f"challenger rejected: {unsafe_reason}")
 
@@ -1277,7 +1408,11 @@ class HypertuneController:
                     f"challenger improved robust hashrate by {delta:.1f} GH/s "
                     f"(required > {noise:.1f} GH/s)",
                 )
-            if kind == "max_voltage" and abs(delta) <= noise:
+            if (
+                kind == "max_voltage"
+                and abs(delta) <= noise
+                and p10_delta >= -noise
+            ):
                 ref_error = _optional_median([before.error_pct, after.error_pct])
                 cand_error = candidate.error_pct
                 if (
@@ -1291,6 +1426,15 @@ class HypertuneController:
                         f"voltage probe was hash-equivalent and reduced error from "
                         f"{ref_error:.3f}% to {cand_error:.3f}%",
                     )
+                # Extra voltage rarely pays off at the same frequency; it pays
+                # off by unlocking the next frequency step.  Keep the safe,
+                # hash-equivalent step as a bridge and go look for that gain.
+                return result(
+                    "bridge",
+                    f"voltage step was hash-equivalent ({delta:+.1f} GH/s within "
+                    f"the {noise:.1f} GH/s noise requirement); bridging to "
+                    f"{candidate.point.voltage_mv}mV to search for frequency headroom",
+                )
             return result(
                 "reject",
                 f"challenger produced {delta:+.1f} GH/s with a {noise:.1f} GH/s "
@@ -1363,6 +1507,37 @@ class HypertuneController:
             efficiency_better=efficiency_better,
         )
 
+    def _comparison_noise_ghs(
+        self,
+        before: TuningObservation,
+        candidate: TuningObservation,
+        after: TuningObservation,
+        champion_stats: "ProfileStats",
+    ) -> float:
+        """Noise requirement for an A-B-A comparison of window medians.
+
+        The raw samples inside a 3-minute window scatter several percent, but
+        the *median* of a window wanders far less.  Using the raw within-window
+        MAD as the requirement demanded gains that a 25 MHz step can never
+        produce.  The requirement is therefore built from evidence about window
+        medians: the between-window scatter of the champion profile, the
+        disagreement between the two bracketing champion windows, and the
+        within-window MAD scaled to the standard error of a median.
+        """
+        reference_hash = statistics.median(
+            [before.median_hashrate_ghs, after.median_hashrate_ghs]
+        )
+        terms = [
+            1.0,
+            reference_hash * self.policy.noise_floor_pct / 100.0,
+            1.4826 * champion_stats.between_window_mad_ghs,
+            abs(before.median_hashrate_ghs - after.median_hashrate_ghs),
+        ]
+        terms.extend(
+            _window_median_noise_ghs(item) for item in (before, candidate, after)
+        )
+        return max(terms)
+
     def _after_promotion(
         self,
         previous: OperatingPoint,
@@ -1373,6 +1548,7 @@ class HypertuneController:
         if self.phase == TunePhase.MAXIMIZE:
             if kind == "max_frequency":
                 self.last_frequency_rejection = None
+                self.last_frequency_rejection_unsafe = False
                 direction = 1 if promoted.frequency_mhz > previous.frequency_mhz else -1
                 self.search_direction = direction
                 if self.voltage_bridge_origin:
@@ -1380,13 +1556,22 @@ class HypertuneController:
                 self._reset_frequency_frontier(keep_step=True)
             elif kind == "max_voltage":
                 if outcome == "bridge":
-                    self.voltage_bridge_origin = previous
+                    if not self._voltage_climb_active():
+                        # First bridge of a new climb: remember where to roll
+                        # back to.  Later bridges keep the original origin.
+                        self.voltage_bridge_origin = previous
                     self.frequency_gain_after_bridge = False
+                    # The bridge exists to unlock the coarse frequency step that
+                    # failed at the lower voltage, so probe that step directly
+                    # and skip the lower-frequency neighbour.
+                    self.search_step_mhz = self._aligned_coarse_step()
+                    self._reset_frequency_frontier(keep_step=True)
+                    self.down_exhausted = True
                 else:
                     self.voltage_bridge_origin = None
                     self.frequency_gain_after_bridge = True
-                self.search_step_mhz = self.policy.min_frequency_step_mhz
-                self._reset_frequency_frontier(keep_step=True)
+                    self.search_step_mhz = self.policy.min_frequency_step_mhz
+                    self._reset_frequency_frontier(keep_step=True)
         elif self.phase == TunePhase.EFFICIENCY:
             self.efficiency_champion = promoted
             if kind == "eff_voltage":
@@ -1399,7 +1584,18 @@ class HypertuneController:
     def _after_rejection(self, kind: str) -> None:
         if self.phase == TunePhase.MAXIMIZE:
             if kind == "max_frequency":
-                if self.search_direction > 0:
+                if self._voltage_climb_active():
+                    # During a voltage climb the coarse step is the target.  A
+                    # miss means the next voltage step (or the end of the
+                    # climb), not a finer frequency step.
+                    self.up_exhausted = True
+                    self.down_exhausted = True
+                    self.search_direction = -1
+                    if self.last_rejection_unsafe:
+                        # A thermal/electrical gate stopped the frequency step;
+                        # more voltage only makes that worse.  End the climb.
+                        self.voltage_probe_attempted = True
+                elif self.search_direction > 0:
                     if self.search_step_mhz > self.policy.min_frequency_step_mhz:
                         self.search_step_mhz = self._smaller_step(
                             self.search_step_mhz
@@ -1483,19 +1679,40 @@ class HypertuneController:
                 )
             self.down_exhausted = True
 
+        skipped_probe_reason = None
         if not self.voltage_probe_attempted:
-            allowed, voltage_reason = self._voltage_probe_allowed(reference)
+            climbing = self._voltage_climb_active()
+            if climbing:
+                # The bridge already established timing-margin justification;
+                # each further step only has to stay electrically safe.
+                allowed, voltage_reason = self._voltage_step_safe(reference)
+            else:
+                allowed, voltage_reason = self._voltage_probe_allowed(reference)
+            ceiling = self._voltage_climb_ceiling()
             candidate_voltage = min(
-                self.max_voltage,
+                ceiling,
                 self.champion.voltage_mv
                 + int(cooling_pressure["voltage_step_mv"]),
             )
             if allowed and candidate_voltage > self.champion.voltage_mv:
+                if climbing:
+                    origin = self.voltage_bridge_origin
+                    climbed = candidate_voltage - origin.voltage_mv
+                    budget = int(self.policy.max_voltage_climb_mv or 0)
+                    text = (
+                        f"voltage climb: {self.champion.voltage_mv}mV has not "
+                        f"unlocked a frequency gain; probing {candidate_voltage}mV "
+                        f"(+{climbed} mV above the {origin.voltage_mv}mV origin"
+                        + (f", budget {budget} mV" if budget else "")
+                        + f", ceiling {ceiling}mV)"
+                    )
+                else:
+                    text = f"frequency frontier bracketed; {voltage_reason}"
                 return self._start_trial(
                     OperatingPoint(self.champion.frequency_mhz, candidate_voltage),
                     "max_voltage",
                     reference,
-                    "frequency frontier bracketed; performing one diagnosed voltage probe"
+                    text
                     + (
                         " under adaptive cooling-pressure limits"
                         if cooling_pressure["active"]
@@ -1503,16 +1720,60 @@ class HypertuneController:
                     ),
                 )
             self.voltage_probe_attempted = True
+            if climbing:
+                voltage_reason = (
+                    f"voltage climb stopped: {voltage_reason}"
+                    if not allowed
+                    else f"voltage climb stopped: {ceiling}mV ceiling reached"
+                )
             self.last_reason = voltage_reason
+            skipped_probe_reason = voltage_reason
 
+        if self._voltage_climb_active():
+            return self._enter_max_confirmation(
+                f"{self.last_reason}; the voltage climb produced no reproducible "
+                "frequency gain"
+            )
+        if skipped_probe_reason:
+            return self._enter_max_confirmation(
+                "adjacent frequency points produced no reproducible hashrate gain; "
+                f"{skipped_probe_reason}"
+            )
         return self._enter_max_confirmation(
             "adjacent frequency points and the permitted voltage probe produced no "
             "reproducible hashrate gain"
         )
 
-    def _voltage_probe_allowed(
+    def _voltage_climb_active(self) -> bool:
+        return (
+            self.voltage_bridge_origin is not None
+            and not self.frequency_gain_after_bridge
+        )
+
+    def _voltage_climb_ceiling(self) -> int:
+        ceiling = self.max_voltage
+        budget = int(self.policy.max_voltage_climb_mv or 0)
+        if budget > 0 and self._voltage_climb_active():
+            ceiling = min(ceiling, self.voltage_bridge_origin.voltage_mv + budget)
+        return ceiling
+
+    def _voltage_climb_status(self) -> dict:
+        active = self._voltage_climb_active()
+        origin = self.voltage_bridge_origin if active else None
+        return {
+            "active": active,
+            "origin": origin.as_dict() if origin else None,
+            "climbed_mv": (
+                self.champion.voltage_mv - origin.voltage_mv if origin else 0
+            ),
+            "budget_mv": int(self.policy.max_voltage_climb_mv or 0),
+            "ceiling_mv": self._voltage_climb_ceiling(),
+        }
+
+    def _voltage_step_safe(
         self, reference: TuningObservation
     ) -> Tuple[bool, str]:
+        """Electrical/thermal gates that every upward voltage step must pass."""
         safe, reason = self._eligible(reference, for_voltage=True)
         if not safe:
             return False, f"voltage probe prohibited: {reason}"
@@ -1540,6 +1801,14 @@ class HypertuneController:
                 f"voltage probe prohibited at or above "
                 f"{max_power_fraction * 100:.0f}% of the configured power limit",
             )
+        return True, "electrical headroom supports a voltage step"
+
+    def _voltage_probe_allowed(
+        self, reference: TuningObservation
+    ) -> Tuple[bool, str]:
+        safe, reason = self._voltage_step_safe(reference)
+        if not safe:
+            return False, reason
         rejected = self.last_frequency_rejection
         error = max(
             reference.error_pct or 0.0,
@@ -1594,24 +1863,36 @@ class HypertuneController:
             ):
                 yield_decline = True
         if (
-            error < self.policy.error_warning_pct
-            and not yield_decline
-            and not domain_timing_evidence
+            error >= self.policy.error_warning_pct
+            or yield_decline
+            or domain_timing_evidence
         ):
             return (
-                False,
-                "voltage probe not justified: no elevated error, domain collapse, "
-                "or hash-yield decline",
+                True,
+                "timing-margin evidence (error, domain, or yield) and electrical "
+                "headroom support a voltage probe",
+            )
+        if rejected is not None and not self.last_frequency_rejection_unsafe:
+            # A higher clock that hashes no faster at this voltage is itself the
+            # timing-margin evidence: the frontier is voltage-limited, not
+            # frequency-limited.
+            return (
+                True,
+                f"the upward frequency step to {rejected.point.frequency_mhz}MHz "
+                f"produced no reproducible gain at {self.champion.voltage_mv}mV; "
+                "probing voltage for frequency headroom",
             )
         return (
-            True,
-            "timing-margin evidence (error, domain, or yield) and electrical "
-            "headroom support a voltage probe",
+            False,
+            "voltage probe not justified: no safe upward frequency step has "
+            "been rejected and there is no elevated error, domain collapse, or "
+            "hash-yield decline",
         )
 
     def _enter_max_confirmation(self, reason: str) -> TuneDecision:
         if self.voltage_bridge_origin and not self.frequency_gain_after_bridge:
             previous = self.voltage_bridge_origin
+            climbed = self.champion.voltage_mv - previous.voltage_mv
             self.champion = previous
             self.voltage_bridge_origin = None
             self.phase = TunePhase.MAX_CONFIRM
@@ -1621,7 +1902,8 @@ class HypertuneController:
             )
             return self._change(
                 previous,
-                f"{reason}; rolling back a voltage bridge that did not unlock more hashrate",
+                f"{reason}; rolling back the +{climbed} mV voltage climb to "
+                f"{self._point_text(previous)} because it did not unlock more hashrate",
             )
         self.phase = TunePhase.MAX_CONFIRM
         self.confirm_windows = 0
@@ -1716,6 +1998,11 @@ class HypertuneController:
         healthy bridge point are useful frontier evidence and must not reset the
         optimizer to ``baseline`` forever.
         """
+        if (
+            observation.window_kind != "qualification"
+            or not self._current_headroom_available(observation)
+        ):
+            return self._hold("reachable frontier requires qualified current evidence")
         if observation.valid and observation.median_hashrate_ghs > 0:
             self._profile(observation.point).add(
                 observation, self.policy.max_profile_observations
@@ -1781,6 +2068,11 @@ class HypertuneController:
         reason: str,
     ) -> TuneDecision:
         """Resume an exact, durable maximum qualification after process restart."""
+        if (
+            observation.window_kind != "qualification"
+            or not self._current_headroom_available(observation)
+        ):
+            return self._hold("persisted maximum requires qualified current evidence")
         if not observation.valid or observation.median_hashrate_ghs <= 0:
             return self._hold(
                 "persisted maximum cannot be resumed from an invalid observation"
@@ -2084,6 +2376,11 @@ class CommissioningController:
     def observe(self, observation: TuningObservation, *, can_optimize: bool) -> TuneDecision:
         self._account_active_time(can_optimize)
         self.last_preflight = self.gates.preflight(observation)
+        if observation.window_kind != "qualification":
+            return self._hold("diagnostic window cannot qualify commissioning evidence")
+        if not self.gates._current_headroom_available(observation):
+            self.baseline_windows = 0
+            return self._hold("regulator current evidence is unsafe or inconclusive")
         if (
             self.active_elapsed_seconds >= self.max_duration_seconds
             and self.phase not in self.TERMINAL_PHASES
@@ -2412,6 +2709,19 @@ def _values(values: Iterable[Optional[float]]) -> List[float]:
 def _median(values: Iterable[Optional[float]]) -> float:
     usable = _values(values)
     return statistics.median(usable) if usable else 0.0
+
+
+def _window_median_noise_ghs(observation: TuningObservation) -> float:
+    """Standard-error style noise of one window's median hashrate.
+
+    Returns 0 when the sample count is unknown; the between-window terms then
+    carry the requirement on their own.
+    """
+    count = observation.sample_count
+    if count is None or count <= 1:
+        return 0.0
+    mad = max(0.0, float(observation.hashrate_mad_ghs or 0.0))
+    return 1.4826 * 1.2533 * mad / math.sqrt(count)
 
 
 def _optional_median(values: Iterable[Optional[float]]) -> Optional[float]:

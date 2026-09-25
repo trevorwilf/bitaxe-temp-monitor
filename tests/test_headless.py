@@ -326,6 +326,43 @@ class PoolGroupRouteTests(unittest.TestCase):
             "bch2.solopool.org",
         )
 
+    @mock.patch("headless.restart_bitaxe")
+    @mock.patch("autotune.requests.patch")
+    @mock.patch("autotune.get_system_info")
+    def test_managed_presets_apply_independent_fallback_and_preserve_payout(self, get_info, patch, restart):
+        address = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+        response = self.client.post("/api/bitcoin-solo/setup", json={"address": address})
+        self.assertEqual(response.status_code, 200)
+        patch.return_value.is_redirect = False
+        restart.return_value = "192.168.1.42 -> Restart initiated."
+        for name, primary, fallback in (
+            ("Solo CKPool Bitcoin", "stratum.ckpool.org", "solo.stratum.braiins.com"),
+            ("Braiins Bitcoin Solo", "solo.stratum.braiins.com", "stratum.ckpool.org"),
+        ):
+            with self.subTest(name=name):
+                get_info.side_effect = [
+                    {"stratumURL": "old.example.org"},
+                    {"stratumURL": primary, "stratumPort": 3333, "stratumUser": address,
+                     "fallbackStratumURL": fallback, "fallbackStratumPort": 3333,
+                     "fallbackStratumUser": address},
+                ]
+                response = self.client.post("/api/pools/apply", json={
+                    "miner": "1C:DB:D4:55:A8:DC", "name": name,
+                })
+                self.assertEqual(response.status_code, 200)
+                settings = patch.call_args.kwargs["json"]
+                self.assertEqual(settings["stratumURL"], primary)
+                self.assertEqual(settings["fallbackStratumURL"], fallback)
+                self.assertEqual(settings["stratumPort"], 3333)
+                self.assertEqual(settings["fallbackStratumPort"], 3333)
+                self.assertEqual(settings["stratumUser"], address)
+                self.assertEqual(settings["fallbackStratumUser"], address)
+                self.assertEqual(settings["stratumPassword"], "x")
+                self.assertEqual(settings["fallbackStratumPassword"], "x")
+                self.assertNotIn("frequency", settings)
+                self.assertNotIn("coreVoltage", settings)
+        self.assertEqual(restart.call_count, 2)
+
     def test_save_rejects_invalid_group_without_persisting(self):
         bad = dict(self.group, stratumURL="stratum+tcp://x:3333")
         response = self.client.post("/api/pools/save", json={"pool_groups": [bad]})
@@ -375,6 +412,20 @@ class PoolGroupRouteTests(unittest.TestCase):
             json={"miner": "1C:DB:D4:55:A8:DC", "name": "BCH2 SoloPool"},
         )
         self.assertEqual(response.status_code, 502)
+        restart.assert_not_called()
+
+    @mock.patch("headless.restart_bitaxe")
+    @mock.patch("autotune.requests.patch")
+    @mock.patch("autotune.get_system_info")
+    def test_ignored_pool_write_is_not_reported_as_success_or_restarted(self, get_info, patch, restart):
+        self.client.post("/api/pools/save", json={"pool_groups": [self.group]})
+        get_info.return_value = {"stratumURL": "unchanged.example.org"}
+        patch.return_value.is_redirect = False
+        response = self.client.post("/api/pools/apply", json={
+            "miner": "1C:DB:D4:55:A8:DC", "name": self.group["name"],
+        })
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("not verified", response.get_json()["message"])
         restart.assert_not_called()
 
 
@@ -798,7 +849,7 @@ class WalletAndCoinRouteTests(unittest.TestCase):
             next(group for group in managed if group["name"] == "Braiins Bitcoin Solo")[
                 "fallbackStratumPort"
             ],
-            443,
+            3333,
         )
         status = self.client.get("/api/bitcoin-solo").get_json()
         self.assertTrue(status["configured"])

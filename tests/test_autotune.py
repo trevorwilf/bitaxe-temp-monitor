@@ -27,6 +27,7 @@ class CommissionReceiptTests(unittest.TestCase):
             "ASICModel": "BM1370",
             "boardVersion": "601",
             "version": "v2.14.2",
+            "current": 13000,
         }
 
     def tearDown(self):
@@ -330,6 +331,117 @@ class SafeStartBridgeTests(unittest.TestCase):
         self.assertEqual(autotune._next_bridge_frequency(995, 1000, 1200, 10), 1000)
 
 
+class CurrentWriteBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        self.info = {
+            "ASICModel": "BM1370", "boardVersion": "601", "version": "v2.15.3",
+            "macAddr": "AA:BB:CC:DD:EE:FF", "frequency": 930, "actualFrequency": 930,
+            "coreVoltage": 1215, "coreVoltageActual": 1208, "hashRate": 1500,
+            "current": 23000, "temp": 55, "vrTemp": 66, "power": 33,
+            "voltage": 5200,
+        }
+
+    def test_current_ma_normalization_and_every_upward_axis(self):
+        self.assertIsNone(autotune._upward_write_denial(self.info, 1220, 930))
+        self.info["current"] = 25000
+        for voltage, frequency in ((1220, 930), (1215, 935), (1220, 925)):
+            with self.subTest(voltage=voltage, frequency=frequency):
+                self.assertIn("current", autotune._upward_write_denial(self.info, voltage, frequency))
+        self.assertIsNone(autotune._upward_write_denial(self.info, 1210, 925))
+
+    def test_invalid_current_or_off_regulator_cannot_authorize_an_increase(self):
+        for field, value in (("current", None), ("current", float("nan")),
+                             ("current", -1), ("current", 27000),
+                             ("hashRate", 0), ("coreVoltageActual", 0)):
+            with self.subTest(field=field, value=value):
+                info = dict(self.info, **{field: value})
+                self.assertIsNotNone(autotune._upward_write_denial(info, 1220, 930))
+                self.assertIsNone(autotune._upward_write_denial(info, 1150, 525))
+
+    def test_fault_aliases_block_mixed_reduction_with_voltage_increase(self):
+        for field in ("power_fault", "powerFault", "hardware_fault", "hardwareFault",
+                      "asicFault", "miningPaused", "overheat_mode"):
+            with self.subTest(field=field):
+                self.assertIsNotNone(autotune._upward_write_denial(
+                    dict(self.info, **{field: "fault"}), 1220, 925))
+
+    def test_unknown_hardware_does_not_inherit_gamma_current_units(self):
+        unknown = dict(self.info, ASICModel="BM1366", boardVersion="201", current=None)
+        self.assertIsNone(autotune._upward_write_denial(unknown, 1220, 930))
+
+    def test_lower_configured_current_and_hard_power_limits_win(self):
+        from capabilities import OutputCurrentPolicy
+        self.assertIsNotNone(autotune._upward_write_denial(
+            self.info, 1220, 930, OutputCurrentPolicy(22, 24)))
+        self.assertIsNotNone(autotune._upward_write_denial(
+            dict(self.info, power=45), 1220, 930, safety_limits={"hard_max_watts": 45}))
+
+    @mock.patch("autotune.requests.patch")
+    @mock.patch("autotune.get_system_info")
+    def test_fresh_read_and_identity_gate_precede_hardware_write(self, get_info, patch):
+        get_info.return_value = self.info
+        patch.return_value.is_redirect = False
+        ok, _ = autotune.apply_system_settings("192.0.2.10", 1220, 930,
+                                              expected_mac="AA:BB:CC:DD:EE:FF")
+        self.assertTrue(ok)
+        patch.assert_called_once()
+        for change in ({"current": 25000}, {"macAddr": "00:00:00:00:00:01"},
+                       {"hardwareFault": "overcurrent"}):
+            patch.reset_mock()
+            get_info.return_value = dict(self.info, **change)
+            ok, _ = autotune.apply_system_settings("192.0.2.10", 1220, 930,
+                                                  expected_mac="AA:BB:CC:DD:EE:FF")
+            self.assertFalse(ok)
+            patch.assert_not_called()
+
+    @mock.patch("autotune.requests.get")
+    def test_fault_capture_only_retains_allowlisted_diagnostic_values(self, get):
+        get.return_value.is_redirect = False
+        get.return_value.iter_content.return_value = [
+            b"E (12) TPS546: Status: 0x4851\nI (13) TPS546: TPS546 IOUT Status: A0\n"
+            b"E (14) TPS546: IOUT Overcurrent Fault\nI TPS546: password=secret\n"
+            b"I stratum: wallet=private\n"]
+        evidence = autotune._capture_regulator_fault_evidence("192.0.2.10")
+        self.assertTrue(evidence["available"])
+        self.assertTrue(evidence["historical_possible"])
+        self.assertEqual(evidence["registers"], [
+            {"register": "STATUS_WORD", "value_hex": "4851"},
+            {"register": "STATUS_IOUT", "value_hex": "A0"}])
+        self.assertEqual(evidence["fault_labels"], ["output_overcurrent_fault"])
+        self.assertNotIn("secret", json.dumps(evidence))
+        self.assertNotIn("private", json.dumps(evidence))
+        get.return_value.close.assert_called_once()
+
+    @mock.patch("autotune.requests.get", side_effect=autotune.requests.Timeout)
+    def test_fault_capture_timeout_is_advisory(self, get):
+        evidence = autotune._capture_regulator_fault_evidence("192.0.2.10")
+        self.assertFalse(evidence["available"])
+
+
+class CurrentAggregationTests(unittest.TestCase):
+    def test_window_current_statistics_and_missing_values(self):
+        samples = [{"ts": ts, "output_current_a": amps}
+                   for ts, amps in ((0, 20), (60, 22), (120, 24))]
+        stats = autotune._summarize_observation(samples)
+        self.assertEqual(stats["output_current_a"], 22)
+        self.assertEqual(stats["output_current_max_a"], 24)
+        self.assertAlmostEqual(stats["output_current_p95_a"], 23.8)
+        self.assertEqual(stats["output_current_slope_a_per_min"], 2)
+        for invalid in (None, float("nan"), -1):
+            samples[1]["output_current_a"] = invalid
+            stats = autotune._summarize_observation(samples)
+            for field in ("output_current_a", "output_current_max_a", "output_current_p95_a",
+                          "output_current_slope_a_per_min"):
+                self.assertIsNone(stats[field])
+
+    def test_observation_preserves_diagnostic_duration_and_missing_current(self):
+        observation = autotune._build_tuning_observation(
+            {"window_duration_seconds": 60, "window_kind": "diagnostic"}, 930, 1215)
+        self.assertEqual(observation.window_kind, "diagnostic")
+        self.assertEqual(observation.window_duration_seconds, 60)
+        self.assertIsNone(observation.output_current_a)
+
+
 class ApplyBestTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -372,6 +484,8 @@ class ApplyBestTests(unittest.TestCase):
                 "expectedHashrate": 1100,
                 "temp": 50,
                 "power": 20,
+                "current": 13000,
+                "vrTemp": 55,
                 "voltage": 5200,
                 "fanspeed": 50,
                 "fanrpm": 5000,
@@ -428,6 +542,19 @@ class ApplyBestTests(unittest.TestCase):
         miner = config.load_config()["miners"][0]
         self.assertEqual(miner["start_freq"], 650)
         self.assertEqual(miner["start_volt"], 1150)
+
+    @mock.patch("autotune.apply_system_settings")
+    def test_saved_profile_cannot_bypass_current_or_fault_guard(self, apply_settings):
+        for current in (25000, 27000, None, float("nan")):
+            with self.subTest(current=current):
+                self.get_system_info.return_value["current"] = current
+                result = autotune.apply_best_settings_for_all()
+                self.assertFalse(result["applied"])
+                self.assertIn("live safety check", result["skipped"][0]["reason"])
+                apply_settings.assert_not_called()
+        self.get_system_info.return_value.update(current=13000, hardwareFault="overcurrent")
+        self.assertFalse(autotune.apply_best_settings_for_all()["applied"])
+        apply_settings.assert_not_called()
 
     @mock.patch("autotune.apply_system_settings")
     def test_apply_best_uses_external_cooling_policy(self, apply_settings):
@@ -784,3 +911,101 @@ class ScalingTableTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HardenedMaximumResumeTests(unittest.TestCase):
+    def test_only_current_criteria_maximums_park_the_optimizer(self):
+        from hypertune import OPTIMIZER_CRITERIA_VERSION
+
+        current = {"qualified_at_epoch": 1.0, "criteria_version": OPTIMIZER_CRITERIA_VERSION}
+        stale = {"qualified_at_epoch": 1.0, "criteria_version": "2026-09-22.legacy"}
+        unstamped = {"qualified_at_epoch": 1.0}
+
+        self.assertTrue(autotune._hardened_maximum_resumable(current))
+        self.assertFalse(autotune._hardened_maximum_resumable(stale))
+        self.assertFalse(autotune._hardened_maximum_resumable(unstamped))
+        self.assertFalse(autotune._hardened_maximum_resumable(None))
+
+
+class ReadbackAndDiagnosticEvidenceTests(unittest.TestCase):
+    @staticmethod
+    def samples():
+        return [
+            {
+                "ts": index * 5.0,
+                "temp": 53.0,
+                "asic_temp": 53.0,
+                "vr_temp": 65.0,
+                "hash_rate": 1900.0,
+                "power": 33.0,
+                "frequency": 950.0,
+                "core_voltage": 1218.0,
+                "output_current_a": 23.0,
+                "input_voltage_mv": 5200.0,
+                "expected_hashrate": 1938.0,
+                "error_pct": 0.1,
+                "domains": [475.0, 475.0, 475.0, 475.0],
+            }
+            for index in range(6)
+        ]
+
+    def test_complete_actual_readback_remains_valid(self):
+        samples = self.samples()
+        samples[-1]["frequency"] = 949.5
+        samples[-1]["core_voltage"] = 1217.0
+        stats = autotune._summarize_observation(samples)
+        self.assertAlmostEqual(stats["avg_frequency"], 950.0 - 0.5 / 6)
+        self.assertAlmostEqual(stats["avg_voltage"], 1218.0 - 1.0 / 6)
+        self.assertTrue(autotune._build_tuning_observation(stats, 950, 1225).valid)
+
+    def test_one_missing_or_invalid_actual_readback_invalidates_whole_window(self):
+        for field, aggregate in (("frequency", "avg_frequency"), ("core_voltage", "avg_voltage")):
+            for value in (None, float("nan"), float("inf"), -1.0, 0.0, True, "invalid"):
+                with self.subTest(field=field, value=value):
+                    samples = self.samples()
+                    samples[2][field] = value
+                    stats = autotune._summarize_observation(samples)
+                    self.assertIsNone(stats[aggregate])
+                    self.assertFalse(autotune._build_tuning_observation(stats, 950, 1225).valid)
+                    self.assertEqual(stats["output_current_a"], 23.0)
+
+    def test_absent_actual_field_is_not_averaged_around(self):
+        for field in ("frequency", "core_voltage"):
+            with self.subTest(field=field):
+                samples = self.samples()
+                samples[2].pop(field)
+                stats = autotune._summarize_observation(samples)
+                self.assertFalse(autotune._build_tuning_observation(stats, 950, 1225).valid)
+
+    def test_invalid_current_stays_missing_with_complete_actual_readback(self):
+        samples = self.samples()
+        samples[2]["output_current_a"] = None
+        stats = autotune._summarize_observation(samples)
+        self.assertEqual(stats["avg_frequency"], 950.0)
+        self.assertEqual(stats["avg_voltage"], 1218.0)
+        self.assertIsNone(stats["output_current_a"])
+        self.assertIsNone(stats["output_current_p95_a"])
+        self.assertIsNone(stats["output_current_max_a"])
+
+    def test_legacy_csv_selector_excludes_diagnostic_and_unknown_window_kinds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "metrics.csv")
+            fields = ["frequency_mhz", "voltage_mv", "hashrate_ghs", "window_kind"]
+            with open(path, "w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=fields)
+                writer.writeheader()
+                for frequency, kind in ((950, "qualification"), (940, ""),
+                                        (960, "diagnostic"), (970, "unknown")):
+                    writer.writerow({"frequency_mhz": frequency, "voltage_mv": 1225,
+                                     "hashrate_ghs": frequency * 2.0, "window_kind": kind})
+            candidates = autotune._load_metrics_candidates(path)
+            self.assertEqual({row["freq"] for row in candidates}, {940.0, 950.0})
+
+    def test_pre_marker_csv_remains_available_as_legacy_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "metrics.csv")
+            with open(path, "w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=["frequency_mhz", "voltage_mv", "hashrate_ghs"])
+                writer.writeheader()
+                writer.writerow({"frequency_mhz": 950, "voltage_mv": 1225, "hashrate_ghs": 1900})
+            self.assertEqual(len(autotune._load_metrics_candidates(path)), 1)

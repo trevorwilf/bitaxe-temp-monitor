@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import tempfile
@@ -5,6 +6,7 @@ import unittest
 from types import SimpleNamespace
 
 from hardened_profiles import HardenedProfileRegistry, HardeningPolicy
+from capabilities import OutputCurrentPolicy
 
 
 DEVICE_CONTEXT = {
@@ -36,6 +38,12 @@ def observation(
     domain_ratio=0.92,
     collapsed=(),
     yield_ratio=0.95,
+    output_current=22.0,
+    current_p95=22.5,
+    current_max=23.0,
+    current_slope=0.05,
+    window_duration=60.0,
+    window_kind="qualification",
 ):
     return SimpleNamespace(
         valid=valid,
@@ -49,6 +57,12 @@ def observation(
         asic_temp_c=asic_temp,
         vr_temp_c=vr_temp,
         power_w=power,
+        output_current_a=output_current,
+        output_current_p95_a=current_p95,
+        output_current_max_a=current_max,
+        output_current_slope_a_per_min=current_slope,
+        window_duration_seconds=window_duration,
+        window_kind=window_kind,
         error_pct=error,
         min_input_voltage_mv=5200.0,
         expected_yield_ratio=yield_ratio,
@@ -139,6 +153,7 @@ class HardenedProfileRegistryTests(unittest.TestCase):
             summary={"robust_hashrate_ghs": 2100.0},
             environment_bucket="outdoor-+30C",
             session_id="session-a",
+            criteria_version="criteria-test",
             now=1061.0,
         )
 
@@ -170,6 +185,9 @@ class HardenedProfileRegistryTests(unittest.TestCase):
         self.assertEqual(second["profile"]["weather"]["temperature_c_max"], 33.0)
         self.assertAlmostEqual(
             second["profile"]["performance"]["hashrate_median_ghs"], 2100.0
+        )
+        self.assertEqual(
+            second["profile"]["performance"]["output_current_max_a"], 23.0
         )
         self.assertTrue(os.path.exists(self.path))
         with open(self.path, "r", encoding="utf-8") as handle:
@@ -254,6 +272,118 @@ class HardenedProfileRegistryTests(unittest.TestCase):
         self.assertIn("asic_temperature_limit", result["reasons"])
         self.assertIn("collapsed_domain", result["reasons"])
         self.assertEqual(result["profile"]["eligible_windows"], 0)
+
+    def test_diagnostic_window_cannot_accrue_soak_or_restart_evidence(self):
+        self.soak_qualify()
+        self.registry.begin_restart_test(self.point, source="test", now=1070.0)
+        self.registry.note_planned_reconnect(self.point, self.point, now=1080.0)
+        result = self.record(
+            now=1140.0,
+            obs=observation(window_duration=30.0, window_kind="diagnostic"),
+        )
+        self.assertFalse(result["eligible"])
+        self.assertIn("diagnostic_window", result["reasons"])
+        self.assertEqual(result["profile"]["eligible_windows"], 2)
+        self.assertEqual(result["profile"]["restart_tests"]["passed_after_failure"], 0)
+
+    def test_short_qualification_window_only_credits_actual_duration(self):
+        self.record(now=1000.0, obs=observation(window_duration=30.0))
+        profile = self.registry._profile(self.point)
+        self.assertEqual(profile["evidence"]["eligible_seconds"], 30.0)
+        self.assertEqual(
+            profile["evidence"]["recent_samples"][-1]["credited_duration_seconds"],
+            30.0,
+        )
+
+    def test_invalid_measured_window_duration_is_ineligible(self):
+        for index, duration in enumerate((0.0, -1.0, float("nan"), float("inf"), "bad")):
+            with self.subTest(duration=duration):
+                result = self.record(
+                    now=1000.0 + index,
+                    obs=observation(window_duration=duration),
+                )
+                self.assertFalse(result["eligible"])
+                self.assertIn("window_duration_invalid", result["reasons"])
+                self.assertEqual(result["profile"]["eligible_windows"], 0)
+
+    def test_gamma_current_evidence_must_be_complete_finite_and_positive(self):
+        index = 0
+        for field in ("output_current", "current_p95", "current_max", "current_slope"):
+            for value in (None, float("nan"), float("inf")):
+                with self.subTest(field=field, value=value):
+                    index += 1
+                    result = self.record(now=1000.0 + index, obs=observation(**{field: value}))
+                    self.assertFalse(result["eligible"])
+                    self.assertIn("output_current_telemetry_invalid", result["reasons"])
+        for value in (0.0, -0.25):
+            result = self.record(now=1100.0 + value, obs=observation(output_current=value))
+            self.assertIn("output_current_telemetry_invalid", result["reasons"])
+
+    def test_current_peaks_reject_hardening_despite_safe_mean_and_watts(self):
+        for peak, reason in (
+            (25.0, "output_current_headroom"),
+            (27.0, "output_current_hard_limit"),
+        ):
+            with self.subTest(peak=peak):
+                result = self.record(now=1000.0 + peak, obs=observation(current_max=peak))
+                self.assertFalse(result["eligible"])
+                self.assertIn(reason, result["reasons"])
+                self.assertEqual(result["profile"]["eligible_windows"], 0)
+
+    def test_inconsistent_current_statistics_are_not_qualification_evidence(self):
+        result = self.record(now=1000.0, obs=observation(current_max=21.0))
+        self.assertFalse(result["eligible"])
+        self.assertIn("output_current_telemetry_inconsistent", result["reasons"])
+
+    def test_unverified_board_does_not_inherit_gamma_current_semantics(self):
+        context = {**DEVICE_CONTEXT, "board_version": "602"}
+        self.registry = HardenedProfileRegistry(
+            self.path, "mac:1cdbd455a8dc", context, "garage-summer", self.policy
+        )
+        result = self.record(now=1000.0, obs=observation(output_current=None, current_max=None))
+        self.assertTrue(result["eligible"])
+
+    def test_stricter_current_policy_is_respected_and_gets_separate_context(self):
+        original_context = self.registry.context_id
+        self.registry = HardenedProfileRegistry(
+            self.path, "mac:1cdbd455a8dc", DEVICE_CONTEXT, "garage-summer", self.policy,
+            output_current_policy=OutputCurrentPolicy(warning_a=23.0, hard_limit_a=24.0),
+        )
+        self.assertNotEqual(self.registry.context_id, original_context)
+        result = self.record(now=1000.0)
+        self.assertFalse(result["eligible"])
+        self.assertIn("output_current_headroom", result["reasons"])
+
+    def test_legacy_currentless_profiles_are_retained_but_not_reaccredited(self):
+        self.restart_qualify()
+        with open(self.path, "r", encoding="utf-8") as handle:
+            persisted = json.load(handle)
+        context = persisted["contexts"].pop(self.registry.context_id)
+        legacy_payload = {
+            "capability_fingerprint": DEVICE_CONTEXT["fingerprint"],
+            **{key: DEVICE_CONTEXT[key] for key in (
+                "capability_id", "firmware_version", "asic_model", "board_version", "asic_count"
+            )},
+            "cooling_profile": "garage-summer",
+        }
+        legacy_id = hashlib.sha256(json.dumps(
+            legacy_payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")).hexdigest()[:20]
+        context["context_id"] = legacy_id
+        context.pop("qualification_evidence_version", None)
+        for profile in context["profiles"].values():
+            for sample in profile["evidence"]["recent_samples"]:
+                for key in list(sample):
+                    if key.startswith("output_current_"):
+                        sample.pop(key)
+        persisted["contexts"][legacy_id] = context
+        with open(self.path, "w", encoding="utf-8") as handle:
+            json.dump(persisted, handle)
+        reloaded = HardenedProfileRegistry(
+            self.path, "mac:1cdbd455a8dc", DEVICE_CONTEXT, "garage-summer", self.policy
+        )
+        self.assertIn(legacy_id, reloaded.data["contexts"])
+        self.assertEqual(reloaded.status(now=1200.0)["profile_count"], 0)
 
     def test_restore_selection_requires_guarded_weather_match(self):
         self.restart_qualify()
@@ -362,6 +492,16 @@ class HardenedProfileRegistryTests(unittest.TestCase):
         status = other.status(now=1100.0)
         self.assertEqual(status["profile_count"], 0)
         self.assertNotEqual(status["context_id"], self.registry.context_id)
+
+        changed_cooling = HardenedProfileRegistry(
+            self.path,
+            "mac:1cdbd455a8dc",
+            DEVICE_CONTEXT,
+            "replacement-heatsink",
+            self.policy,
+        )
+        self.assertEqual(changed_cooling.status(now=1100.0)["profile_count"], 0)
+        self.assertNotEqual(changed_cooling.context_id, self.registry.context_id)
 
         original = HardenedProfileRegistry(
             self.path,

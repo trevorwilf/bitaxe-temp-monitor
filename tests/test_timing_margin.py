@@ -3,6 +3,8 @@ import os
 import tempfile
 import time
 import unittest
+from dataclasses import replace
+from unittest.mock import patch
 
 from hypertune import OperatingPoint, TuningObservation
 from timing_margin import TimingMarginController, TimingMarginPolicy
@@ -97,6 +99,340 @@ def controller(policy=None, store_path="", device_context=None):
     )
 
 
+class BoundedDomainEpisodeTests(unittest.TestCase):
+    def tick(self, tuner, obs, seconds, duration=60):
+        return tuner.observe(obs, active_mode=True, can_adjust=True,
+                             now=BASE_TIME + seconds, window_seconds=duration)
+
+    def healthy(self, **kwargs):
+        return observation(hashrate=1800, domain_ratio=0.95, collapsed=(), **kwargs)
+
+    def test_threshold_only_recovery_at_1225_is_reachable_from_both_origins(self):
+        for origin in (1200, 1215):
+            with self.subTest(origin=origin):
+                tuner = controller(TimingMarginPolicy(aba_verification_enabled=True, confirmation_windows=1))
+                result = self.tick(tuner, observation(voltage=origin), 0)
+                seconds = 0
+                attempts = []
+                while result.point and result.point.voltage_mv < 1225:
+                    attempts.append(result.point.voltage_mv)
+                    seconds += 60
+                    result = self.tick(tuner, observation(voltage=result.point.voltage_mv), seconds)
+                self.assertEqual(result.point.voltage_mv, 1225)
+                attempts.append(1225)
+                seconds += 60
+                recovered = self.healthy(voltage=1225)
+                result = self.tick(tuner, recovered, seconds)
+                self.assertEqual(result.action, "hold")
+                self.assertEqual(tuner.active_trial["confirmations"], 0)
+                self.assertEqual(tuner.requested_window_seconds(), 180)
+                for count in (1, 2):
+                    seconds += 180
+                    result = self.tick(tuner, recovered, seconds, 180)
+                    self.assertEqual(result.action, "hold" if count == 1 else "qualified")
+                self.assertTrue(tuner.learned_floors["895"]["provisional"])
+                self.assertFalse(tuner.learned_floors["895"]["aba_verified"])
+                self.assertEqual(tuner.learned_floors["895"]["qualification_seconds"], 360)
+                self.assertEqual(attempts, list(range(origin + 5, 1226, 5)))
+
+    def test_recorded_930_1200_warming_defers_without_pair_failure(self):
+        tuner = controller()
+        recorded = observation(frequency=930, voltage=1200, actual_voltage=1193.167,
+                               hashrate=1429.5, expected=1897.2, error=0.0207,
+                               temp=52.878, vr_temp=64.528, vr_slope=0.483844,
+                               power=31.941, input_mv=5179.687)
+        deferred = self.tick(tuner, recorded, 0)
+        self.assertEqual(deferred.action, "deferred")
+        self.assertIsNone(deferred.point)
+        self.assertFalse(tuner.rejected_pairs)
+        self.assertEqual(tuner.requested_window_kind(), "diagnostic")
+        resumed = self.tick(tuner, replace(recorded, vr_temp_slope_c_per_min=0), 60)
+        self.assertEqual(resumed.point, OperatingPoint(930, 1205))
+        self.assertEqual(tuner.active_trial["started_at_epoch"], BASE_TIME)
+
+    def test_warming_cannot_defer_forever_or_learn_a_timing_failure(self):
+        tuner = controller()
+        warm = observation(vr_slope=0.5)
+        self.tick(tuner, warm, 0)
+        expired = self.tick(tuner, warm, 1200)
+        self.assertEqual(expired.action, "rollback_derate")
+        self.assertFalse(tuner.rejected_pairs)
+
+    def test_partial_noise_cannot_extend_five_rungs_or_25_mv(self):
+        tuner = controller()
+        result = self.tick(tuner, observation(voltage=1200), 0)
+        attempts = []
+        for count in range(1, 6):
+            attempts.append(result.point.voltage_mv)
+            result = self.tick(tuner, observation(voltage=result.point.voltage_mv,
+                                                  hashrate=1350 + count * 10), count * 60)
+        self.assertEqual(attempts, [1205, 1210, 1215, 1220, 1225])
+        self.assertEqual(result.action, "rollback_derate")
+        self.assertLessEqual(result.point.voltage_mv, 1200)
+
+    def test_absolute_deadline_wins_even_with_progress(self):
+        tuner = controller()
+        self.tick(tuner, observation(), 0)
+        result = self.tick(tuner, self.healthy(voltage=1180), 1200, 180)
+        self.assertEqual(result.action, "rollback_derate")
+        self.assertFalse(tuner.learned_floors)
+
+    def test_short_or_overlapping_windows_never_qualify(self):
+        tuner = controller()
+        self.tick(tuner, observation(), 0)
+        healthy = self.healthy(voltage=1180)
+        for seconds in (60, 120, 180, 240, 300):
+            self.tick(tuner, healthy, seconds)
+        self.assertFalse(tuner.learned_floors)
+        self.assertEqual(tuner.active_trial["confirmations"], 0)
+        overlap = self.tick(tuner, healthy, 360, 180)
+        self.assertEqual(overlap.action, "inconclusive")
+        self.assertFalse(tuner.learned_floors)
+
+    def test_recovery_requires_strong_domain_yield_and_no_collapsed_samples(self):
+        candidates = [self.healthy(voltage=1180, expected=2100),
+                      replace(self.healthy(voltage=1180), domain_min_max_ratio=0.79),
+                      replace(self.healthy(voltage=1180), domain_near_zero_ratios=(0, 0, 0, 0.01)),
+                      replace(self.healthy(voltage=1180), error_pct=float("nan")),
+                      replace(self.healthy(voltage=1180), domain_hashrates_ghs=(450, 450, 450))]
+        for candidate in candidates:
+            with self.subTest(candidate=candidate):
+                tuner = controller()
+                self.tick(tuner, observation(), 0)
+                result = self.tick(tuner, candidate, 180, 180)
+                self.assertNotEqual(result.action, "qualified")
+                self.assertFalse(tuner.learned_floors)
+                self.assertEqual((tuner.active_trial or {}).get("confirmations", 0), 0)
+
+    def test_missing_nan_telemetry_is_inconclusive_not_a_failed_pair(self):
+        for changes in ({"actual_voltage_mv": float("nan")}, {"power_w": None},
+                        {"asic_temp_c": float("nan")}, {"min_input_voltage_mv": None}):
+            with self.subTest(changes=changes):
+                tuner = controller()
+                self.tick(tuner, observation(), 0)
+                result = self.tick(tuner, replace(observation(voltage=1180), **changes), 60)
+                self.assertEqual(result.action, "inconclusive")
+                self.assertIsNone(result.point)
+                self.assertFalse(tuner.rejected_pairs)
+
+    def test_fault_containment_at_every_stage_never_increases_voltage(self):
+        for stage in ("candidate", "qualifying", "deferred_start", "recovery_verify", "voltage_prepare", "reapproach"):
+            for kind in ("fault", "regulator_off", "overtemperature", "undervoltage"):
+                with self.subTest(stage=stage, kind=kind):
+                    tuner = controller()
+                    self.tick(tuner, observation(), 0)
+                    tuner.active_trial["stage"] = stage
+                    candidate = self.healthy(voltage=1180)
+                    fields = {"fault": {"fault_active": True},
+                              "regulator_off": {"actual_voltage_mv": 21},
+                              "overtemperature": {"asic_temp_c": 65},
+                              "undervoltage": {"min_input_voltage_mv": 4700}}[kind]
+                    result = self.tick(tuner, replace(candidate, **fields), 60)
+                    self.assertEqual(result.action, "safety_abort")
+                    self.assertIsNone(result.point)
+                    self.assertIsNone(tuner.active_trial)
+                    self.assertFalse(tuner.learned_floors)
+                    self.assertTrue(tuner.rejected_pairs["895:1180"]["hard_fault"])
+
+    def test_current_warning_blocks_probe_and_hard_current_cancels_episode(self):
+        from capabilities import OutputCurrentPolicy
+        tuner = controller()
+        tuner.output_current_policy = OutputCurrentPolicy()
+        base = replace(observation(), output_current_max_a=23)
+        self.tick(tuner, base, 0)
+        unsafe = replace(observation(voltage=1180), output_current_max_a=27)
+        result = self.tick(tuner, unsafe, 60)
+        self.assertEqual(result.action, "safety_abort")
+        self.assertIsNone(result.point)
+        tuner = controller()
+        tuner.output_current_policy = OutputCurrentPolicy()
+        self.assertFalse(tuner.voltage_safety(replace(base, output_current_max_a=25))["eligible"])
+        missing = self.tick(tuner, replace(base, output_current_max_a=None), 0)
+        self.assertEqual(missing.action, "inconclusive")
+
+    def test_once_only_voltage_first_reapproach_requires_verified_anchor(self):
+        tuner = controller()
+        self.tick(tuner, self.healthy(frequency=890, voltage=1190), 0, 180)
+        self.tick(tuner, self.healthy(frequency=890, voltage=1190), 180, 180)
+        result = self.tick(tuner, observation(), 360)
+        for seconds in (420, 480, 540, 600, 660):
+            result = self.tick(tuner, observation(voltage=result.point.voltage_mv), seconds)
+        self.assertEqual(result.action, "recovery_reapproach")
+        self.assertEqual(result.point, OperatingPoint(890, 1190))
+        self.assertEqual(tuner.active_trial["reapproach_count"], 1)
+        result = self.tick(tuner, self.healthy(frequency=890, voltage=1190), 840, 180)
+        self.assertEqual(result.point, OperatingPoint(890, 1195))
+        result = self.tick(tuner, self.healthy(frequency=890, voltage=1195), 900)
+        self.assertEqual(result.point, OperatingPoint(890, 1200))
+        result = self.tick(tuner, self.healthy(frequency=890, voltage=1200), 960)
+        self.assertEqual(result.point, OperatingPoint(895, 1200))
+        failed = self.tick(tuner, observation(voltage=1200), 1020)
+        self.assertEqual(failed.action, "rollback_derate")
+        self.assertIsNone(tuner.active_trial)
+        self.assertNotEqual(self.tick(tuner, observation(), 1080).action, "voltage_probe")
+
+    def test_restart_preserves_budgets_but_requires_fresh_qualification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "timing.json")
+            tuner = controller(store_path=path)
+            self.tick(tuner, observation(), 0)
+            self.tick(tuner, self.healthy(voltage=1180), 180, 180)
+            with patch("timing_margin.time.time", return_value=BASE_TIME + 200):
+                restored = controller(store_path=path)
+            self.assertEqual(restored.active_trial["confirmations"], 0)
+            self.assertEqual(restored.active_trial["deadline_epoch"], BASE_TIME + 1200)
+            self.assertEqual(restored.active_trial["attempted_voltages_mv"], [1180])
+            result = self.tick(restored, observation(voltage=1200), 380, 180)
+            self.assertEqual(result.action, "pass")
+            self.assertIsNone(restored.active_trial)
+            self.assertFalse(restored.learned_floors)
+
+    def test_deferred_episode_survives_restart_and_cooling_change_invalidates_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "timing.json")
+            context = {"fingerprint": "same-fw", "cooling_profile": "fan-a"}
+            tuner = controller(store_path=path, device_context=context)
+            self.tick(tuner, observation(vr_slope=0.5), 0)
+            restored = controller(store_path=path, device_context=context)
+            self.assertEqual(restored.active_trial["stage"], "deferred_start")
+            self.assertEqual(restored.active_trial["attempted_voltages_mv"], [])
+            changed = controller(store_path=path, device_context={**context, "cooling_profile": "fan-b"})
+            self.assertIsNone(changed.active_trial)
+            self.assertFalse(changed.learned_floors)
+
+    def test_external_action_clears_episode_and_derate_ownership(self):
+        tuner = controller()
+        self.tick(tuner, observation(), 0)
+        tuner.derating = {"reason": "prior"}
+        tuner.note_external_action(OperatingPoint(900, 1225), "operator adjustment")
+        self.assertIsNone(tuner.active_trial)
+        self.assertIsNone(tuner.derating)
+        self.assertEqual(tuner.requested_window_kind(60), "qualification")
+
+    def test_voltage_readback_must_advance_at_each_rung(self):
+        tuner = controller()
+        self.tick(tuner, observation(), 0)
+        result = self.tick(tuner, observation(voltage=1180), 60)
+        self.assertEqual(result.point.voltage_mv, 1185)
+        stuck = self.tick(tuner, observation(voltage=1185, actual_voltage=1172), 120)
+        self.assertEqual(stuck.action, "rollback_derate")
+        self.assertFalse(tuner.rejected_pairs)
+        self.assertFalse(tuner.learned_floors)
+
+    def test_retry_stage_restart_preserves_once_only_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "timing.json")
+            tuner = controller(store_path=path)
+            self.tick(tuner, observation(), 0)
+            tuner.active_trial.update(stage="voltage_prepare", reapproach_count=1,
+                                      target=OperatingPoint(890, 1195).as_dict(),
+                                      candidate_point=OperatingPoint(895, 1200).as_dict(),
+                                      retry_voltage_mv=1200, prepare_prior_actual_mv=1182,
+                                      attempted_voltages_mv=[1180, 1185, 1190, 1195, 1200])
+            tuner._persist()
+            restored = controller(store_path=path)
+            self.assertEqual(restored.active_trial["reapproach_count"], 1)
+            self.assertEqual(restored.active_trial["stage"], "voltage_prepare")
+            self.assertEqual(restored.active_trial["deadline_epoch"], BASE_TIME + 1200)
+
+    def test_context_retirement_keeps_history_but_no_current_authority(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "timing.json")
+            tuner = controller(store_path=path, device_context={"fingerprint": "old"})
+            tuner.learned_floors["895"] = {"frequency_mhz": 895, "voltage_mv": 1200,
+                                            "expires_at_epoch": BASE_TIME + 3600}
+            tuner._persist()
+            changed = controller(store_path=path, device_context={"fingerprint": "new"})
+            self.assertFalse(changed.learned_floors)
+            self.assertEqual(changed.context_history[-1]["learned_floors"]["895"]["voltage_mv"], 1200)
+
+    def test_legacy_weak_floors_are_history_not_new_qualification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "timing.json")
+            tuner = controller(store_path=path)
+            payload = tuner._state_payload()
+            payload["version"] = 5
+            payload["learned_floors"] = {"895": {"frequency_mhz": 895, "voltage_mv": 1180,
+                                                   "expires_at_epoch": BASE_TIME + 3600}}
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            restored = controller(store_path=path)
+            self.assertFalse(restored.learned_floors)
+            self.assertEqual(len(restored.context_history), 1)
+
+    def test_sample_deadline_expires_deferred_without_qualification_window(self):
+        tuner = controller()
+        self.tick(tuner, observation(vr_slope=0.5), 0)
+        self.assertIsNone(tuner.poll_deadline(now=BASE_TIME + 1199))
+        expired = tuner.poll_deadline(now=BASE_TIME + 1200, point=OperatingPoint(895, 1175))
+        self.assertEqual(expired.point, OperatingPoint(890, 1175))
+        self.assertFalse(tuner.rejected_pairs)
+        self.assertIsNone(tuner.active_trial)
+        self.assertTrue(expired.details["budget_expired"])
+        review = tuner.review_candidate(self.healthy(frequency=890), OperatingPoint(895, 1175), now=BASE_TIME + 1201)
+        self.assertFalse(review["allowed"])
+        self.assertEqual(review["rejection"]["failures"], 0)
+        self.assertIsNone(tuner.poll_deadline(now=BASE_TIME + 1205))
+
+    def test_six_regular_60_second_windows_can_verify_recovery_anchor(self):
+        tuner = controller()
+        for seconds in range(0, 300, 60):
+            self.tick(tuner, self.healthy(frequency=890), seconds)
+        self.assertIsNone(tuner.last_healthy)
+        self.tick(tuner, self.healthy(frequency=890), 300)
+        self.assertEqual(tuner.last_healthy["point"], OperatingPoint(890, 1175).as_dict())
+
+    def test_current_policy_change_invalidates_prior_episode_context(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "timing.json")
+            context = {"fingerprint": "same-fw", "current_warning_a": 25, "current_hard_limit_a": 27}
+            tuner = controller(store_path=path, device_context=context)
+            self.tick(tuner, observation(), 0)
+            changed = controller(store_path=path, device_context={**context, "current_warning_a": 24})
+            self.assertIsNone(changed.active_trial)
+            self.assertEqual(len(changed.context_history), 1)
+
+    def test_restart_after_deadline_cannot_renew_voltage_ladder(self):
+        for restart_offset in (1201, 90000):
+            with self.subTest(restart_offset=restart_offset), tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, "timing.json")
+                tuner = controller(store_path=path)
+                result = self.tick(tuner, observation(voltage=1200), 0)
+                for seconds in (60, 120, 180, 240):
+                    result = self.tick(tuner, observation(voltage=result.point.voltage_mv), seconds)
+                self.assertEqual(result.point, OperatingPoint(895, 1225))
+                with patch("timing_margin.time.time", return_value=BASE_TIME + restart_offset):
+                    restored = controller(store_path=path)
+                self.assertIsNotNone(restored.active_trial)
+                self.assertEqual(restored.active_trial["deadline_epoch"], BASE_TIME + 1200)
+                self.assertEqual(restored.active_trial["attempted_voltages_mv"], [1205, 1210, 1215, 1220, 1225])
+                expired = self.tick(restored, observation(voltage=1225), restart_offset)
+                self.assertEqual(expired.action, "rollback_derate")
+                self.assertEqual(expired.point, OperatingPoint(890, 1200))
+                self.assertTrue(expired.details["budget_expired"])
+                self.assertFalse(restored.rejected_pairs)
+                self.assertIsNone(restored.active_trial)
+                self.assertTrue(restored._pair_rejected(OperatingPoint(895, 1225),
+                                                       observation(voltage=1225),
+                                                       BASE_TIME + restart_offset + 1))
+                self.assertTrue(restored._pair_rejected(OperatingPoint(895, 1200),
+                                                       observation(voltage=1225),
+                                                       BASE_TIME + restart_offset + 1))
+
+    def test_restart_after_deferred_deadline_preserves_lower_load_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "timing.json")
+            tuner = controller(store_path=path)
+            self.tick(tuner, observation(vr_slope=0.5), 0)
+            with patch("timing_margin.time.time", return_value=BASE_TIME + 1201):
+                restored = controller(store_path=path)
+            self.assertEqual(restored.active_trial["stage"], "deferred_start")
+            expired = restored.poll_deadline(now=BASE_TIME + 1201, point=OperatingPoint(895, 1175))
+            self.assertEqual(expired.point, OperatingPoint(890, 1175))
+            self.assertFalse(restored.rejected_pairs)
+            self.assertEqual(restored.episode_cooldowns["895:1175"]["failures"], 0)
+
+
 class TimingMarginDiagnosisTests(unittest.TestCase):
     def test_voltage_probe_settles_before_strict_multi_window_thermal_gate(self):
         policy = TimingMarginPolicy(
@@ -147,9 +483,12 @@ class TimingMarginDiagnosisTests(unittest.TestCase):
             now=BASE_TIME + 720.0,
         )
 
-        self.assertEqual(first.action, "hold")
-        self.assertEqual(second.action, "hold")
-        self.assertEqual(regression_warmup.action, "hold")
+        self.assertEqual(first.action, "deferred")
+        self.assertEqual(second.action, "deferred")
+        self.assertEqual(regression_warmup.action, "deferred")
+        self.assertEqual(qualified.action, "hold")
+        qualified = tuner.observe(observation(**candidate, temp=54.8, temp_slope=0.0),
+                                  active_mode=True, can_adjust=True, now=BASE_TIME + 900.0)
         self.assertEqual(qualified.action, "qualified")
         floor = tuner.status()["learned_voltage_floors"][0]
         self.assertEqual(floor["voltage_mv"], 1180)
@@ -198,7 +537,7 @@ class TimingMarginDiagnosisTests(unittest.TestCase):
             )
         )
         tuner.observe(
-            observation(),
+            observation(hashrate=1750, error=2.0, domain_ratio=0.94, collapsed=()),
             active_mode=True,
             can_adjust=True,
             now=BASE_TIME,
@@ -222,7 +561,7 @@ class TimingMarginDiagnosisTests(unittest.TestCase):
         self.assertEqual(return_to_a.point, OperatingPoint(895, 1175))
 
         restore_b = tuner.observe(
-            observation(),
+            observation(hashrate=1750, error=2.0, domain_ratio=0.94, collapsed=()),
             active_mode=True,
             can_adjust=True,
             now=BASE_TIME + 360.0,
@@ -250,7 +589,7 @@ class TimingMarginDiagnosisTests(unittest.TestCase):
             )
         )
         tuner.observe(
-            observation(),
+            observation(hashrate=1750, error=2.0, domain_ratio=0.94, collapsed=()),
             active_mode=True,
             can_adjust=True,
             now=BASE_TIME,
@@ -378,7 +717,7 @@ class TimingMarginDiagnosisTests(unittest.TestCase):
             self.assertIsNone(restored.status()["persistence_warning"])
             with open(path, "r", encoding="utf-8") as handle:
                 rebound = json.load(handle)
-            self.assertEqual(rebound["version"], 5)
+            self.assertEqual(rebound["version"], TimingMarginController.STATE_VERSION)
             self.assertEqual(
                 rebound["device_context"]["fingerprint"],
                 "verified-firmware",
@@ -429,7 +768,7 @@ class TimingMarginDiagnosisTests(unittest.TestCase):
             self.assertIsNone(restored.status()["bridge_frontier"])
             with open(path, "r", encoding="utf-8") as handle:
                 migrated = json.load(handle)
-            self.assertEqual(migrated["version"], 5)
+            self.assertEqual(migrated["version"], TimingMarginController.STATE_VERSION)
             self.assertTrue(
                 all(
                     item["failures"] == 0
@@ -744,6 +1083,7 @@ class TimingMarginDiagnosisTests(unittest.TestCase):
 
     def test_ineffective_probe_rolls_back_and_blacklists_pair(self):
         policy = TimingMarginPolicy(
+            max_episode_voltage_steps=1,
             max_no_improvement_steps=0,
             confirmation_windows=1,
             retry_cooldown_seconds=3600,
@@ -797,11 +1137,16 @@ class TimingMarginDiagnosisTests(unittest.TestCase):
                 can_adjust=True,
                 now=BASE_TIME + 200.0,
             )
+            first.observe(
+                observation(voltage=1180, actual_voltage=1172, hashrate=1750.0,
+                            error=0.1, domain_ratio=0.95, collapsed=()),
+                active_mode=True, can_adjust=True, now=BASE_TIME + 400.0,
+            )
 
             restored = controller(policy, path)
             self.assertEqual(
                 restored.minimum_voltage_for_frequency(
-                    1000, BASE_TIME + 300.0
+                    1000, BASE_TIME + 500.0
                 ),
                 1180,
             )
@@ -848,6 +1193,12 @@ class TimingMarginDiagnosisTests(unittest.TestCase):
                 can_adjust=True,
                 now=BASE_TIME + 200.0,
             )
+            self.assertEqual(qualified.action, "hold")
+            qualified = restored.observe(
+                observation(voltage=1180, actual_voltage=1172, hashrate=1750.0,
+                            error=0.1, domain_ratio=0.95, collapsed=()),
+                active_mode=True, can_adjust=True, now=BASE_TIME + 400.0,
+            )
             self.assertEqual(qualified.action, "qualified")
             self.assertEqual(
                 restored.minimum_voltage_for_frequency(
@@ -881,6 +1232,7 @@ class TimingMarginDiagnosisTests(unittest.TestCase):
                 can_adjust=True,
                 now=BASE_TIME + 200.0,
             )
+            tuner.observe(healthy, active_mode=True, can_adjust=True, now=BASE_TIME + 400.0)
             lower_voltage_current = observation(
                 frequency=890,
                 voltage=1175,
@@ -941,6 +1293,7 @@ class TimingMarginDiagnosisTests(unittest.TestCase):
 
     def test_failed_pair_cooldown_prevents_the_old_frequency_oscillation(self):
         policy = TimingMarginPolicy(
+            max_episode_voltage_steps=1,
             max_no_improvement_steps=0,
             confirmation_windows=1,
             retry_cooldown_seconds=3600,

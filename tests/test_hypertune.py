@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from capabilities import OutputCurrentPolicy
 from hypertune import (
     CommissioningController,
     HypertuneController,
@@ -31,6 +32,8 @@ def observation(
     temp=55.0,
     vr_temp=70.0,
     fan_rpm=7000.0,
+    mad=1.0,
+    sample_count=None,
 ):
     if efficiency is None:
         efficiency = power * 1000.0 / hashrate
@@ -39,7 +42,8 @@ def observation(
         mean_hashrate_ghs=hashrate,
         median_hashrate_ghs=hashrate,
         p10_hashrate_ghs=hashrate - 2,
-        hashrate_mad_ghs=1.0,
+        hashrate_mad_ghs=mad,
+        sample_count=sample_count,
         actual_frequency_mhz=(
             point.frequency_mhz
             if actual_frequency is None
@@ -73,6 +77,8 @@ def controller(
     store_path=None,
     max_voltage=1300,
     voltage_floor_by_frequency=None,
+    climb_budget=0,
+    output_current_policy=None,
 ):
     policy = OptimizerPolicy(
         min_frequency_step_mhz=minimum,
@@ -82,6 +88,7 @@ def controller(
         qualification_windows=qualification,
         noise_floor_pct=0.5,
         efficiency_enabled=efficiency,
+        max_voltage_climb_mv=climb_budget,
     )
     return HypertuneController(
         policy,
@@ -96,7 +103,95 @@ def controller(
         initial_point=OperatingPoint(1000, 1200),
         store_path=store_path,
         voltage_floor_by_frequency=voltage_floor_by_frequency,
+        output_current_policy=output_current_policy,
     )
+
+
+class CurrentEvidenceTests(unittest.TestCase):
+    def sample(self, **values):
+        sample = observation(OperatingPoint(1000, 1200), 2000)
+        sample.output_current_a = 23.0
+        sample.output_current_p95_a = 23.5
+        sample.output_current_max_a = 24.0
+        sample.output_current_slope_a_per_min = 0.02
+        for key, value in values.items():
+            setattr(sample, key, value)
+        return sample
+
+    def test_current_contract_is_optional_and_nonfinite_serializes_as_unknown(self):
+        legacy = observation(OperatingPoint(1000, 1200), 2000).as_dict()
+        self.assertIsNone(legacy["output_current_a"])
+        self.assertIsNone(legacy["window_duration_seconds"])
+        self.assertEqual(legacy["window_kind"], "qualification")
+        sample = self.sample(output_current_a=float("nan"), output_current_max_a=float("inf"))
+        sample.window_duration_seconds = 90
+        sample.window_kind = "diagnostic"
+        encoded = sample.as_dict()
+        self.assertIsNone(encoded["output_current_a"])
+        self.assertIsNone(encoded["output_current_max_a"])
+        self.assertEqual(encoded["output_current_p95_a"], 23.5)
+        self.assertEqual(encoded["window_duration_seconds"], 90)
+        self.assertEqual(encoded["window_kind"], "diagnostic")
+        json.dumps(encoded, allow_nan=False)
+
+    def test_current_headroom_checks_mean_and_peaks_at_warning_boundary(self):
+        tune = controller(output_current_policy=OutputCurrentPolicy())
+        self.assertTrue(tune.preflight(self.sample())["eligible"])
+        for field in ("output_current_a", "output_current_p95_a", "output_current_max_a"):
+            with self.subTest(field=field):
+                sample = self.sample(**{field: 25.0})
+                for voltage in (False, True):
+                    result = tune.preflight(sample, for_voltage=voltage)
+                    self.assertIn("output_current_headroom", result["failed_gates"])
+                decision = tune.observe(sample, can_optimize=True)
+                self.assertFalse(decision.changed)
+                self.assertEqual(tune.profiles, {})
+
+    def test_missing_invalid_current_blocks_only_known_current_policy(self):
+        tune = controller(output_current_policy=OutputCurrentPolicy())
+        for value in (None, -0.5, float("nan"), float("inf"), True):
+            with self.subTest(value=value):
+                sample = self.sample(output_current_a=value)
+                self.assertIn("output_current_available", tune.preflight(sample)["failed_gates"])
+                self.assertFalse(tune.observe(sample, can_optimize=True).changed)
+        self.assertTrue(controller().preflight(self.sample(output_current_a=None))["eligible"])
+        invalid_peak = self.sample(output_current_max_a=float("nan"))
+        self.assertIn("output_current_available", tune.preflight(invalid_peak)["failed_gates"])
+        invalid_slope = self.sample(output_current_slope_a_per_min=float("inf"))
+        self.assertIn("output_current_available", tune.preflight(invalid_slope)["failed_gates"])
+
+    def test_current_pressure_prevents_upward_aba_return(self):
+        tune = controller(output_current_policy=OutputCurrentPolicy())
+        tune.phase = TunePhase.MAXIMIZE
+        tune.role = TrialRole.CHALLENGER
+        tune.challenger = OperatingPoint(990, 1200)
+        sample = self.sample(output_current_max_a=27)
+        sample.point = tune.challenger
+        decision = tune.observe(sample, can_optimize=True)
+        self.assertFalse(decision.changed)
+        self.assertIn("output_current_hard_limit", tune.last_preflight["failed_gates"])
+
+    def test_diagnostic_window_never_qualifies_profiles_or_commissioning(self):
+        tune = controller(output_current_policy=OutputCurrentPolicy())
+        sample = self.sample(window_kind="diagnostic", window_duration_seconds=90)
+        self.assertFalse(tune.observe(sample, can_optimize=True).changed)
+        self.assertFalse(tune.observe_only(sample).changed)
+        self.assertFalse(tune.resume_hardened_maximum(sample, reason="test").changed)
+        self.assertEqual(tune.profiles, {})
+        self.assertIn("qualification_window", tune.preflight(sample)["failed_gates"])
+        commission = CommissioningController(tune, sample.point, minimum_frequency=900)
+        self.assertFalse(commission.observe(sample, can_optimize=True).changed)
+        self.assertEqual(commission.baseline_windows, 0)
+
+    def test_commissioning_and_hardened_resume_require_current_headroom(self):
+        tune = controller(output_current_policy=OutputCurrentPolicy())
+        sample = self.sample(output_current_max_a=25)
+        commission = CommissioningController(tune, sample.point, minimum_frequency=1000,
+                                             maximum_frequency=1100, baseline_windows=1)
+        self.assertFalse(commission.observe(sample, can_optimize=True).changed)
+        self.assertEqual(commission.baseline_windows, 0)
+        self.assertFalse(tune.resume_hardened_maximum(sample, reason="test").changed)
+        self.assertIsNone(tune.maximum_champion)
 
 
 class FrontierSearchTests(unittest.TestCase):
@@ -380,7 +475,7 @@ class FrontierSearchTests(unittest.TestCase):
         )
         if bracketed.point is not None:
             tune.observe(
-                observation(bracketed.point, 2000, error=0.0),
+                observation(bracketed.point, 1900, error=0.0),
                 can_optimize=True,
                 target_hashrate_cap=2400,
             )
@@ -456,6 +551,7 @@ class VoltageAndEfficiencyTests(unittest.TestCase):
         error=0.1,
         fan=60,
         complete_voltage_probe=False,
+        voltage_probe_hashrate=1900,
     ):
         upper = tune.observe(
             observation(champion, 2000, error=error, fan=fan),
@@ -479,7 +575,9 @@ class VoltageAndEfficiencyTests(unittest.TestCase):
         )
         if complete_voltage_probe and decision.point is not None:
             tune.observe(
-                observation(decision.point, 2000, error=error, fan=fan),
+                observation(
+                    decision.point, voltage_probe_hashrate, error=error, fan=fan
+                ),
                 can_optimize=True,
             )
             decision = tune.observe(
@@ -494,7 +592,7 @@ class VoltageAndEfficiencyTests(unittest.TestCase):
 
         decision = self._bracket_frequency(tune, champion, error=0.1, fan=60)
         self.assertEqual(decision.point, OperatingPoint(1000, 1205))
-        self.assertIn("diagnosed voltage probe", decision.reason)
+        self.assertIn("support a voltage probe", decision.reason)
 
         saturated = controller(coarse=5, qualification=1, efficiency=False)
         decision = self._bracket_frequency(
@@ -532,6 +630,193 @@ class VoltageAndEfficiencyTests(unittest.TestCase):
         )
         self.assertIsNone(decision.point)
         self.assertEqual(fan_unknown.phase, TunePhase.MAX_CONFIRM)
+
+    def test_hash_equivalent_voltage_step_bridges_and_keeps_climbing(self):
+        tune = controller(coarse=5, qualification=1, efficiency=False)
+        origin = OperatingPoint(1000, 1200)
+
+        probe = self._bracket_frequency(tune, origin, error=0.1)
+        self.assertEqual(probe.point, OperatingPoint(1000, 1205))
+
+        # Hash-equivalent voltage step: kept as a bridge, not rejected.
+        tune.observe(observation(probe.point, 2000, error=0.0), can_optimize=True)
+        bridged = tune.observe(observation(origin, 2000, error=0.0), can_optimize=True)
+        self.assertEqual(bridged.point, OperatingPoint(1000, 1205))
+        self.assertIn("hash-equivalent", bridged.reason)
+        self.assertEqual(tune.champion, OperatingPoint(1000, 1205))
+        self.assertTrue(tune.status()["voltage_climb"]["active"])
+        self.assertEqual(tune.status()["voltage_climb"]["origin"], origin.as_dict())
+
+        # The bridge re-probes the coarse frequency step at the new voltage
+        # and skips the pointless lower neighbour.
+        upper = tune.observe(observation(tune.champion, 2000, error=0.0), can_optimize=True)
+        self.assertEqual(upper.point, OperatingPoint(1005, 1205))
+        tune.observe(observation(upper.point, 2000, error=0.0), can_optimize=True)
+
+        # No frequency gain yet: climb another voltage step with no timing
+        # diagnosis required (error is 0.0 here) and no step halving.
+        climb = tune.observe(observation(tune.champion, 2000, error=0.0), can_optimize=True)
+        self.assertEqual(climb.point, OperatingPoint(1000, 1210))
+        self.assertIn("voltage climb", climb.reason)
+        tune.observe(observation(climb.point, 2000, error=0.0), can_optimize=True)
+        tune.observe(observation(tune.champion, 2000, error=0.0), can_optimize=True)
+        self.assertEqual(tune.champion, OperatingPoint(1000, 1210))
+        self.assertEqual(tune.status()["voltage_climb"]["climbed_mv"], 10)
+
+        # The extra voltage finally unlocks the frequency step: promoted, and
+        # the climb is over with no rollback.
+        upper = tune.observe(observation(tune.champion, 2000, error=0.0), can_optimize=True)
+        self.assertEqual(upper.point, OperatingPoint(1005, 1210))
+        tune.observe(observation(upper.point, 2100, error=0.0), can_optimize=True)
+        promoted = tune.observe(observation(tune.champion, 2000, error=0.0), can_optimize=True)
+        self.assertEqual(promoted.point, OperatingPoint(1005, 1210))
+        self.assertEqual(tune.champion, OperatingPoint(1005, 1210))
+        self.assertFalse(tune.status()["voltage_climb"]["active"])
+        self.assertEqual(tune.phase, TunePhase.MAXIMIZE)
+
+    def test_voltage_climb_rolls_back_to_origin_at_budget_without_gain(self):
+        tune = controller(coarse=5, qualification=1, efficiency=False, climb_budget=10)
+        origin = OperatingPoint(1000, 1200)
+        probe = self._bracket_frequency(tune, origin, error=0.1)
+        self.assertEqual(probe.point, OperatingPoint(1000, 1205))
+
+        for voltage in (1205, 1210):
+            tune.observe(observation(OperatingPoint(1000, voltage), 2000), can_optimize=True)
+            tune.observe(observation(tune.champion, 2000), can_optimize=True)
+            self.assertEqual(tune.champion, OperatingPoint(1000, voltage))
+            upper = tune.observe(observation(tune.champion, 2000), can_optimize=True)
+            self.assertEqual(upper.point, OperatingPoint(1005, voltage))
+            tune.observe(observation(upper.point, 2000), can_optimize=True)
+            decision = tune.observe(observation(tune.champion, 2000), can_optimize=True)
+
+        self.assertEqual(decision.point, origin)
+        self.assertIn("rolling back the +10 mV voltage climb", decision.reason)
+        self.assertIn("ceiling reached", decision.reason)
+        self.assertEqual(tune.champion, origin)
+        self.assertEqual(tune.phase, TunePhase.MAX_CONFIRM)
+        self.assertFalse(tune.status()["voltage_climb"]["active"])
+
+    def test_voltage_climb_stops_when_frequency_step_hits_a_safety_gate(self):
+        tune = controller(coarse=5, qualification=1, efficiency=False)
+        origin = OperatingPoint(1000, 1200)
+        probe = self._bracket_frequency(tune, origin, error=0.1)
+        tune.observe(observation(probe.point, 2000), can_optimize=True)
+        tune.observe(observation(origin, 2000), can_optimize=True)
+        self.assertEqual(tune.champion, OperatingPoint(1000, 1205))
+
+        upper = tune.observe(observation(tune.champion, 2000), can_optimize=True)
+        self.assertEqual(upper.point, OperatingPoint(1005, 1205))
+        # The higher frequency runs the VR into its guardband: more voltage
+        # cannot help, so the climb ends and rolls back instead of continuing.
+        tune.observe(observation(upper.point, 2050, vr_temp=89.5), can_optimize=True)
+        decision = tune.observe(observation(tune.champion, 2000), can_optimize=True)
+
+        self.assertEqual(decision.point, origin)
+        self.assertIn("rolling back", decision.reason)
+        self.assertEqual(tune.champion, origin)
+        self.assertEqual(tune.phase, TunePhase.MAX_CONFIRM)
+
+    def test_voltage_climb_ends_when_a_step_loses_hashrate(self):
+        tune = controller(coarse=5, qualification=1, efficiency=False)
+        origin = OperatingPoint(1000, 1200)
+        probe = self._bracket_frequency(tune, origin, error=0.1)
+        tune.observe(observation(probe.point, 2000), can_optimize=True)
+        tune.observe(observation(origin, 2000), can_optimize=True)
+        upper = tune.observe(observation(tune.champion, 2000), can_optimize=True)
+        tune.observe(observation(upper.point, 2000), can_optimize=True)
+        climb = tune.observe(observation(tune.champion, 2000), can_optimize=True)
+        self.assertEqual(climb.point, OperatingPoint(1000, 1210))
+
+        tune.observe(observation(climb.point, 1900), can_optimize=True)
+        decision = tune.observe(observation(tune.champion, 2000), can_optimize=True)
+
+        self.assertEqual(decision.point, origin)
+        self.assertIn("rolling back the +5 mV voltage climb", decision.reason)
+        self.assertEqual(tune.phase, TunePhase.MAX_CONFIRM)
+
+    def test_voltage_climb_budget_is_read_from_config(self):
+        self.assertEqual(OptimizerPolicy.from_config({}).max_voltage_climb_mv, 0)
+        self.assertEqual(
+            OptimizerPolicy.from_config(
+                {"hypertune_max_voltage_climb_mv": 30}
+            ).max_voltage_climb_mv,
+            30,
+        )
+        self.assertEqual(
+            OptimizerPolicy.from_config(
+                {"hypertune_max_voltage_climb_mv": -5}
+            ).max_voltage_climb_mv,
+            0,
+        )
+
+    def test_flat_upward_frontier_justifies_voltage_probe_without_error_evidence(self):
+        tune = controller(coarse=5, qualification=1, efficiency=False)
+        champion = OperatingPoint(1000, 1200)
+        upper = tune.observe(observation(champion, 2000, error=0.0), can_optimize=True).point
+        self.assertEqual(upper, OperatingPoint(1005, 1200))
+        # The higher clock hashes no faster and shows no error: the frontier is
+        # voltage-limited, which is reason enough to probe voltage.
+        tune.observe(observation(upper, 2000, error=0.0), can_optimize=True)
+        lower = tune.observe(observation(champion, 2000, error=0.0), can_optimize=True).point
+        self.assertEqual(lower, OperatingPoint(995, 1200))
+        tune.observe(observation(lower, 1990, error=0.0), can_optimize=True)
+        decision = tune.observe(observation(champion, 2000, error=0.0), can_optimize=True)
+
+        self.assertEqual(decision.point, OperatingPoint(1000, 1205))
+        self.assertIn("produced no reproducible gain", decision.reason)
+
+    def test_gate_rejected_upward_step_does_not_justify_voltage_probe(self):
+        tune = controller(coarse=5, qualification=1, efficiency=False)
+        champion = OperatingPoint(1000, 1200)
+        upper = tune.observe(observation(champion, 2000, error=0.0), can_optimize=True).point
+        # Rejected by the VR guardband, not by hashrate: more voltage cannot help.
+        tune.observe(observation(upper, 2040, error=0.0, vr_temp=89.5), can_optimize=True)
+        lower = tune.observe(observation(champion, 2000, error=0.0), can_optimize=True).point
+        self.assertEqual(lower, OperatingPoint(995, 1200))
+        tune.observe(observation(lower, 1990, error=0.0), can_optimize=True)
+        decision = tune.observe(observation(champion, 2000, error=0.0), can_optimize=True)
+
+        self.assertIsNone(decision.point)
+        self.assertEqual(tune.phase, TunePhase.MAX_CONFIRM)
+        self.assertIn("not justified", tune.last_reason)
+
+    def test_coarse_step_evidence_survives_finer_rejections(self):
+        tune = controller(coarse=10, minimum=5, qualification=1, efficiency=False)
+        champion = OperatingPoint(1000, 1200)
+        coarse = tune.observe(observation(champion, 2000), can_optimize=True).point
+        self.assertEqual(coarse, OperatingPoint(1010, 1200))
+        tune.observe(observation(coarse, 1995, error=0.3), can_optimize=True)
+        fine = tune.observe(observation(champion, 2000), can_optimize=True).point
+        self.assertEqual(fine, OperatingPoint(1005, 1200))
+        tune.observe(observation(fine, 2000, error=0.0), can_optimize=True)
+        tune.observe(observation(champion, 2000), can_optimize=True)
+
+        self.assertEqual(tune.last_frequency_rejection.point, coarse)
+
+    def test_comparison_noise_reflects_window_medians_not_raw_samples(self):
+        # Raw samples inside a window scatter ~50 GH/s (MAD), but window medians
+        # of 36 samples move far less.  A +40 GH/s step must be able to win.
+        tune = controller(coarse=5, qualification=1, efficiency=False)
+        champion = OperatingPoint(1000, 1200)
+        kwargs = {"mad": 50.0, "sample_count": 36}
+        upper = tune.observe(observation(champion, 2000, **kwargs), can_optimize=True).point
+        tune.observe(observation(upper, 2040, **kwargs), can_optimize=True)
+        promoted = tune.observe(observation(champion, 2000, **kwargs), can_optimize=True)
+
+        self.assertEqual(promoted.point, upper)
+        self.assertEqual(tune.champion, upper)
+        noise = tune.last_comparison["noise_requirement_ghs"]
+        self.assertLess(noise, 20.0)
+        self.assertGreaterEqual(noise, 15.0)
+
+        # Two bracketing champion windows that disagree raise the requirement
+        # to at least their disagreement.
+        tune = controller(coarse=5, qualification=1, efficiency=False)
+        upper = tune.observe(observation(champion, 2000, **kwargs), can_optimize=True).point
+        tune.observe(observation(upper, 2040, **kwargs), can_optimize=True)
+        rejected = tune.observe(observation(champion, 2060, **kwargs), can_optimize=True)
+        self.assertNotEqual(tune.champion, upper)
+        self.assertGreaterEqual(tune.last_comparison["noise_requirement_ghs"], 60.0)
 
     def test_lower_neighbor_does_not_erase_upward_timing_evidence(self):
         tune = controller(coarse=5, qualification=1)

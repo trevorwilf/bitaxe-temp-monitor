@@ -28,7 +28,13 @@ from config import (
     validate_tuning_settings,
     DEFAULT_MAX_ERROR_PCT,
 )
-from capabilities import assess_capability, capability_context
+from capabilities import (
+    assess_capability,
+    capability_context,
+    resolve_output_current_policy,
+    output_current_amps,
+    assess_output_current,
+)
 from recovery import (
     CrashSignal,
     RecoveryPolicy,
@@ -40,6 +46,7 @@ from recovery import (
     safe_telemetry_snapshot,
 )
 from hypertune import (
+    OPTIMIZER_CRITERIA_VERSION,
     CommissioningController,
     HypertuneController,
     OperatingPoint,
@@ -221,6 +228,7 @@ def get_hardened_profile_status(miner_reference: str) -> dict:
         device_context=capability_context(system_info),
         cooling_profile=effective.get("hypertune_cooling_profile", "default"),
         policy=HardeningPolicy.from_config(effective),
+        output_current_policy=resolve_output_current_policy(system_info, effective),
     )
     current_point = None
     frequency = _coerce_int(system_info.get("frequency"))
@@ -488,6 +496,12 @@ CSV_FIELDS = [
     "hashrate_p10_ghs",
     "hashrate_mad_ghs",
     "power_w",
+    "output_current_a",
+    "output_current_p95_a",
+    "output_current_max_a",
+    "output_current_slope_a_per_min",
+    "window_duration_seconds",
+    "window_kind",
     "actual_frequency_mhz",
     "actual_voltage_mv",
     "expected_hashrate_ghs",
@@ -1169,6 +1183,11 @@ def _load_metrics_candidates(
     with open(csv_path, "r", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:
+            # Brief timing diagnostics are never qualified historical targets.
+            # A blank/missing marker is retained for pre-marker legacy logs.
+            window_kind = str(row.get("window_kind") or "").strip().lower()
+            if window_kind and window_kind != "qualification":
+                continue
             # New logs keep requested and actual values separately. Re-applying an
             # actual PLL/VCORE reading as though it were a request can select a
             # different physical point, so requested settings win when available.
@@ -1562,6 +1581,7 @@ def _wait_for_hashrate_recovery(
     recovery_frequency: float = None,
     recovery_voltage: float = None,
     policy: RecoveryPolicy = None,
+    output_current_policy=None,
 ):
     """Verify sustained, fault-free mining after a recovery restart.
 
@@ -1611,6 +1631,7 @@ def _wait_for_hashrate_recovery(
                 recovery_frequency=recovery_frequency,
                 recovery_voltage=recovery_voltage,
                 policy=policy,
+                output_current_policy=output_current_policy,
             )
             last_reasons = reasons
             if healthy:
@@ -1714,11 +1735,125 @@ def get_asic_info(bitaxe_ip):
     except (requests.exceptions.RequestException, ValueError) as e:
         return f"Error fetching ASIC info from {bitaxe_ip}: {e}"
 
-def apply_system_settings(bitaxe_ip, core_voltage, frequency):
+def _upward_write_denial(info, core_voltage, frequency, current_policy=None, safety_limits=None):
+    """Last-mile current/fault gate; a safe reduction must remain possible."""
+    if not isinstance(info, dict):
+        return "fresh device telemetry unavailable"
+    live_frequency = _coerce_float(info.get("frequency"))
+    live_voltage = _coerce_float(info.get("coreVoltage"))
+    if not live_frequency or not live_voltage:
+        return "live requested frequency/voltage unavailable"
+    if frequency <= live_frequency and core_voltage <= live_voltage:
+        return None
+    if any(_active_telemetry_flag(info.get(key)) for key in (
+        "power_fault", "powerFault", "hardware_fault", "hardwareFault", "asicFault", "miningPaused", "overheat_mode"
+    )):
+        return "firmware fault or pause prohibits an upward setting change"
+    actual_voltage = _coerce_float(info.get("coreVoltageActual"))
+    live_hash = _coerce_float(info.get("hashRate"))
+    if actual_voltage is None or actual_voltage < live_voltage * 0.75 or live_hash is None or live_hash <= 0:
+        return "live voltage/hash does not establish an energized, mining ASIC"
+    limits = safety_limits or {}
+    for field, key in (("temp", "max_temp"), ("vrTemp", "max_vr_temp"), ("power", "hard_max_watts")):
+        limit = _coerce_float(limits.get(key))
+        value = _coerce_float(info.get(field))
+        if limit is not None and (value is None or value < 0 or value >= limit):
+            return f"fresh {field} telemetry is invalid or reaches the {limit:g} hard limit"
+    minimum_input = _coerce_float(limits.get("min_input_voltage_mv"))
+    if minimum_input is not None:
+        value = input_voltage_mv(info)
+        if value is None or value < minimum_input:
+            return "fresh input voltage is invalid or below the safety floor"
+    policy = current_policy or resolve_output_current_policy(info)
+    if policy is not None:
+        assessment = assess_output_current(info, policy)
+        if not assessment.valid or assessment.pressure or assessment.hard_fault:
+            return "; ".join(assessment.reasons)
+    return None
+
+
+def _capture_regulator_fault_evidence(bitaxe_ip):
+    """Best-effort bounded pre-restart evidence, never raw firmware log text.
+
+    Logs can retain an older fault, so this is diagnostic evidence, not a live
+    control input. Only recognized register values/fault labels are persisted.
+    """
+    evidence = {"source": "firmware_log", "historical_possible": True,
+                "registers": [], "fault_labels": [], "available": False}
+    response = None
+    try:
+        host = normalize_miner_host(bitaxe_ip)
+        deadline = time.monotonic() + 2.0
+        response = requests.get(
+            f"http://{host}/api/system/logs", timeout=(0.5, 0.5),
+            allow_redirects=False, stream=True,
+        )
+        if response.is_redirect:
+            return evidence
+        response.raise_for_status()
+        chunks, size = [], 0
+        for chunk in response.iter_content(chunk_size=8192):
+            if time.monotonic() >= deadline or size >= 262144:
+                evidence["truncated"] = True
+                break
+            if chunk:
+                chunk = chunk[:262144 - size]
+                chunks.append(chunk)
+                size += len(chunk)
+        body = b"".join(chunks).decode("utf-8", errors="replace")
+        # Do not retain arbitrary lines: even regulator messages may contain
+        # unexpected data on unreviewed firmware.
+        labels = set()
+        for line in body.splitlines():
+            if "TPS546:" not in line:
+                continue
+            match = re.search(r"TPS546:\s+(?:TPS546\s+)?(IOUT\s+)?Status:\s*(?:0x)?([0-9A-Fa-f]{1,4})\b", line)
+            if match:
+                evidence["registers"].append({
+                    "register": "STATUS_IOUT" if match.group(1) else "STATUS_WORD",
+                    "value_hex": match.group(2).upper(),
+                })
+            lower = line.lower()
+            for token, label in (("output overcurrent fault", "output_overcurrent_fault"),
+                                 ("iout overcurrent fault", "output_overcurrent_fault"),
+                                 ("iout overcurrent warning", "output_overcurrent_warning"),
+                                 ("regulator is turned off", "regulator_off")):
+                if token in lower:
+                    labels.add(label)
+        evidence["registers"] = evidence["registers"][-32:]
+        evidence["fault_labels"] = sorted(labels)
+        evidence["available"] = True
+    except (requests.exceptions.RequestException, ValueError, TypeError):
+        pass
+    finally:
+        if response is not None:
+            response.close()
+    return evidence
+
+
+def apply_system_settings(bitaxe_ip, core_voltage, frequency, *,
+                          output_current_policy=None, expected_mac=None,
+                          expected_context_fingerprint=None, safety_limits=None):
     """Set system parameters via Bitaxe API. Returns (success, message)."""
     settings = {"coreVoltage": core_voltage, "frequency": frequency}
     try:
         bitaxe_ip = normalize_miner_host(bitaxe_ip)
+        # All callers (startup, optimizer, recovery, and apply-best) pass through
+        # this fresh check; a last window's average is not write authorization.
+        live_info = get_system_info(bitaxe_ip)
+        if expected_mac and (
+            not isinstance(live_info, dict)
+            or _normalize_mac(live_info.get("macAddr") or live_info.get("mac")) != expected_mac
+        ):
+            return False, f"{bitaxe_ip} -> Error setting system settings: live identity changed"
+        if expected_context_fingerprint and (
+            not isinstance(live_info, dict)
+            or capability_context(live_info).get("fingerprint") != expected_context_fingerprint
+        ):
+            return False, f"{bitaxe_ip} -> Error setting system settings: firmware context changed"
+        denied = _upward_write_denial(live_info, core_voltage, frequency, output_current_policy, safety_limits)
+        if denied:
+            return False, f"{bitaxe_ip} -> Error setting system settings: {denied}"
         response = requests.patch(
             f"http://{bitaxe_ip}/api/system",
             json=settings,
@@ -1741,7 +1876,9 @@ def apply_pool_settings(bitaxe_ip, pool):
 
     Blank fallback fields mirror the primary pool so the device is never left
     failing over to a stale previously-configured pool.  A reboot is required
-    before the new stratum settings take effect.
+    before the new stratum settings take effect. Detect the indexed pool API
+    from telemetry and verify readback: newer firmware silently ignores legacy
+    flat pool writes even while returning HTTP success.
     """
     primary_url = str(pool.get("stratumURL") or "").strip()
     primary_user = str(pool.get("stratumUser") or "").strip()
@@ -1776,15 +1913,69 @@ def apply_pool_settings(bitaxe_ip, pool):
         settings["fallbackStratumPassword"] = fallback_password
     try:
         bitaxe_ip = normalize_miner_host(bitaxe_ip)
+        info = get_system_info(bitaxe_ip)
+        if not isinstance(info, dict) or not info.get("stratumURL"):
+            return False, f"{bitaxe_ip} -> Cannot read current pool settings; no pool changes sent."
+        payload = settings
+        indexed = "pools" in info
+        if indexed:
+            current_pools = info["pools"]
+            primary_id = info.get("primaryPoolIndex")
+            fallback_id = info.get("secondaryPoolIndex")
+            if (
+                not isinstance(current_pools, list)
+                or type(primary_id) is not int or type(fallback_id) is not int
+                or primary_id < 0 or fallback_id < 0 or primary_id == fallback_id
+                or any(not isinstance(entry, dict) for entry in current_pools)
+            ):
+                return False, f"{bitaxe_ip} -> Invalid indexed pool configuration; no pool changes sent."
+            updates = []
+            for slot_id, prefix in ((primary_id, "stratum"), (fallback_id, "fallbackStratum")):
+                matches = [entry for entry in current_pools if entry.get("id") == slot_id]
+                if len(matches) != 1:
+                    return False, f"{bitaxe_ip} -> Pool slot {slot_id} is missing or ambiguous; no pool changes sent."
+                # Preserve protocol, TLS, difficulty, decoding, and masked-password
+                # semantics. Update only the two selected slots, never extra pools.
+                entry = dict(matches[0])
+                for suffix in ("URL", "Port", "User", "Password"):
+                    if prefix + suffix in settings:
+                        entry["stratum" + suffix] = settings[prefix + suffix]
+                updates.append(entry)
+            payload = {"pools": updates}
         response = requests.patch(
             f"http://{bitaxe_ip}/api/system",
-            json=settings,
+            json=payload,
             timeout=10,
             allow_redirects=False,
         )
         if response.is_redirect:
             return False, f"{bitaxe_ip} -> Error setting pool: redirects are not allowed"
         response.raise_for_status()
+        readback = get_system_info(bitaxe_ip)
+        verified = isinstance(readback, dict)
+        if verified and indexed:
+            actual_pools = readback.get("pools")
+            verified = (
+                isinstance(actual_pools, list)
+                and all(isinstance(entry, dict) for entry in actual_pools)
+                and readback.get("primaryPoolIndex") == primary_id
+                and readback.get("secondaryPoolIndex") == fallback_id
+            )
+            if verified:
+                for expected in updates:
+                    matches = [entry for entry in actual_pools if entry.get("id") == expected["id"]]
+                    verified = verified and len(matches) == 1 and all(
+                        matches[0].get(key) == expected.get(key)
+                        for key in ("stratumURL", "stratumPort", "stratumUser")
+                    )
+        elif verified:
+            verified = all(readback.get(key) == value for key, value in settings.items()
+                           if not key.endswith("Password"))
+        if not verified:
+            return False, (
+                f"{bitaxe_ip} -> Pool update was not verified by readback; "
+                "restart skipped. Check the miner's saved pool settings."
+            )
         return True, (
             f"{bitaxe_ip} -> Applied pool '{pool.get('name') or primary_url}': "
             f"{primary_url}:{primary_port} (fallback {fallback_url}:{fallback_port}). "
@@ -2096,6 +2287,7 @@ def _perform_crash_recovery(
     safe_freq, safe_volt = tracker.effective_safe_point()
     last_info = telemetry
     last_reason = "recovery was not attempted"
+    fault_evidence_captured = False
 
     while not stop_event.is_set() and tracker.restart_allowed():
         applied_ok, applied_msg = apply_safe("apply safe profile before recovery restart")
@@ -2103,6 +2295,13 @@ def _perform_crash_recovery(
         if not applied_ok:
             last_reason = "safe recovery profile could not be applied"
             break
+
+        # Lower the load first. Read retained TPS evidence once, before the
+        # restart can clear it; capture failure must never block containment.
+        if (event_callback and not fault_evidence_captured
+                and signal.reason in {"regulator_off", "output_overcurrent", "power_fault", "hardware_fault"}):
+            fault_evidence_captured = True
+            event_callback("regulator_fault_evidence", _capture_regulator_fault_evidence(bitaxe_ip))
 
         # Recovery-triggered resets are already accounted for by the recovery
         # state machine; do not register them as external planned restarts.
@@ -2132,6 +2331,7 @@ def _perform_crash_recovery(
             recovery_frequency=safe_freq,
             recovery_voltage=safe_volt,
             policy=tracker.policy,
+            output_current_policy=tracker.output_current_policy,
         )
         if verified_info:
             last_info = verified_info
@@ -2359,6 +2559,12 @@ def _summarize_observation(samples):
     avg_hash_rate = sum_hash / n
     avg_power = sum_power / n
 
+    # Missing current must remain inconclusive, never diluted to zero or hidden
+    # by the healthy samples. Units are normalized only for registered hardware.
+    current_values = [_coerce_float(s.get("output_current_a")) for s in samples]
+    complete_current = all(v is not None and v >= 0 for v in current_values)
+    valid_currents = current_values if complete_current else []
+
     avg_asic_temp = (sum(asic_vals) / len(asic_vals)) if asic_vals else avg_temp
     avg_board_temp = (sum(board_vals) / len(board_vals)) if board_vals else None
 
@@ -2539,11 +2745,21 @@ def _summarize_observation(samples):
             # If the device returns percent (0..100), normalize to 0..1
             err_rate = (avg_inst / 100.0) if avg_inst > 1.0 else avg_inst
 
-    # Average frequency/voltage over window (best-effort)
-    freqs = [s.get("frequency") for s in samples if s.get("frequency") is not None]
-    volts = [s.get("core_voltage") for s in samples if s.get("core_voltage") is not None]
-    avg_frequency = (sum(freqs) / len(freqs)) if freqs else None
-    avg_voltage = (sum(volts) / len(volts)) if volts else None
+    # Every poll must contain real, finite, positive setting readback. Averaging
+    # around absent measurements fabricates a fully verified window and can
+    # incorrectly qualify a timing floor or hardened profile.
+    def complete_readback_mean(key):
+        values = [
+            None if isinstance(sample.get(key), bool)
+            else _coerce_float(sample.get(key))
+            for sample in samples
+        ]
+        if any(value is None or value <= 0 for value in values):
+            return None
+        return sum(values) / len(values)
+
+    avg_frequency = complete_readback_mean("frequency")
+    avg_voltage = complete_readback_mean("core_voltage")
     expected_values = [
         s.get("expected_hashrate")
         for s in samples
@@ -2577,7 +2793,15 @@ def _summarize_observation(samples):
         "median_hash_rate": median_hash_rate,
         "p10_hash_rate": p10_hash_rate if p10_hash_rate is not None else median_hash_rate,
         "hashrate_mad": hashrate_mad,
+        "sample_count": len(samples),
         "avg_power": avg_power,
+        "output_current_a": statistics.mean(valid_currents) if valid_currents else None,
+        "output_current_p95_a": _percentile(valid_currents, 0.95) if valid_currents else None,
+        "output_current_max_a": max(valid_currents) if valid_currents else None,
+        "output_current_slope_a_per_min": (
+            _linear_slope_per_min(samples, "output_current_a")
+            if complete_current else None
+        ),
         "avg_fan_speed": avg_fan_speed,
         "avg_fan_rpm": avg_fan_rpm,
         "fan_auto": fan_auto,
@@ -2622,6 +2846,21 @@ def _summarize_observation(samples):
     }
 
 
+def _hardened_maximum_resumable(qualification) -> bool:
+    """True when a durable maximum was qualified under the current criteria.
+
+    A maximum stamped by an older optimizer (different win test or voltage
+    search) is kept as soak evidence but must not park the optimizer after a
+    restart; the frontier search re-runs under the current rules instead.
+    """
+    if not isinstance(qualification, dict):
+        return False
+    return (
+        str(qualification.get("criteria_version") or "")
+        == OPTIMIZER_CRITERIA_VERSION
+    )
+
+
 def _build_tuning_observation(stats, requested_frequency, requested_voltage):
     """Translate one completed telemetry window into optimizer evidence."""
     mean_hash = _coerce_float(stats.get("avg_hash_rate"))
@@ -2647,11 +2886,18 @@ def _build_tuning_observation(stats, requested_frequency, requested_voltage):
         median_hashrate_ghs=median_hash or 0.0,
         p10_hashrate_ghs=p10_hash or 0.0,
         hashrate_mad_ghs=hash_mad or 0.0,
+        sample_count=_coerce_int(stats.get("sample_count")),
         actual_frequency_mhz=actual_frequency or 0.0,
         actual_voltage_mv=actual_voltage or 0.0,
         expected_hashrate_ghs=_coerce_float(stats.get("avg_expected_hashrate")),
         error_pct=_coerce_float(stats.get("err_pct")),
         power_w=_coerce_float(stats.get("avg_power")),
+        output_current_a=_coerce_float(stats.get("output_current_a")),
+        output_current_p95_a=_coerce_float(stats.get("output_current_p95_a")),
+        output_current_max_a=_coerce_float(stats.get("output_current_max_a")),
+        output_current_slope_a_per_min=_coerce_float(stats.get("output_current_slope_a_per_min")),
+        window_duration_seconds=_coerce_float(stats.get("window_duration_seconds")),
+        window_kind=str(stats.get("window_kind") or "qualification"),
         joules_per_th=_coerce_float(stats.get("avg_j_per_th")),
         asic_temp_c=_coerce_float(stats.get("avg_asic_temp")),
         vr_temp_c=_coerce_float(stats.get("avg_vr_temp")),
@@ -2805,7 +3051,8 @@ def _format_exceeded_safety(power, temp, vr_temp, max_watts, max_temp, max_vr_te
 def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                        min_freq, max_freq, min_volt, max_volt,
                        max_temp, max_watts, start_freq=None, start_volt=None, max_vr_temp=None,
-                       bitaxe_mac=None, bitaxe_name=None, stop_event=None):
+                       bitaxe_mac=None, bitaxe_name=None, stop_event=None,
+                       hard_max_watts=None):
     """
     Monitor and auto-adjust miner settings dynamically based on user-defined AutoTuner settings.
 
@@ -2840,6 +3087,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             "start_volt": start_volt,
             "max_temp": max_temp,
             "max_watts": max_watts,
+            "hard_max_watts": hard_max_watts,
             "max_vr_temp": max_vr_temp,
         })
     except ValueError as exc:
@@ -2854,6 +3102,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     start_volt = tuning["start_volt"]
     max_temp = tuning["max_temp"]
     max_watts = tuning["max_watts"]
+    # max_watts is the optimizer's power budget (exploration stops at 95% of
+    # it).  hard_max_watts is the absolute trip used by the safety derates and
+    # defaults to max_watts so existing configs behave exactly as before.
+    hard_max_watts = _coerce_float(tuning.get("hard_max_watts")) or float(max_watts)
     max_vr_temp = tuning.get("max_vr_temp")
     if not _register_worker(stop_event):
         log_callback(
@@ -2993,6 +3245,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         else None
     )
     recovery_policy = RecoveryPolicy.from_config(config)
+    current_policy = resolve_output_current_policy(startup_system_info, config)
     configured_recovery_frequency = _coerce_int(
         configured_miner.get("recovery_freq")
     )
@@ -3044,6 +3297,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         safe_voltage=recovery_voltage,
         state_path=state_path,
         event_path=event_path,
+        output_current_policy=current_policy,
     )
     configured_recovery_point = (recovery_frequency, recovery_voltage)
     recovery_frequency, recovery_voltage = recovery_tracker.effective_safe_point()
@@ -3075,6 +3329,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         device_context=capability_assessment.context,
         cooling_profile=config.get("hypertune_cooling_profile", "default"),
         policy=HardeningPolicy.from_config(config),
+        output_current_policy=current_policy,
     )
     # A token created while no tuner was observing the miner cannot be matched to
     # an uptime transition and must not suppress a future genuine reset.
@@ -3133,7 +3388,16 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     "identity_migrations": identity_migrations,
                     "asic_type": bitaxe_type,
                     "cooling_profile": config.get("hypertune_cooling_profile", "default"),
+                    "output_current_policy": (
+                        {"warning_a": current_policy.warning_a,
+                         "hard_limit_a": current_policy.hard_limit_a,
+                         "telemetry_field": current_policy.telemetry_field,
+                         "scale_to_amps": current_policy.scale_to_amps,
+                         "semantics": "regulator_output_current"}
+                        if current_policy is not None else None
+                    ),
                     "configured_bounds": {
+                        "hard_max_power_w": hard_max_watts,
                         "min_frequency_mhz": min_freq,
                         "max_frequency_mhz": max_freq,
                         "min_voltage_mv": min_volt,
@@ -3157,6 +3421,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                             "hypertune_efficiency_enabled",
                             "hypertune_coarse_frequency_step_mhz",
                             "hypertune_voltage_step_mv",
+                            "hypertune_max_voltage_climb_mv",
                             "hypertune_challenger_confirmations",
                             "hypertune_qualification_windows",
                             "hypertune_noise_floor_pct",
@@ -3193,6 +3458,15 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                             "hypertune_timing_margin_enabled",
                             "hypertune_timing_voltage_step_mv",
                             "hypertune_timing_max_voltage_boost_mv",
+                            "hypertune_timing_max_episode_seconds",
+                            "hypertune_timing_max_episode_voltage_steps",
+                            "hypertune_timing_diagnostic_window_seconds",
+                            "hypertune_timing_qualification_window_seconds",
+                            "hypertune_timing_min_recovery_domain_ratio",
+                            "hypertune_timing_min_recovery_yield_ratio",
+                            "hypertune_timing_domain_reapproach_enabled",
+                            "regulator_current_warning_a",
+                            "regulator_current_hard_limit_a",
                             "hypertune_timing_max_no_improvement_steps",
                             "hypertune_timing_confirmation_windows",
                             "hypertune_timing_error_trigger_windows",
@@ -3734,12 +4008,13 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
 
     optimizer = HypertuneController(
         OptimizerPolicy.from_config(config),
+        output_current_policy=current_policy,
         min_frequency=min_freq,
         max_frequency=max_freq,
         min_voltage=min_volt,
         max_voltage=max_volt,
         max_temperature=max_temp,
-        max_power=max_watts,
+        max_power=min(max_watts, hard_max_watts),
         max_vr_temperature=(None if max_vr_temp == float("inf") else max_vr_temp),
         max_error_pct=configured_max_error_pct,
         initial_point=OperatingPoint(
@@ -3764,6 +4039,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     )
     timing_margin = TimingMarginController(
         TimingMarginPolicy.from_config(config),
+        output_current_policy=current_policy,
         min_frequency=safety_min_frequency,
         max_frequency=max_freq,
         min_voltage=safety_min_voltage,
@@ -3772,7 +4048,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             1, _coerce_int(config.get("frequency_step")) or FREQUENCY_STEP
         ),
         max_temperature_c=max_temp,
-        max_power_w=max_watts,
+        max_power_w=min(max_watts, hard_max_watts),
         max_vr_temperature_c=(
             None if max_vr_temp == float("inf") else max_vr_temp
         ),
@@ -3788,6 +4064,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         device_context={
             **capability_assessment.context,
             "device_id": device_id,
+            "cooling_profile": config.get("hypertune_cooling_profile", "default"),
+            "current_warning_a": current_policy.warning_a if current_policy else None,
+            "current_hard_limit_a": current_policy.hard_limit_a if current_policy else None,
         },
     )
 
@@ -3912,7 +4191,13 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         _event("setting_requested", requested, request_id=request_id)
         request_started = time.monotonic()
         applied_ok, applied_msg = apply_system_settings(
-            bitaxe_ip, int(core_voltage), int(frequency)
+            bitaxe_ip, int(core_voltage), int(frequency),
+            output_current_policy=current_policy,
+            expected_mac=normalized_mac,
+            expected_context_fingerprint=capability_assessment.context.get("fingerprint"),
+            safety_limits={"max_temp": max_temp, "max_vr_temp": max_vr_temp,
+                           "hard_max_watts": hard_max_watts,
+                           "min_input_voltage_mv": recovery_tracker.policy.min_input_voltage_mv},
         )
         latency_ms = round((time.monotonic() - request_started) * 1000.0, 3)
         _event(
@@ -4162,6 +4447,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     startup_hold_frequency = int(current_frequency)
     startup_hold_voltage = int(current_voltage)
     observation_samples = deque()
+    observation_window_seconds = None
+    observation_window_kind = "qualification"
+    binding_cooling_profile = config.get("hypertune_cooling_profile", "default")
 
     # ---- Undervoltage tracking / recovery state ----
     peak_hash_rate = 0.0
@@ -4194,7 +4482,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     SAMPLE_INTERVAL = 5.0
 
     def _reset_observation():
+        nonlocal observation_window_seconds, observation_window_kind
         observation_samples.clear()
+        observation_window_seconds = None
+        observation_window_kind = "qualification"
 
     while not stop_event.is_set():
         try:
@@ -4216,6 +4507,16 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     refreshed_miner,
                 )
                 configured_miner = refreshed_miner
+                if (
+                    resolve_output_current_policy(startup_system_info, config) != current_policy
+                    or config.get("hypertune_cooling_profile", "default") != binding_cooling_profile
+                ):
+                    timing_margin.note_external_action(
+                        OperatingPoint(int(current_frequency), int(current_voltage)),
+                        "current limits or cooling context changed; restart to requalify",
+                    )
+                    log_callback(f"{bitaxe_ip} -> Current limits/cooling context changed; stopping for requalification.", "warning")
+                    break
                 refreshed_host = normalize_miner_host(
                     configured_miner.get("ip") or bitaxe_ip
                 )
@@ -4298,6 +4599,18 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             except (TypeError, ValueError):
                 refresh_interval = 60.0
             refresh_interval = max(5.0, refresh_interval)
+            if observation_window_seconds is None:
+                observation_window_seconds = (
+                    timing_margin.requested_window_seconds(refresh_interval)
+                    if hypertune_mode == "active" and timing_margin.policy.enabled
+                    else refresh_interval
+                )
+                observation_window_kind = (
+                    timing_margin.requested_window_kind(refresh_interval)
+                    if hypertune_mode == "active" and timing_margin.policy.enabled
+                    else "qualification"
+                )
+            refresh_interval = observation_window_seconds
 
             # Settle time after applying changes
             settle_time = config.get("autotune_settle_time", 30)
@@ -4334,6 +4647,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 # short to qualify as a crash-level API failure.
                 startup_healthy_since = None
                 if recovery_tracker.note_api_failure(now):
+                    timing_margin.abort_for_safety("API outage invalidated diagnostic evidence", now=now)
                     _reset_observation()
                     window_hashrate_history.clear()
                     peak_hash_rate = 0.0
@@ -4415,6 +4729,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     "observed_capability_fingerprint": observed_fingerprint,
                 }
                 _event("device_identity_lost", payload)
+                timing_margin.abort_for_safety(identity_reason, now=now)
                 if run_logger is not None:
                     run_logger.dump_incident("device_identity_lost", payload)
                 log_callback(
@@ -4484,6 +4799,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 run_logger.record_sample(
                     {
                         **safe_telemetry_snapshot(info),
+                        "output_current_a": output_current_amps(info, current_policy),
                         "api_success": True,
                         "requested_frequency_mhz": current_frequency,
                         "requested_voltage_mv": current_voltage,
@@ -4647,6 +4963,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     reconciled_point,
                     "external settings change invalidated optimizer evidence",
                 )
+                timing_margin.note_external_action(
+                    reconciled_point, "external settings change ended timing diagnosis"
+                )
                 hardened_registry.note_interruption(
                     previous_point,
                     "external settings change ended profile verification",
@@ -4663,6 +4982,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 window_hashrate_history.clear()
                 last_setting_change_time = now
                 settle_until = last_setting_change_time + settle_time
+                if hypertune_mode != "observe":
+                    log_callback(f"{bitaxe_ip} -> Operator/firmware settings changed; yielding control without another write.", "warning")
+                    break
 
             # Target hashrate priority:
             #  1) miners[].target_hashrate in config.json (if set)
@@ -4761,6 +5083,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     recovery_frequency=startup_hold_frequency,
                     recovery_voltage=startup_hold_voltage,
                     policy=recovery_tracker.policy,
+                    output_current_policy=current_policy,
                 )
                 if startup_healthy:
                     if startup_healthy_since is None:
@@ -4986,7 +5309,61 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     f"({info.get('resetReason') or 'unknown reset reason'}).",
                 )
 
+            if crash_signal is not None and crash_signal.manual_hold:
+                repeat_state = recovery_tracker.classify_repeat_fault(
+                    crash_signal, current_frequency, current_voltage, now
+                )
+                if repeat_state != "new":
+                    # The same fault is still being reported at the safe
+                    # profile.  That is one incident, not a new crash per poll,
+                    # so it is never re-recorded.  Regulator faults latch until
+                    # the board reboots: issue exactly one clearing restart,
+                    # registered as planned so the reconnect does not count as
+                    # an unexpected reset.  The manual-review hold remains.
+                    if repeat_state == "latched":
+                        recovery_tracker.note_latched_fault_restart(now)
+                        if recovery_tracker.restart_allowed(now):
+                            restart_msg = _restart_logged(
+                                True,
+                                "crash_recovery",
+                                f"clear latched {crash_signal.reason} at the safe profile",
+                            )
+                            restart_ok = "Error" not in restart_msg
+                            if restart_ok:
+                                recovery_tracker.record_restart(now)
+                                last_setting_change_time = time.time()
+                                _reset_observation()
+                                window_hashrate_history.clear()
+                            log_callback(
+                                f"{bitaxe_ip} -> {crash_signal.message} The fault is "
+                                f"still reported at the safe profile "
+                                f"{int(current_frequency)}MHz/{int(current_voltage)}mV; "
+                                "rebooting the miner once to clear the regulator "
+                                "latch. The safe hold stays until it is cleared "
+                                f"manually. {restart_msg}",
+                                "warning" if restart_ok else "error",
+                            )
+                            _event(
+                                "latched_fault_restart",
+                                {
+                                    "signal": crash_signal.reason,
+                                    "message": crash_signal.message,
+                                    "restart_ok": restart_ok,
+                                    "detail": str(restart_msg).replace(bitaxe_ip, "<miner>"),
+                                },
+                            )
+                        else:
+                            log_callback(
+                                f"{bitaxe_ip} -> {crash_signal.message} The fault is "
+                                "still reported at the safe profile, but the restart "
+                                "budget is exhausted; holding without rebooting.",
+                                "error",
+                            )
+                    stop_event.wait(SAMPLE_INTERVAL)
+                    continue
+
             if crash_signal is not None:
+                timing_margin.abort_for_safety(crash_signal.reason, now=now)
                 if crash_signal.reason == "mining_paused":
                     if now - last_pause_log_time >= 60.0:
                         log_callback(
@@ -5213,63 +5590,6 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 stop_event.wait(SAMPLE_INTERVAL)
                 continue
 
-            observed_hash_for_hold = _coerce_float(info.get("hashRate"))
-            zero_hash_observed = bool(
-                expected_hashrate > 0
-                and observed_hash_for_hold is not None
-                and observed_hash_for_hold <= 1.0
-            )
-            if recovery_tracker.zero_hash_since is not None or zero_hash_observed:
-                # The persistence timer is part of crash classification, not
-                # tuning evidence. In particular, zero hash must never be read as
-                # spare headroom during the grace period before recovery fires.
-                if (
-                    recovery_tracker.zero_hash_since is not None
-                    and now - last_zero_hash_log_time >= 15.0
-                ):
-                    elapsed = max(
-                        0,
-                        int(now - recovery_tracker.zero_hash_since),
-                    )
-                    remaining = max(
-                        0,
-                        recovery_tracker.policy.zero_hash_seconds - elapsed,
-                    )
-                    pending_payload = {
-                        "elapsed_seconds": elapsed,
-                        "remaining_seconds": remaining,
-                        "baseline_accepted_shares": (
-                            recovery_tracker.zero_hash_started_accepted
-                        ),
-                        "telemetry": safe_telemetry_snapshot(info),
-                    }
-                    _event("transient_zero_hash_pending", pending_payload)
-                    log_callback(
-                        f"{bitaxe_ip} -> Instantaneous zero-hash telemetry has "
-                        f"persisted for {elapsed}s without accepted-share progress. "
-                        f"Adjustments remain paused; it will be classified as a "
-                        f"crash in {remaining}s if liveness does not return.",
-                        "warning",
-                    )
-                    last_zero_hash_log_time = now
-                _reset_observation()
-                window_hashrate_history.clear()
-                stop_event.wait(SAMPLE_INTERVAL)
-                continue
-
-            if recovery_tracker.hold:
-                if now - last_hold_log_time >= 60.0:
-                    log_callback(
-                        f"{bitaxe_ip} -> Recovery safe hold is active at "
-                        f"{recovery_frequency}MHz/{recovery_voltage}mV. "
-                        f"{recovery_tracker.hold_reason}",
-                        "error",
-                    )
-                    last_hold_log_time = now
-                _reset_observation()
-                stop_event.wait(SAMPLE_INTERVAL)
-                continue
-
             # Instantaneous readings. A missing/unparseable ASIC temp is a sensor
             # fault, NOT "cold" - it must trigger the safety step-down below.
             temp = _coerce_float(info.get("temp", None))
@@ -5294,13 +5614,6 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     temp2 = None
 
             hash_rate_value = _coerce_float(info.get("hashRate", None))
-            if hash_rate_value is None or hash_rate_value < 0:
-                log_callback(
-                    f"{bitaxe_ip} -> Hashrate telemetry unavailable; skipping this sample.",
-                    "error",
-                )
-                stop_event.wait(SAMPLE_INTERVAL)
-                continue
             hash_rate = hash_rate_value
 
             power_value = _coerce_float(info.get("power", None))
@@ -5309,12 +5622,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
 
             # Read frequency/voltage/error for observation stats
             freq_read = _coerce_float(info.get("actualFrequency", None))
-            if freq_read is None:
-                freq_read = _coerce_float(info.get("frequency", None))
 
             core_volt_read = _coerce_float(info.get("coreVoltageActual", None))
-            if core_volt_read is None:
-                core_volt_read = _coerce_float(info.get("coreVoltage", None))
 
             error_pct = _coerce_float(info.get("errorPercentage", None))
             if error_pct is None:
@@ -5369,19 +5678,25 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 and fan_command_read >= 20.0
                 and temp >= 40.0
             )
+            current_assessment = (
+                assess_output_current(info, current_policy)
+                if current_policy is not None else None
+            )
+            current_hard_fault = bool(current_assessment and current_assessment.hard_fault)
             if (
                 temp_sensor_fault
                 or power_sensor_fault
                 or vr_sensor_fault
                 or input_undervoltage
                 or fan_stall_warning
-                or power_consumption > max_watts
-                or temp > max_temp
-                or vr_temp > max_vr_temp
+                or current_hard_fault
+                or power_consumption >= hard_max_watts
+                or temp >= max_temp
+                or vr_temp >= max_vr_temp
             ):
                 new_voltage, new_frequency = current_voltage, current_frequency
 
-                reason_text = _format_exceeded_safety(power_consumption, temp, vr_temp, max_watts, max_temp, max_vr_temp)
+                reason_text = _format_exceeded_safety(power_consumption, temp, vr_temp, hard_max_watts, max_temp, max_vr_temp)
                 sensor_faults = []
                 if temp_sensor_fault:
                     sensor_faults.append("temp sensor unavailable")
@@ -5396,6 +5711,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     )
                 if fan_stall_warning:
                     sensor_faults.append("fan command active but RPM is zero")
+                if current_hard_fault:
+                    sensor_faults.extend(current_assessment.reasons)
                 if sensor_faults:
                     fault_text = "; ".join(sensor_faults)
                     reason_text = (
@@ -5403,6 +5720,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         if reason_text != "unknown"
                         else fault_text
                     )
+                timing_margin.abort_for_safety(reason_text, now=now)
 
                 if tier_list:
                     lower_freq = _find_lower_tier_freq(current_frequency, tier_list)
@@ -5412,13 +5730,13 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     ):
                         new_frequency = lower_freq
                         tier_voltage = get_tier_voltage_for_freq(new_frequency, tier_list)
-                        new_voltage = min(max_volt, max(min_volt, tier_voltage))
+                        new_voltage = min(current_voltage, max_volt, max(min_volt, tier_voltage))
                         log_callback(f"{bitaxe_ip} -> Safety limit exceeded ({reason_text}). Dropping to tier: {new_frequency} MHz / {new_voltage} mV", "warning")
                     else:
                         if current_frequency > safety_min_frequency:
                             safety_step = (
                                 max(frequency_step, recovery_tracker.policy.derate_step_mhz)
-                                if input_undervoltage or fan_stall_warning
+                                if input_undervoltage or fan_stall_warning or current_hard_fault
                                 else frequency_step
                             )
                             new_frequency = max(
@@ -5440,7 +5758,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     if current_frequency > safety_min_frequency:
                         safety_step = (
                             max(frequency_step, recovery_tracker.policy.derate_step_mhz)
-                            if input_undervoltage or fan_stall_warning
+                            if input_undervoltage or fan_stall_warning or current_hard_fault
                             else frequency_step
                         )
                         new_frequency = max(
@@ -5505,6 +5823,100 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 stop_event.wait(SAMPLE_INTERVAL)
                 continue
 
+            deadline_decision = timing_margin.poll_deadline(
+                now=now, point=OperatingPoint(int(current_frequency), int(current_voltage))
+            ) if hypertune_mode == "active" else None
+            if deadline_decision is not None:
+                _event("timing_episode_deadline", deadline_decision.as_dict())
+                point = deadline_decision.point
+                if point is not None and (point.frequency_mhz != current_frequency
+                                          or point.voltage_mv != current_voltage):
+                    applied_ok, detail = _apply_settings_logged(
+                        point.voltage_mv, point.frequency_mhz, "timing_episode_deadline",
+                        deadline_decision.reason,
+                    )
+                    log_callback(detail, "warning" if applied_ok else "error")
+                    if applied_ok:
+                        current_frequency, current_voltage = point.frequency_mhz, point.voltage_mv
+                        timing_margin.note_timing_action_applied(point)
+                        optimizer.reset(point, "timing episode budget exhausted")
+                        last_setting_change_time = time.time()
+                    else:
+                        # An unverified rollback cannot be followed by renewed
+                        # exploration on an assumed operating point.
+                        log_callback(f"{bitaxe_ip} -> Deadline rollback could not be verified; stopping active control.", "error")
+                        break
+                _reset_observation()
+                window_hashrate_history.clear()
+                _publish_controller_state()
+                stop_event.wait(SAMPLE_INTERVAL)
+                continue
+
+            # Inconclusive liveness and recovery holds govern optimization only;
+            # they must never mask independent temperature/power/current derating.
+            if hash_rate_value is None or hash_rate_value < 0:
+                log_callback(
+                    f"{bitaxe_ip} -> Hashrate telemetry unavailable; discarding the observation window.",
+                    "error",
+                )
+                _reset_observation()
+                window_hashrate_history.clear()
+                stop_event.wait(SAMPLE_INTERVAL)
+                continue
+
+            zero_hash_observed = bool(expected_hashrate > 0 and hash_rate_value <= 1.0)
+            if recovery_tracker.zero_hash_since is not None or zero_hash_observed:
+                # The persistence timer is part of crash classification, not
+                # tuning evidence. Zero hash is never spare tuning headroom.
+                if (
+                    recovery_tracker.zero_hash_since is not None
+                    and now - last_zero_hash_log_time >= 15.0
+                ):
+                    elapsed = max(0, int(now - recovery_tracker.zero_hash_since))
+                    remaining = max(0, recovery_tracker.policy.zero_hash_seconds - elapsed)
+                    pending_payload = {
+                        "elapsed_seconds": elapsed,
+                        "remaining_seconds": remaining,
+                        "baseline_accepted_shares": recovery_tracker.zero_hash_started_accepted,
+                        "telemetry": safe_telemetry_snapshot(info),
+                    }
+                    _event("transient_zero_hash_pending", pending_payload)
+                    log_callback(
+                        f"{bitaxe_ip} -> Instantaneous zero-hash telemetry has "
+                        f"persisted for {elapsed}s without accepted-share progress. "
+                        f"Adjustments remain paused; it will be classified as a "
+                        f"crash in {remaining}s if liveness does not return.",
+                        "warning",
+                    )
+                    last_zero_hash_log_time = now
+                _reset_observation()
+                window_hashrate_history.clear()
+                stop_event.wait(SAMPLE_INTERVAL)
+                continue
+
+            if recovery_tracker.hold:
+                if now - last_hold_log_time >= 60.0:
+                    log_callback(
+                        f"{bitaxe_ip} -> Recovery safe hold is active at "
+                        f"{recovery_frequency}MHz/{recovery_voltage}mV. "
+                        f"{recovery_tracker.hold_reason}",
+                        "error",
+                    )
+                    last_hold_log_time = now
+                _reset_observation()
+                stop_event.wait(SAMPLE_INTERVAL)
+                continue
+
+            if current_assessment is not None and not current_assessment.valid:
+                # Inconclusive current cannot suppress another hard safety limit.
+                # It also cannot qualify a point or authorize an increase.
+                _reset_observation()
+                if now - last_hold_log_time >= 60:
+                    log_callback(f"{bitaxe_ip} -> Holding: regulator output current is unavailable/invalid.", "warning")
+                    last_hold_log_time = now
+                stop_event.wait(SAMPLE_INTERVAL)
+                continue
+
             # ---- Settling period after applying new settings ----
             if now < settle_until:
                 # Don't collect samples during settle time; let the miner stabilize
@@ -5520,6 +5932,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 "board_temp": float(temp2) if temp2 is not None else None,
                 "hash_rate": float(hash_rate),
                 "power": float(power_consumption),
+                "output_current_a": output_current_amps(info, current_policy),
                 "fan_speed": float(fan_speed) if fan_speed is not None else None,
                 "fan_rpm": float(fan_rpm_read) if fan_rpm_read is not None else None,
                 "fan_auto": fan_auto_read,
@@ -5579,6 +5992,11 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             samples_list = list(observation_samples)
 
             stats = _summarize_observation(samples_list)
+            stats["window_duration_seconds"] = min(
+                refresh_interval,
+                max(0.0, samples_list[-1]["ts"] - samples_list[0]["ts"] + SAMPLE_INTERVAL),
+            )
+            stats["window_kind"] = observation_window_kind
             avg_temp = stats.get("avg_temp", temp)
             avg_vr_temp = stats.get("avg_vr_temp", vr_temp)
             avg_asic_temp = stats.get("avg_asic_temp", avg_temp)
@@ -5599,7 +6017,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             )
             tuning_observation.fault_active = any(
                 _active_telemetry_flag(info.get(key))
-                for key in ("power_fault", "hardware_fault")
+                for key in ("power_fault", "powerFault", "hardware_fault", "hardwareFault", "asicFault", "overheat_mode")
             )
             pressure_threshold = _coerce_float(
                 config.get("hypertune_cooling_pressure_fan_pct")
@@ -5726,7 +6144,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 run_logger.new_id("window") if run_logger is not None else ""
             )
             if (
-                int(current_frequency) == int(recovery_frequency)
+                observation_window_kind == "qualification"
+                and int(current_frequency) == int(recovery_frequency)
                 and int(current_voltage) == int(recovery_voltage)
             ):
                 optimizer.note_environment_baseline(tuning_observation)
@@ -5791,7 +6210,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             )
 
             # Track peak hashrate seen so far (window averages)
-            if avg_hash_rate > peak_hash_rate:
+            if observation_window_kind == "qualification" and avg_hash_rate > peak_hash_rate:
                 peak_hash_rate = float(avg_hash_rate)
 
             # CSV logging (observation-window averages) -> per-miner file keyed by MAC
@@ -5822,6 +6241,12 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     "hashrate_p10_ghs": round(tuning_observation.p10_hashrate_ghs, 6),
                     "hashrate_mad_ghs": round(tuning_observation.hashrate_mad_ghs, 6),
                     "power_w": round(float(avg_power), 6) if avg_power is not None else "",
+                    "output_current_a": tuning_observation.output_current_a if tuning_observation.output_current_a is not None else "",
+                    "output_current_p95_a": tuning_observation.output_current_p95_a if tuning_observation.output_current_p95_a is not None else "",
+                    "output_current_max_a": tuning_observation.output_current_max_a if tuning_observation.output_current_max_a is not None else "",
+                    "output_current_slope_a_per_min": tuning_observation.output_current_slope_a_per_min if tuning_observation.output_current_slope_a_per_min is not None else "",
+                    "window_duration_seconds": tuning_observation.window_duration_seconds,
+                    "window_kind": tuning_observation.window_kind,
                     "actual_frequency_mhz": round(tuning_observation.actual_frequency_mhz, 6),
                     "actual_voltage_mv": round(tuning_observation.actual_voltage_mv, 6),
                     "expected_hashrate_ghs": round(tuning_observation.expected_hashrate_ghs, 6) if tuning_observation.expected_hashrate_ghs is not None else "",
@@ -5901,7 +6326,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     and math.isfinite(float(max_vr_temp))
                     else None
                 ),
-                max_power_w=max_watts,
+                max_power_w=min(max_watts, hard_max_watts),
                 max_error_pct=(
                     _coerce_float(
                         miner_cfg.get(
@@ -5939,11 +6364,13 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 and controller is optimizer
                 and optimizer.phase == TunePhase.BASELINE
                 and optimizer.policy.maximum_soak_enabled
+                and timing_margin.active_trial is None
+                and timing_margin.derating is None
                 and can_optimize_now
                 and hardening_observation.get("eligible")
                 and hardened_accreditation.get("optimizer_current")
-                and isinstance(
-                    hardened_qualifications.get("maximum"), dict
+                and _hardened_maximum_resumable(
+                    hardened_qualifications.get("maximum")
                 )
             ):
                 resumed = optimizer.resume_hardened_maximum(
@@ -5999,6 +6426,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 and hardening_observation.get("eligible")
                 and hypertune_mode == "active"
                 and controller is optimizer
+                and timing_margin.active_trial is None
+                and timing_margin.derating is None
                 and optimizer.phase
                 in {TunePhase.MAXIMUM_SOAK, TunePhase.HOLD}
                 and can_optimize_now
@@ -6083,7 +6512,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             #      reboot, and wait up to 60 seconds.
             #   3) If still flatlined: pick a profile roughly 10% below the best hashrate with best efficiency,
             #      apply + reboot, and continue autotuning.
-            if flatline_enabled and not recovery_tracker.policy.enabled:
+            if (flatline_enabled and not recovery_tracker.policy.enabled
+                    and observation_window_kind == "qualification"):
                 window_hashrate_history.append(float(avg_hash_rate))
                 if len(window_hashrate_history) > flatline_repeat_count:
                     window_hashrate_history.pop(0)
@@ -6161,6 +6591,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                     wait_seconds=60,
                                     min_hashrate_ghs=recovery_min_hash,
                                     stop_event=stop_event,
+                                    recovery_frequency=current_frequency,
+                                    recovery_voltage=current_voltage,
+                                    policy=recovery_policy,
+                                    output_current_policy=current_policy,
                                     )
                                 stop_event.wait(SAMPLE_INTERVAL)
                                 continue
@@ -6192,6 +6626,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                     wait_seconds=60,
                                     min_hashrate_ghs=recovery_min_hash,
                                     stop_event=stop_event,
+                                    recovery_frequency=current_frequency,
+                                    recovery_voltage=current_voltage,
+                                    policy=recovery_policy,
+                                    output_current_policy=current_policy,
                                     )
                                 stop_event.wait(SAMPLE_INTERVAL)
                                 continue
@@ -6216,6 +6654,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                 wait_seconds=60,
                                 min_hashrate_ghs=recovery_min_hash,
                                 stop_event=stop_event,
+                                recovery_frequency=current_frequency,
+                                recovery_voltage=current_voltage,
+                                policy=recovery_policy,
+                                output_current_policy=current_policy,
                             )[0]:
                                 log_callback(f"{bitaxe_ip} -> Flatline recovery attempt 1 succeeded. Continuing autotuning.", "warning")
                                 stop_event.wait(SAMPLE_INTERVAL)
@@ -6241,6 +6683,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                 wait_seconds=60,
                                 min_hashrate_ghs=recovery_min_hash,
                                 stop_event=stop_event,
+                                recovery_frequency=current_frequency,
+                                recovery_voltage=current_voltage,
+                                policy=recovery_policy,
+                                output_current_policy=current_policy,
                             )[0]:
                                 log_callback(f"{bitaxe_ip} -> Flatline recovery attempt 2 succeeded. Continuing autotuning.", "warning")
                                 stop_event.wait(SAMPLE_INTERVAL)
@@ -6285,6 +6731,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                         wait_seconds=60,
                                         min_hashrate_ghs=recovery_min_hash,
                                         stop_event=stop_event,
+                                        recovery_frequency=current_frequency,
+                                        recovery_voltage=current_voltage,
+                                        policy=recovery_policy,
+                                        output_current_policy=current_policy,
                                     )
                             else:
                                 log_callback(
@@ -6308,7 +6758,13 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 active_mode=(hypertune_mode == "active"),
                 can_adjust=can_optimize_now,
                 now=now,
+                window_seconds=tuning_observation.window_duration_seconds,
             )
+            if observation_window_kind != "qualification" and not timing_decision.handled:
+                timing_decision = TimingMarginDecision(
+                    handled=True, action="hold", point=None,
+                    reason="Diagnostic evidence cannot authorize ordinary optimization; collecting a qualification window.",
+                )
             _event(
                 "timing_margin_decision",
                 timing_decision.as_dict(),
@@ -6566,9 +7022,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 and (not undervolt_mode)
                 and not timing_decision.handled
             ):
-                if avg_power > max_watts or avg_temp > max_temp or avg_vr_temp > max_vr_temp:
+                if avg_power > hard_max_watts or avg_temp > max_temp or avg_vr_temp > max_vr_temp:
                     # Average limits exceeded -> step down
-                    reason_text = _format_exceeded_safety(avg_power, avg_temp, avg_vr_temp, max_watts, max_temp, max_vr_temp)
+                    reason_text = _format_exceeded_safety(avg_power, avg_temp, avg_vr_temp, hard_max_watts, max_temp, max_vr_temp)
                     if tier_list:
                         lower_freq = _find_lower_tier_freq(current_frequency, tier_list)
                         if (
@@ -7658,6 +8114,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                             if run_logger is not None
                             else ""
                         ),
+                        criteria_version=OPTIMIZER_CRITERIA_VERSION,
                         now=now,
                     )
             decision_details = (
@@ -8190,7 +8647,24 @@ def _apply_best_settings_for_all(log_callback=None):
             )
             continue
 
-        # Apply
+        current_policy = resolve_output_current_policy(live_info, device_cfg)
+        safety_limits = {
+            "max_temp": m.get("max_temp"),
+            "max_vr_temp": m.get("max_vr_temp"),
+            "hard_max_watts": m.get("hard_max_watts") or m.get("max_watts"),
+            "min_input_voltage_mv": recovery_tracker.policy.min_input_voltage_mv,
+        }
+        denied = _upward_write_denial(
+            live_info, int(best["voltage_mv"]), int(best["frequency_mhz"]),
+            current_policy, safety_limits,
+        )
+        if denied:
+            skipped.append({"name": name, "mac": mac, "ip": ip,
+                            "reason": f"live safety check: {denied}"})
+            continue
+
+        # Apply. Re-read telemetry in the common write path to close the gap
+        # between profile selection and the hardware request.
         if callable(log_callback):
             log_callback(
                 f"{ip} -> Applying best settings ({goal}) from {os.path.basename(csv_path)}: "
@@ -8203,6 +8677,10 @@ def _apply_best_settings_for_all(log_callback=None):
             ip,
             int(best["voltage_mv"]),
             int(best["frequency_mhz"]),
+            output_current_policy=current_policy,
+            expected_mac=mac,
+            expected_context_fingerprint=capability.context.get("fingerprint"),
+            safety_limits=safety_limits,
         )
         if callable(log_callback):
             log_callback(msg, "info" if applied_ok else "error")
@@ -8293,7 +8771,7 @@ def start_autotuning_all(log_callback):
             miner.get("start_freq"), miner.get("start_volt"),
             miner.get("max_vr_temp"), miner.get("mac"), miner.get("nickname"),
             stop_event,
-        ), daemon=True)
+        ), kwargs={"hard_max_watts": miner.get("hard_max_watts")}, daemon=True)
 
         thread.start()
         threads.append(thread)

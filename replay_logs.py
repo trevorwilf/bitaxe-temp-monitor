@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 from collections import Counter
 from pathlib import Path
@@ -184,7 +185,46 @@ def replay_policy(
     active_probe = None
     window_count = 0
     hard_safety_violations = []
+    current_pressure_windows = []
+    inconclusive_current_windows = []
+    diagnostic_window_count = 0
     soft_slope_only_windows = 0
+
+    def finite(value):
+        if isinstance(value, bool):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
+
+    def current_evidence(observation: dict) -> dict:
+        warning = finite(limits.get(
+            "regulator_current_warning_a", limits.get("output_current_warning_a")
+        ))
+        hard = finite(limits.get(
+            "regulator_current_hard_limit_a", limits.get("output_current_hard_limit_a")
+        ))
+        required = warning is not None or hard is not None
+        values = [observation.get("output_current_a")]
+        values.extend(
+            observation[field]
+            for field in ("output_current_p95_a", "output_current_max_a")
+            if observation.get(field) is not None
+        )
+        numbers = [finite(value) for value in values]
+        usable = [value for value in numbers if value is not None and value >= 0]
+        trend = observation.get("output_current_slope_a_per_min")
+        return {
+            "inconclusive": required and (
+                len(usable) != len(numbers)
+                or (trend is not None and finite(trend) is None)
+            ),
+            "pressure": warning is not None and any(value >= warning for value in usable),
+            "hard_fault": hard is not None and any(value >= hard for value in usable),
+            "sampled_max_a": max(usable) if usable else None,
+        }
 
     def hard_violation(observation: dict) -> list:
         failed = []
@@ -220,6 +260,8 @@ def replay_policy(
             failed.append("fault_active")
         if observation.get("mining_paused") is True:
             failed.append("mining_paused")
+        if current_evidence(observation)["hard_fault"]:
+            failed.append("output_current_hard_limit_a")
         return failed
 
     for row in rows:
@@ -234,6 +276,8 @@ def replay_policy(
                     "windows": 0,
                     "settling_windows": 0,
                     "qualification_windows": 0,
+                    "diagnostic_windows": 0,
+                    "unqualified_windows": 0,
                     "soft_slope_only_windows": 0,
                     "hard_safety_windows": 0,
                 }
@@ -242,6 +286,20 @@ def replay_policy(
             window_count += 1
             observation = payload.get("observation") or {}
             point = _point(observation.get("point"))
+            diagnostic = observation.get("window_kind", "qualification") != "qualification"
+            if diagnostic:
+                diagnostic_window_count += 1
+            current = current_evidence(observation)
+            for key, destination in (
+                ("pressure", current_pressure_windows),
+                ("inconclusive", inconclusive_current_windows),
+            ):
+                if current[key]:
+                    destination.append({
+                        "sequence": row.get("sequence"),
+                        "point": point,
+                        "sampled_max_a": current["sampled_max_a"],
+                    })
             failed = hard_violation(observation)
             if failed:
                 hard_safety_violations.append(
@@ -253,7 +311,14 @@ def replay_policy(
                 )
             if active_probe is not None and point == active_probe["point"]:
                 active_probe["windows"] += 1
-                if active_probe["windows"] <= settling_windows:
+                if diagnostic:
+                    active_probe["diagnostic_windows"] += 1
+                    if failed:
+                        active_probe["hard_safety_windows"] += 1
+                elif (
+                    active_probe["windows"] - active_probe["diagnostic_windows"]
+                    <= settling_windows
+                ):
                     active_probe["settling_windows"] += 1
                     if failed:
                         active_probe["hard_safety_windows"] += 1
@@ -278,7 +343,10 @@ def replay_policy(
                             active_probe["soft_slope_only_windows"] += 1
                             soft_slope_only_windows += 1
                 else:
-                    active_probe["qualification_windows"] += 1
+                    if failed or current["pressure"] or current["inconclusive"]:
+                        active_probe["unqualified_windows"] += 1
+                    else:
+                        active_probe["qualification_windows"] += 1
         elif event_type == "decision" and payload.get("changed"):
             source = _point(payload.get("from"))
             target = _point(payload.get("to"))
@@ -331,6 +399,7 @@ def replay_policy(
         avoidable_retries += max(0, count - bridge_handoff_failures)
     return {
         "window_count": window_count,
+        "diagnostic_window_count": diagnostic_window_count,
         "setting_changes": len(transitions),
         "bridge_rollback_counts": [
             {
@@ -353,12 +422,15 @@ def replay_policy(
             soft_slope_only_windows
         ),
         "hard_safety_violations": hard_safety_violations,
+        "output_current_pressure_windows": current_pressure_windows,
+        "inconclusive_output_current_windows": inconclusive_current_windows,
         "policy_invariants": {
             "frontier_handoff_available": bool(handoffs),
             "hard_safety_preserved_during_settling": not bool(
                 hard_safety_violations
             ),
             "no_device_io_performed": True,
+            "output_current_evidence_conclusive": not bool(inconclusive_current_windows),
         },
     }
 
