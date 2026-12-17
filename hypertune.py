@@ -37,14 +37,15 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Dict, Iterable, List, Optional, Tuple
 
-from capabilities import OutputCurrentPolicy
+from capabilities import OutputCurrentPolicy, clock_matches
+from safety_governor import CurrentForecast, measured_step
 
 
 # Bump whenever the win/qualification criteria change materially.  Durable
 # "maximum" qualifications stamped with an older version are still valid soak
 # evidence, but the optimizer must not park on them after a restart: it re-runs
 # the frontier search under the current criteria instead.
-OPTIMIZER_CRITERIA_VERSION = "2026-09-25.current-headroom.qualified-windows"
+OPTIMIZER_CRITERIA_VERSION = "2026-12-17.paired-frequency.current-projection"
 
 
 class TunePhase(str, Enum):
@@ -589,6 +590,8 @@ class HypertuneController:
     ):
         self.policy = policy
         self.output_current_policy = output_current_policy
+        self.current_forecast = CurrentForecast()
+        self.learned_voltage_floors = ()
         self.min_frequency = int(min_frequency)
         self.configured_max_frequency = int(max_frequency)
         self.min_voltage = int(min_voltage)
@@ -621,6 +624,8 @@ class HypertuneController:
         self.challenger_kind: Optional[str] = None
         self.challenger_observation: Optional[TuningObservation] = None
         self.pending_candidate: Optional[Tuple[OperatingPoint, str]] = None
+        self.paired_deltas = []
+        self.headroom_probe_pending = False
         self.pending_wins = 0
         self.pending_required_wins = self.policy.challenger_confirmations
         self.search_step_mhz = self._aligned_coarse_step()
@@ -647,6 +652,8 @@ class HypertuneController:
         self.frontier_adoption: Optional[dict] = None
         self.trial_sequence = 0
         self.active_trial_id: Optional[str] = None
+        self.hold_temperatures = None
+        self.cooler_windows = 0
         self.store = QualifiedProfileStore(store_path)
 
     def update_policy(self, policy: OptimizerPolicy) -> None:
@@ -708,6 +715,8 @@ class HypertuneController:
         self.challenger_kind = None
         self.challenger_observation = None
         self.pending_candidate = None
+        self.paired_deltas.clear()
+        self.headroom_probe_pending = False
         self.pending_wins = 0
         self.pending_required_wins = self.policy.challenger_confirmations
         self.search_step_mhz = self._aligned_coarse_step()
@@ -731,6 +740,8 @@ class HypertuneController:
         self.maximum_soak_reason = None
         self.frontier_adoption = None
         self.active_trial_id = None
+        self.hold_temperatures = None
+        self.cooler_windows = 0
         if not preserve_profiles:
             self.profiles.clear()
 
@@ -766,9 +777,14 @@ class HypertuneController:
         runtime_max_frequency: Optional[int] = None,
         target_hashrate_cap: Optional[float] = None,
     ) -> TuneDecision:
+        if self.phase != TunePhase.HOLD or not can_optimize:
+            self.cooler_windows = 0
+            self.hold_temperatures = None
         if observation.window_kind != "qualification":
+            self.cooler_windows = 0
             return self._hold("diagnostic window cannot qualify optimizer evidence")
         if not self._current_headroom_available(observation):
+            self.cooler_windows = 0
             self.preflight(observation)
             return self._hold("regulator current evidence is unsafe or inconclusive")
         if observation.valid and observation.median_hashrate_ghs > 0:
@@ -840,7 +856,82 @@ class HypertuneController:
             return self._next_efficiency_trial(observation)
         if self.phase == TunePhase.EFFICIENCY_CONFIRM:
             return self._confirm_efficiency(observation)
+        if self.phase == TunePhase.HOLD and self.headroom_probe_pending:
+            self.headroom_probe_pending = False
+            if self._efficiency_freed_current(observation, runtime_max, target_hashrate_cap):
+                return self._start_trial(
+                    OperatingPoint(self.champion.frequency_mhz + self.policy.min_frequency_step_mhz,
+                                   self.champion.voltage_mv),
+                    "headroom_frequency", observation,
+                    "verified lower voltage freed current for one fixed-voltage frequency probe",
+                )
+        if self.phase == TunePhase.HOLD and self._cooler_hold_ready(
+            observation, runtime_max, target_hashrate_cap
+        ):
+            self.reset(observation.point, "sustained cooling at the same operating point",
+                       preserve_profiles=False)
+            self._profile(observation.point).add(observation)
+            self.phase = TunePhase.MAXIMIZE
+            self.search_step_mhz = self.policy.min_frequency_step_mhz
+            return self._next_maximum_trial(observation, runtime_max, target_hashrate_cap)
         return self._hold("qualified profile hold")
+
+    def _efficiency_freed_current(self, observation, runtime_max, target):
+        """One neighbor per qualified undervolt, with the old maximum as a floor."""
+        old, new = self.maximum_champion, self.champion
+        next_frequency = new.frequency_mhz + self.policy.min_frequency_step_mhz
+        if (not old or not self.output_current_policy or self.frontier_adoption
+                or old.frequency_mhz != new.frequency_mhz or old.voltage_mv <= new.voltage_mv
+                or next_frequency > runtime_max or self._efficiency_floor(next_frequency) > new.voltage_mv
+                or (target and target > 0 and observation.median_hashrate_ghs >= target)):
+            return False
+        before = self._profile(old).observations[-3:]
+        after = self._profile(new).observations[-3:]
+        if (len(before) < 2 or len(after) < 3
+                or not all(self._stable_for_fine_probe(o) for o in before + after)):
+            return False
+        peak = max(o.output_current_max_a for o in after)
+        return (self.current_forecast.for_window(observation, next_frequency, new.voltage_mv)
+                < self.output_current_policy.warning_a
+                and peak < self.output_current_policy.warning_a * 0.98
+                and peak <= statistics.median(o.output_current_max_a for o in before) - 0.20
+                and max(o.power_w for o in after) < statistics.median(o.power_w for o in before))
+
+    def _stable_for_fine_probe(self, o):
+        return bool(
+            self.output_current_policy and self._eligible(o)[0]
+            and (o.window_duration_seconds or 0) >= 175 and (o.sample_count or 0) >= 35
+            and not o.collapsed_domain_indexes and (o.domain_min_max_ratio or 0) >= 0.8
+            and (o.expected_yield_ratio or 0) >= 0.95
+            and o.error_pct is not None and 0 <= o.error_pct <= self.max_error_pct * 0.5
+            and 0 < (o.output_current_max_a or 0) < self.output_current_policy.warning_a
+            and abs(o.actual_frequency_mhz - o.point.frequency_mhz) <= 5
+            and abs(o.actual_voltage_mv - o.point.voltage_mv) <= 30
+            and (o.rejected_delta or 0) == 0
+        )
+
+    def _cooler_hold_ready(self, observation, runtime_max, target):
+        """Reopen fine search only on sustained, real cooling at fixed load."""
+        o = observation
+        peak = o.output_current_max_a
+        if (self.maximum_champion is None or self.output_current_policy is None
+                or self.champion.frequency_mhz >= runtime_max
+                or self.frontier_adoption is not None
+                or not self._eligible(o)[0] or o.collapsed_domain_indexes
+                or o.vr_temp_c is None or o.domain_min_max_ratio is None
+                or o.domain_min_max_ratio < 0.8 or (o.expected_yield_ratio or 0) < 0.95
+                or o.error_pct is None or o.error_pct > self.max_error_pct * 0.5
+                or not peak or peak >= self.output_current_policy.warning_a * 0.98
+                or (o.window_duration_seconds or 0) < 175
+                or (target and target > 0 and o.median_hashrate_ghs >= target)):
+            self.cooler_windows = 0
+            return False
+        if self.hold_temperatures is None:
+            self.hold_temperatures = (o.asic_temp_c, o.vr_temp_c)
+        asic, vr = self.hold_temperatures
+        cooler = o.asic_temp_c <= asic - 5 and o.vr_temp_c <= vr - 5
+        self.cooler_windows = self.cooler_windows + 1 if cooler else 0
+        return self.cooler_windows >= max(3, self.policy.qualification_windows)
 
     def status(self) -> dict:
         champion_stats = self.profiles.get(self.champion)
@@ -867,6 +958,8 @@ class HypertuneController:
             ),
             "cooling_pressure": self.last_cooling_pressure,
             "pending_wins": self.pending_wins,
+            "paired_deltas_ghs": list(self.paired_deltas),
+            "headroom_probe_pending": self.headroom_probe_pending,
             "pending_required_wins": self.pending_required_wins,
             "challenger": self.challenger.as_dict() if self.challenger else None,
             "challenger_kind": self.challenger_kind,
@@ -903,6 +996,13 @@ class HypertuneController:
             and float(fan) >= self.policy.cooling_pressure_fan_pct
         )
         frequency_step = self.search_step_mhz
+        if self.output_current_policy is not None:
+            frequency_step = measured_step(
+                observation, fine=self.policy.min_frequency_step_mhz,
+                coarse=frequency_step, current_policy=self.output_current_policy,
+                max_temp=self.max_temperature, max_vr_temp=self.max_vr_temperature,
+                max_power=self.max_power, max_error_pct=self.max_error_pct,
+            )
         voltage_step = self.policy.voltage_step_mv
         confirmations = self.policy.challenger_confirmations
         qualification_windows = self.policy.qualification_windows
@@ -1072,6 +1172,17 @@ class HypertuneController:
             observation.actual_voltage_mv > 0,
             "actual voltage telemetry must be positive",
         )
+        if self.output_current_policy is not None:
+            gate(
+                "clock_readback",
+                clock_matches(observation.point.frequency_mhz, observation.actual_frequency_mhz, gamma601=True),
+                "the reported clock must match the request or its BM1370 divider result",
+            )
+            gate(
+                "vcore_readback",
+                abs(observation.actual_voltage_mv - observation.point.voltage_mv) <= 30,
+                "measured VCORE must be within 30 mV of the request",
+            )
         gate(
             "asic_temperature_available",
             observation.asic_temp_c is not None,
@@ -1241,6 +1352,11 @@ class HypertuneController:
                 self._cooling_pressure(item)["challenger_confirmations"]
                 for item in (before, candidate, after)
             )
+            if self.paired_deltas:
+                pressure_confirmations = max(3, pressure_confirmations)
+                if len(self.paired_deltas) == 1:
+                    # Earlier ordinary wins did not pass the stricter paired gates.
+                    self.pending_wins = 0
             if self.pending_candidate == key:
                 self.pending_wins += 1
                 self.pending_required_wins = max(
@@ -1272,6 +1388,7 @@ class HypertuneController:
 
             previous = self.champion
             self.champion = point
+            self.paired_deltas.clear()
             self.pending_candidate = None
             self.pending_wins = 0
             self.pending_required_wins = self.policy.challenger_confirmations
@@ -1292,6 +1409,7 @@ class HypertuneController:
             }
             return decision
 
+        self.paired_deltas.clear()
         self.pending_candidate = None
         self.pending_wins = 0
         self.pending_required_wins = self.policy.challenger_confirmations
@@ -1388,12 +1506,14 @@ class HypertuneController:
             reference_actual = statistics.median(
                 [before.actual_frequency_mhz, after.actual_frequency_mhz]
             )
-            actual_changed = abs(candidate.actual_frequency_mhz - reference_actual) >= 0.5
+            direction = 1 if candidate.point.frequency_mhz > before.point.frequency_mhz else -1
+            actual_changed = (candidate.actual_frequency_mhz - reference_actual) * direction >= 0.5
         elif "voltage" in kind:
             reference_actual = statistics.median(
                 [before.actual_voltage_mv, after.actual_voltage_mv]
             )
-            actual_changed = abs(candidate.actual_voltage_mv - reference_actual) >= 1.0
+            direction = 1 if candidate.point.voltage_mv > before.point.voltage_mv else -1
+            actual_changed = (candidate.actual_voltage_mv - reference_actual) * direction >= 1.0
         if not actual_changed:
             return result(
                 "reject",
@@ -1401,13 +1521,45 @@ class HypertuneController:
                 actual_point_changed=False,
             )
 
-        if self.phase == TunePhase.MAXIMIZE:
-            if delta > noise and p10_delta >= -noise:
+        if self.phase == TunePhase.MAXIMIZE or kind == "headroom_frequency":
+            if kind == "headroom_frequency" and (
+                not self.maximum_champion or not all(self._stable_for_fine_probe(o) for o in (before, candidate, after))
+                or candidate.median_hashrate_ghs <= self._profile(self.maximum_champion).robust_hashrate_ghs
+                or candidate.p10_hashrate_ghs < self._profile(self.maximum_champion).p10_hashrate_ghs
+            ):
+                return result("reject", "fixed-voltage probe did not improve the previous qualified maximum")
+            if delta > noise and p10_delta >= -noise and not self.paired_deltas:
                 return result(
                     "win",
                     f"challenger improved robust hashrate by {delta:.1f} GH/s "
                     f"(required > {noise:.1f} GH/s)",
                 )
+            # A 5 MHz step above 1 GHz can be smaller than the fixed 0.5%
+            # floor even with perfect scaling. Only that floor may be pooled.
+            # Never discount observed scatter, drift, or an impaired lower tail.
+            step = candidate.point.frequency_mhz - before.point.frequency_mhz
+            floor = reference_hash * self.policy.noise_floor_pct / 100
+            if (kind in {"max_frequency", "headroom_frequency"}
+                    and before.point == after.point and 0 < step <= self.policy.min_frequency_step_mhz
+                    and candidate.point.voltage_mv == before.point.voltage_mv
+                    and delta > 0 and p10_delta >= 0 and noise <= floor
+                    and all(self._stable_for_fine_probe(o) for o in (before, candidate, after))):
+                observed = self._comparison_noise_ghs(before, candidate, after, champion_stats,
+                                                      include_floor=False)
+                threshold = max(observed, floor / math.sqrt(3),
+                                0.5 * reference_hash * step / before.point.frequency_mhz)
+                if delta > threshold:
+                    self.paired_deltas.append(delta)
+                    n = len(self.paired_deltas)
+                    # Adjacent A-B-A trials share their bracketing window.
+                    # This is a consistency requirement, not a significance test.
+                    spread = statistics.stdev(self.paired_deltas) if n > 1 else 0
+                    lower = statistics.mean(self.paired_deltas) - 3 * spread / math.sqrt(n)
+                    diagnostics.update(paired_deltas_ghs=list(self.paired_deltas),
+                                       paired_lower_ghs=lower, paired_threshold_ghs=threshold)
+                    if n < 3 or lower > threshold:
+                        return result("win", f"fine probe gained {delta:.1f} GH/s, paired pass {n} of at least 3")
+                    return result("reject", "fine steps lacked consistent paired gains")
             if (
                 kind == "max_voltage"
                 and abs(delta) <= noise
@@ -1513,6 +1665,7 @@ class HypertuneController:
         candidate: TuningObservation,
         after: TuningObservation,
         champion_stats: "ProfileStats",
+        *, include_floor=True,
     ) -> float:
         """Noise requirement for an A-B-A comparison of window medians.
 
@@ -1529,7 +1682,7 @@ class HypertuneController:
         )
         terms = [
             1.0,
-            reference_hash * self.policy.noise_floor_pct / 100.0,
+            reference_hash * self.policy.noise_floor_pct / 100.0 if include_floor else 0,
             1.4826 * champion_stats.between_window_mad_ghs,
             abs(before.median_hashrate_ghs - after.median_hashrate_ghs),
         ]
@@ -1545,7 +1698,13 @@ class HypertuneController:
         kind: str,
         outcome: str,
     ) -> None:
-        if self.phase == TunePhase.MAXIMIZE:
+        if kind == "headroom_frequency":
+            self.phase = TunePhase.MAX_CONFIRM
+            self.confirm_windows = 0
+            self.confirmation_required_windows = self.policy.qualification_windows
+            self.hold_temperatures = None
+            self.cooler_windows = 0
+        elif self.phase == TunePhase.MAXIMIZE:
             if kind == "max_frequency":
                 self.last_frequency_rejection = None
                 self.last_frequency_rejection_unsafe = False
@@ -1638,16 +1797,25 @@ class HypertuneController:
 
         if not self.up_exhausted:
             self.search_direction = 1
+            safe_step = self.current_forecast.safe_step(
+                reference, int(cooling_pressure["frequency_step_mhz"]),
+                self.policy.min_frequency_step_mhz, self.output_current_policy,
+            )
             candidate_frequency = min(
                 runtime_max,
-                self.champion.frequency_mhz
-                + int(cooling_pressure["frequency_step_mhz"]),
+                self.champion.frequency_mhz + safe_step,
             )
             candidate = self._frequency_point(candidate_frequency)
+            if candidate and self.output_current_policy:
+                predicted = self.current_forecast.for_window(reference, candidate_frequency, candidate.voltage_mv)
+                if predicted is None or predicted >= self.output_current_policy.warning_a:
+                    candidate = None
             if (
                 candidate is not None
                 and candidate.frequency_mhz > self.champion.frequency_mhz
             ):
+                # A throttled fine step must count as a fine step on rejection.
+                self.search_step_mhz = min(self.search_step_mhz, safe_step)
                 return self._start_trial(
                     candidate,
                     "max_frequency",
@@ -1787,6 +1955,11 @@ class HypertuneController:
         ):
             return False, "voltage probe prohibited without a VR temperature trend"
         pressure = self._cooling_pressure(reference)
+        if self.output_current_policy:
+            projected = self.current_forecast.for_window(
+                reference, reference.point.frequency_mhz, reference.point.voltage_mv + pressure["voltage_step_mv"])
+            if projected is None or projected >= self.output_current_policy.warning_a:
+                return False, "voltage probe prohibited by predicted regulator current"
         max_power_fraction = (
             self.policy.cooling_pressure_max_power_fraction
             if pressure["active"]
@@ -1831,7 +2004,6 @@ class HypertuneController:
             )
             for observation in (reference, rejected)
         )
-        profile = self._profile(self.champion)
         yield_decline = False
         lower_points = [
             stats
@@ -2115,7 +2287,7 @@ class HypertuneController:
         if not self.efficiency_voltage_exhausted:
             lower_voltage = max(
                 self.min_voltage,
-                self._voltage_floor(self.champion.frequency_mhz),
+                self._efficiency_floor(self.champion.frequency_mhz),
                 self.champion.voltage_mv - self.policy.voltage_step_mv,
             )
             if lower_voltage < self.champion.voltage_mv:
@@ -2182,6 +2354,7 @@ class HypertuneController:
             self.environment_baseline,
         )
         self.phase = TunePhase.HOLD
+        self.headroom_probe_pending = True
         return self._hold(
             f"efficiency profile qualified at {profile.robust_hashrate_ghs:.1f} GH/s "
             f"and {profile.median_joules_per_th or float('nan'):.2f} J/TH"
@@ -2269,6 +2442,12 @@ class HypertuneController:
             else:
                 break
         return floor
+
+    def _efficiency_floor(self, frequency_mhz: int) -> int:
+        # The worker prepares learned floors in single voltage steps. Keep
+        # them out of _frequency_point, which constructs ordinary clock probes.
+        floor = self._voltage_floor(frequency_mhz)
+        return max([floor] + [v for f, v in self.learned_voltage_floors if f <= frequency_mhz])
 
     def _frequency_point(self, frequency_mhz: int) -> Optional[OperatingPoint]:
         voltage_mv = max(

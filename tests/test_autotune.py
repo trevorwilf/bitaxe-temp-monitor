@@ -282,8 +282,8 @@ class CommissionReceiptTests(unittest.TestCase):
 class MacIdentityMigrationTests(unittest.TestCase):
     def test_nickname_keyed_state_is_copied_once_to_mac_only_paths(self):
         with tempfile.TemporaryDirectory() as logs_dir:
-            mac = "1C:DB:D4:55:A8:DC"
-            slug = "1C-DB-D4-55-A8-DC"
+            mac = "00:00:5E:00:53:AB"
+            slug = "00-00-5E-00-53-AB"
             legacy = os.path.join(
                 logs_dir,
                 f"timing-margin-state-Old_Name-{slug}.json",
@@ -358,6 +358,21 @@ class CurrentWriteBoundaryTests(unittest.TestCase):
                 self.assertIsNotNone(autotune._upward_write_denial(info, 1220, 930))
                 self.assertIsNone(autotune._upward_write_denial(info, 1150, 525))
 
+    def test_small_setting_change_must_move_the_measured_axis(self):
+        for changes in (dict(frequency=935), dict(coreVoltage=1220)):
+            updated = dict(self.info, **changes)
+            self.assertFalse(autotune._setting_matches(
+                updated, updated["frequency"], updated["coreVoltage"], measured=True, previous=self.info))
+
+    @mock.patch("autotune.requests.patch")
+    @mock.patch("autotune.get_system_info")
+    def test_rollback_cannot_raise_either_axis_after_a_new_read(self, get_info, patch):
+        get_info.return_value = dict(self.info, frequency=900, coreVoltage=1200)
+        for voltage, frequency in ((1215, 895), (1195, 905)):
+            ok, _ = autotune.apply_system_settings("192.0.2.10", voltage, frequency, reduction_only=True)
+            self.assertFalse(ok)
+        patch.assert_not_called()
+
     def test_fault_aliases_block_mixed_reduction_with_voltage_increase(self):
         for field in ("power_fault", "powerFault", "hardware_fault", "hardwareFault",
                       "asicFault", "miningPaused", "overheat_mode"):
@@ -375,6 +390,77 @@ class CurrentWriteBoundaryTests(unittest.TestCase):
             self.info, 1220, 930, OutputCurrentPolicy(22, 24)))
         self.assertIsNotNone(autotune._upward_write_denial(
             dict(self.info, power=45), 1220, 930, safety_limits={"hard_max_watts": 45}))
+
+    def test_fresh_current_can_veto_a_previously_planned_coarse_step(self):
+        for current, allowed in ((21000, 25), (23000, 10), (24500, 5)):
+            live = dict(self.info, current=current)
+            self.assertIsNone(autotune._upward_write_denial(
+                live, 1215, 930 + allowed, safety_limits={"fine_step_mhz": 5}))
+            self.assertIn("current", autotune._upward_write_denial(
+                live, 1215, 935 + allowed, safety_limits={"fine_step_mhz": 5}))
+
+    def test_fresh_measured_pair_and_connected_pool_required_to_increase(self):
+        for update in (dict(actualFrequency=None), dict(actualFrequency=910),
+                       dict(coreVoltageActual=1150), dict(stratumConnected=False)):
+            with self.subTest(update=update):
+                live = dict(self.info, **update)
+                self.assertIsNotNone(autotune._upward_write_denial(live, 1215, 935))
+                self.assertIsNone(autotune._upward_write_denial(live, 1150, 525))
+
+    @mock.patch("autotune.requests.post")
+    @mock.patch("autotune.get_system_info")
+    def test_emergency_pause_requires_fresh_matching_device_and_breach(self, get_info, post):
+        hot = dict(self.info, temp=67, miningPaused=False)
+        mac = hot["macAddr"]
+        fingerprint = autotune.capability_context(hot)["fingerprint"]
+        policy = autotune.resolve_output_current_policy(hot)
+        limits = dict(asic_c=65, vr_c=89, hard_power_w=45)
+        for value in ("offline", dict(hot, macAddr="AA:BB:CC:DD:EE:01"), dict(hot, version="v2.15.4"),
+                      dict(hot, temp=61), dict(hot, miningPaused=True), dict(hot, temp=None)):
+            get_info.return_value = value
+            self.assertIn("not dispatched", autotune._request_emergency_pause(
+                "192.0.2.1", mac, fingerprint, policy, limits))
+            post.assert_not_called()
+        get_info.return_value = hot
+        post.return_value.is_redirect = True
+        self.assertIn("refused", autotune._request_emergency_pause(
+            "192.0.2.1", mac, fingerprint, policy, limits))
+        post.side_effect = autotune.requests.Timeout()
+        self.assertIn("unavailable", autotune._request_emergency_pause(
+            "192.0.2.1", mac, fingerprint, policy, limits))
+
+    def test_pll_alias_must_agree_with_live_readback_on_gamma(self):
+        point = dict(self.info, frequency=605, actualFrequency=606.25)
+        self.assertTrue(autotune._setting_matches(point, 605, 1215, measured=True))
+        for clock in (600, 603.75, 610):
+            self.assertFalse(autotune._setting_matches(
+                dict(point, actualFrequency=clock), 605, 1215, measured=True))
+
+    def test_startup_recovery_registers_can_lead_real_clock_and_vcore(self):
+        # A previous startup event recorded these requested and actual values
+        # together and incorrectly declared the stock reduction complete.
+        info = dict(self.info, frequency=525, coreVoltage=1150, actualFrequency=920,
+                    coreVoltageActual=1212)
+        for updated in ({}, {"actualFrequency": 525}, {"coreVoltageActual": 1142}):
+            self.assertFalse(autotune._setting_matches(dict(info, **updated), 525, 1150, measured=True))
+        settled = dict(info, actualFrequency=525, coreVoltageActual=1142)
+        self.assertTrue(autotune._setting_matches(settled, 525, 1150, measured=True))
+
+    def test_rollback_requires_reversal_on_each_axis_that_moved(self):
+        old = autotune._setting_reference(self.info)
+        moved = dict(self.info, frequency=935, coreVoltage=1220, actualFrequency=935)
+        reference = autotune._reduction_reference(old, moved, OperatingPoint(930, 1215))
+        self.assertEqual(reference["frequency"], 935)
+        self.assertEqual(reference["coreVoltage"], 1215)
+        self.assertFalse(autotune._setting_matches(
+            dict(self.info, actualFrequency=935), 930, 1215, measured=True, previous=reference))
+        self.assertTrue(autotune._setting_matches(self.info, 930, 1215, measured=True, previous=reference))
+
+    def test_gamma_exploration_reference_survives_missing_max_power(self):
+        for value in (None, "", 0, float("nan"), 120):
+            self.assertEqual(autotune._exploration_budget(dict(self.info, maxPower=value), 45), 40)
+        self.assertEqual(autotune._exploration_budget(dict(self.info, maxPower=35), 45), 35)
+        self.assertEqual(autotune._exploration_budget(self.info, 33), 33)
 
     @mock.patch("autotune.requests.patch")
     @mock.patch("autotune.get_system_info")
@@ -427,7 +513,7 @@ class CurrentAggregationTests(unittest.TestCase):
         self.assertEqual(stats["output_current_max_a"], 24)
         self.assertAlmostEqual(stats["output_current_p95_a"], 23.8)
         self.assertEqual(stats["output_current_slope_a_per_min"], 2)
-        for invalid in (None, float("nan"), -1):
+        for invalid in (None, float("nan"), -1, 0):
             samples[1]["output_current_a"] = invalid
             stats = autotune._summarize_observation(samples)
             for field in ("output_current_a", "output_current_max_a", "output_current_p95_a",
@@ -453,7 +539,7 @@ class ApplyBestTests(unittest.TestCase):
         self.logs_dir = os.path.join(self.temp_dir.name, "logs")
         os.makedirs(self.logs_dir)
         miner = config._new_miner(
-            "Gamma", "192.168.1.42", "Test Miner", "1C:DB:D4:55:A8:DC"
+            "Gamma", "192.168.1.42", "Test Miner", "00:00:5E:00:53:AB"
         )
         miner.update({
             "min_freq": 500,
@@ -463,6 +549,7 @@ class ApplyBestTests(unittest.TestCase):
             "max_volt": 1200,
             "start_volt": 1050,
             "max_temp": 70,
+            "max_vr_temp": 90,
             "max_watts": 50,
         })
         current = config.get_default_config()
@@ -472,14 +559,14 @@ class ApplyBestTests(unittest.TestCase):
         self.system_info_patch = mock.patch(
             "autotune.get_system_info",
             return_value={
-                "macAddr": "1C:DB:D4:55:A8:DC",
+                "macAddr": "00:00:5E:00:53:AB",
                 "ASICModel": "BM1370",
                 "boardVersion": "601",
                 "version": "v2.14.2",
-                "frequency": 550,
-                "actualFrequency": 550,
-                "coreVoltage": 1050,
-                "coreVoltageActual": 1042,
+                "frequency": 645,
+                "actualFrequency": 645,
+                "coreVoltage": 1150,
+                "coreVoltageActual": 1142,
                 "hashRate": 1100,
                 "expectedHashrate": 1100,
                 "temp": 50,
@@ -498,20 +585,46 @@ class ApplyBestTests(unittest.TestCase):
         )
         self.get_system_info = self.system_info_patch.start()
         self.get_asic_info = self.asic_info_patch.start()
+        pause = mock.patch("autotune.time.sleep")
+        pause.start()
+        self.addCleanup(pause.stop)
 
         self.csv_path = autotune._metrics_csv_path(
             miner["nickname"], miner["mac"], self.logs_dir
         )
+        self.seed_qualified_rows()
+
+    def seed_qualified_rows(self):
+        current = config.load_config()
+        settings = config.effective_config_for_miner(current, current["miners"][0])
+        live = self.get_system_info.return_value
+        profile_context = autotune._metrics_context(
+            live["macAddr"], autotune.capability_context(live), settings,
+            autotune.resolve_output_current_policy(live, settings))
         with open(self.csv_path, "w", encoding="utf-8", newline="") as file:
             writer = csv.DictWriter(file, fieldnames=autotune.CSV_FIELDS)
             writer.writeheader()
-            writer.writerow({
+            self.row = {
                 "frequency_mhz": 650,
                 "voltage_mv": 1150,
                 "hashrate_ghs": 1200,
                 "joules_per_th": 20,
                 "error_pct": 0.5,
-            })
+                "window_kind": "qualification",
+                "output_current_max_a": 19.5,
+                "window_duration_seconds": 180,
+                "window_end_epoch": time.time() - 200,
+                "profile_context": profile_context,
+                "profile_eligible": 1,
+                "vr_temp_c": 55, "asic_temp_c": 50, "power_w": 24,
+            }
+            writer.writerows([self.row, dict(self.row, window_end_epoch=time.time())])
+
+    def verified_readback(self):
+        live = self.get_system_info.return_value
+        at_target = dict(live, frequency=650, actualFrequency=650,
+                         coreVoltage=1150, coreVoltageActual=1142)
+        self.get_system_info.side_effect = [live, live, at_target, at_target]
 
     def tearDown(self):
         self.asic_info_patch.stop()
@@ -535,6 +648,7 @@ class ApplyBestTests(unittest.TestCase):
     @mock.patch("autotune.apply_system_settings")
     def test_successful_hardware_write_updates_start_profile(self, apply_settings):
         apply_settings.return_value = (True, "applied")
+        self.verified_readback()
 
         result = autotune.apply_best_settings_for_all()
 
@@ -542,6 +656,58 @@ class ApplyBestTests(unittest.TestCase):
         miner = config.load_config()["miners"][0]
         self.assertEqual(miner["start_freq"], 650)
         self.assertEqual(miner["start_volt"], 1150)
+
+    @mock.patch("autotune.apply_system_settings", return_value=(True, "ack"))
+    def test_missing_or_partial_readback_never_persists(self, apply_settings):
+        live = self.get_system_info.return_value
+        for change in ({}, {"frequency": 650}, {"coreVoltage": 1150},
+                       {"frequency": 650, "coreVoltage": 1150, "actualFrequency": 550}):
+            with self.subTest(change=change):
+                self.get_system_info.side_effect = [live, dict(live, **change), live]
+                with mock.patch("autotune.time.monotonic", side_effect=[0, 1, 31, 32]):
+                    result = autotune.apply_best_settings_for_all()
+                self.assertIn("unverified", result["skipped"][0]["reason"])
+                self.assertEqual(config.load_config()["miners"][0]["start_freq"], 550)
+
+    @mock.patch("autotune.apply_system_settings", return_value=(True, "ack"))
+    def test_manual_rollback_cannot_claim_success_on_ack_alone(self, apply_settings):
+        live = self.get_system_info.return_value
+        hot = dict(live, frequency=650, actualFrequency=650, current=25500)
+        ignored = dict(live, actualFrequency=650)
+        self.get_system_info.side_effect = [live, hot, hot, ignored]
+        with mock.patch("autotune.time.monotonic", side_effect=[0, 1, 2, 3, 34, 35]):
+            result = autotune.apply_best_settings_for_all()
+        self.assertIn("rollback unverified", result["skipped"][0]["reason"])
+        self.assertEqual(config.load_config()["miners"][0]["start_freq"], 550)
+
+    @mock.patch("autotune.apply_system_settings", return_value=(True, "ack"))
+    def test_current_pressure_after_apply_requests_reduction(self, apply_settings):
+        live = self.get_system_info.return_value
+        hot = dict(live, frequency=650, actualFrequency=650, coreVoltage=1150, current=25500)
+        self.get_system_info.side_effect = [live, hot, hot, live, live]
+        result = autotune.apply_best_settings_for_all()
+        self.assertFalse(result["applied"])
+        self.assertIn("rollback verified", result["skipped"][0]["reason"])
+        self.assertEqual(apply_settings.call_args.args[1:], (1150, 645))
+        self.assertTrue(apply_settings.call_args.kwargs["reduction_only"])
+        self.assertEqual(config.load_config()["miners"][0]["start_freq"], 550)
+
+    @mock.patch("autotune.apply_system_settings")
+    def test_rejects_unqualified_current_history(self, apply_settings):
+        for change in ({"window_kind": "diagnostic"}, {"output_current_max_a": 25},
+                       {"output_current_max_a": ""}, {"collapsed_domain_indexes": "[0]"},
+                       {"power_w": 55}, {"vr_temp_c": 105}, {"asic_temp_c": ""},
+                       {"profile_eligible": 0}, {"profile_context": "prior"},
+                       {"window_duration_seconds": 60}, {"window_end_epoch": time.time() - 90000},
+                       {"window_end_epoch": time.time() + 60}, {"window_end_epoch": self.row["window_end_epoch"]},
+                       {"window_end_epoch": self.row["window_end_epoch"] + 100}):
+            with self.subTest(change=change):
+                with open(self.csv_path, "w", encoding="utf-8", newline="") as file:
+                    writer = csv.DictWriter(file, fieldnames=autotune.CSV_FIELDS)
+                    writer.writeheader()
+                    writer.writerows([self.row, {**self.row, "window_end_epoch": time.time(), **change}])
+                self.assertFalse(autotune.apply_best_settings_for_all()["applied"])
+                apply_settings.assert_not_called()
 
     @mock.patch("autotune.apply_system_settings")
     def test_saved_profile_cannot_bypass_current_or_fault_guard(self, apply_settings):
@@ -563,12 +729,44 @@ class ApplyBestTests(unittest.TestCase):
         config.save_config(current)
         self.get_system_info.return_value.pop("fanspeed")
         self.get_system_info.return_value.pop("fanrpm")
+        self.assertFalse(autotune.apply_best_settings_for_all()["applied"])
+        apply_settings.assert_not_called()
+        self.seed_qualified_rows()
         apply_settings.return_value = (True, "applied")
+        self.verified_readback()
 
         result = autotune.apply_best_settings_for_all()
 
         self.assertEqual(len(result["applied"]), 1, result)
         apply_settings.assert_called_once()
+
+    @mock.patch("autotune.apply_system_settings")
+    def test_saved_point_requires_same_firmware_and_a_bounded_step(self, apply_settings):
+        live = self.get_system_info.return_value
+        live.update(version="v2.15.4")
+        self.assertFalse(autotune.apply_best_settings_for_all()["applied"])
+        self.seed_qualified_rows()
+        for frequency, voltage in ((525, 1150), (650, 1135), (645, 1145)):
+            live.update(frequency=frequency, actualFrequency=frequency, coreVoltage=voltage,
+                        coreVoltageActual=voltage - 7)
+            result = autotune.apply_best_settings_for_all()
+            self.assertIn("guarded ramp", result["skipped"][0]["reason"])
+        apply_settings.assert_not_called()
+
+    @mock.patch("autotune.apply_system_settings")
+    def test_saved_point_cannot_bypass_timing_evidence(self, apply_settings):
+        path = autotune._timing_margin_state_path("Test Miner", "00:00:5E:00:53:AB", self.logs_dir)
+        future = time.time() + 1000
+        for state in ({"active_trial": {"stage": "candidate"}}, {"derating": {"active": True}},
+                      {"rejected_pairs": {"650:1150": {"cooldown_until_epoch": future}}},
+                      {"episode_cooldowns": {"650:1150": {"cooldown_until_epoch": future}}},
+                      {"rejected_pairs": ["bad"]},
+                      {"learned_floors": {"640": {"frequency_mhz": 640, "voltage_mv": 1155,
+                                                  "expires_at_epoch": future}}}):
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(state, handle)
+            self.assertFalse(autotune.apply_best_settings_for_all()["applied"], state)
+        apply_settings.assert_not_called()
 
     @mock.patch("autotune.apply_system_settings")
     def test_apply_best_sound_skips_external_cooling(self, apply_settings):
@@ -605,7 +803,7 @@ class ApplyBestTests(unittest.TestCase):
         state_path, event_path = autotune.recovery_paths(
             self.logs_dir,
             "Test Miner",
-            "1C:DB:D4:55:A8:DC",
+            "00:00:5E:00:53:AB",
         )
         tracker = autotune.RecoveryTracker(
             autotune.RecoveryPolicy(
@@ -631,6 +829,15 @@ class ApplyBestTests(unittest.TestCase):
         apply_settings.assert_not_called()
         self.assertEqual(result["applied"], [])
         self.assertIn("recovery policy", result["skipped"][0]["reason"])
+
+    @mock.patch("autotune.apply_system_settings")
+    def test_apply_best_cannot_bypass_pending_reduction(self, apply_settings):
+        path = autotune._timing_margin_state_path("Test Miner", "00:00:5E:00:53:AB", self.logs_dir)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"pending_rollback": {"frequency_mhz": 525, "voltage_mv": 1050}}, handle)
+        result = autotune.apply_best_settings_for_all()
+        self.assertIn("rollback", result["skipped"][0]["reason"])
+        apply_settings.assert_not_called()
 
     def test_selector_excludes_profiles_over_configured_power_limit(self):
         with open(self.csv_path, "a", encoding="utf-8", newline="") as file:

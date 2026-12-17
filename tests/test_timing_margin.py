@@ -6,6 +6,8 @@ import unittest
 from dataclasses import replace
 from unittest.mock import patch
 
+from config import get_default_config
+from capabilities import OutputCurrentPolicy
 from hypertune import OperatingPoint, TuningObservation
 from timing_margin import TimingMarginController, TimingMarginPolicy
 
@@ -373,6 +375,114 @@ class BoundedDomainEpisodeTests(unittest.TestCase):
         self.assertFalse(review["allowed"])
         self.assertEqual(review["rejection"]["failures"], 0)
         self.assertIsNone(tuner.poll_deadline(now=BASE_TIME + 1205))
+
+    def test_gamma_605_window_accepts_real_pll_choice_but_not_a_stale_clock(self):
+        tuner = controller()
+        tuner.output_current_policy = OutputCurrentPolicy()
+        sample = replace(observation(frequency=605, hashrate=1230, expected=1234, domain_ratio=0.94, collapsed=()),
+                         actual_frequency_mhz=606.25, output_current_max_a=13, output_current_a=12)
+        self.assertFalse(tuner._inconclusive_telemetry(sample))
+        self.assertTrue(tuner._recovery_healthy(sample, tuner._signals(sample)))
+        for value in (600, 603.75, 610):
+            self.assertTrue(tuner._inconclusive_telemetry(replace(sample, actual_frequency_mhz=value)))
+
+    def test_default_balanced_domain_probe_completes_full_aba_inside_budget(self):
+        tuner = controller(TimingMarginPolicy.from_config(get_default_config()))
+        elapsed = 0
+        point = OperatingPoint(895, 1175)
+        confirmations = []
+        actions = []
+        for index in range(15):
+            duration, kind = tuner.requested_window_seconds(), tuner.requested_window_kind()
+            if index:
+                elapsed += duration
+            sample = replace(
+                observation(voltage=point.voltage_mv, hashrate=1750,
+                            error=1.6 if point.voltage_mv == 1175 else 0.08, domain_ratio=0.94, collapsed=()),
+                window_kind=kind, window_duration_seconds=duration, sample_count=duration // 5,
+            )
+            self.assertIsNone(tuner.poll_deadline(now=BASE_TIME + elapsed, point=point))
+            decision = self.tick(tuner, sample, elapsed, duration)
+            if kind == "qualification":
+                self.assertGreaterEqual(duration, 180)
+                confirmations.append(point.voltage_mv)
+            if decision.action != "hold":
+                actions.append(decision.action)
+            if decision.action == "qualified":
+                break
+            if decision.point and decision.point != point:
+                point = decision.point
+                tuner.note_timing_action_applied(point)
+                elapsed += 25
+        self.assertEqual(actions, ["voltage_probe", "return_to_baseline", "restore_candidate", "qualified"])
+        self.assertEqual(confirmations, [1175, 1180, 1180, 1175, 1180])
+        self.assertLess(elapsed, 1200)
+        self.assertEqual(tuner.minimum_voltage_for_frequency(895), 1180)
+
+    def test_interrupted_probe_commits_lower_point_across_restart_without_blame(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "timing.json")
+            tuner = controller(store_path=path)
+            decision = self.tick(tuner, observation(), 0)
+            self.assertEqual(decision.point, OperatingPoint(895, 1180))
+            reference = dict(frequency=895, coreVoltage=1180, actualFrequency=895, coreVoltageActual=1172)
+            tuner.interrupt_trial("outage", decision.point, now=BASE_TIME + 100, reference=reference)
+            restored = controller(store_path=path)
+            self.assertEqual(restored.pending_rollback, OperatingPoint(890, 1175))
+            self.assertEqual(restored.rollback_reference, reference)
+            self.assertIsNone(restored.active_trial)
+            self.assertFalse(restored.rejected_pairs)
+            self.assertFalse(restored.learned_floors)
+
+    def test_budget_expirations_back_off_across_restart_without_hardware_quarantine(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "timing.json")
+            tuner = controller(store_path=path)
+            self.tick(tuner, observation(vr_slope=0.5), 0)
+            for index, expected in enumerate((300, 1200)):
+                when = BASE_TIME + 1200 + 1800 * index
+                if index:
+                    tuner.active_trial = dict(started_at_epoch=when - 1200,
+                                              origin=OperatingPoint(895, 1175).as_dict())
+                decision = tuner.poll_deadline(now=when, point=OperatingPoint(895, 1175))
+                tuner.confirm_rollback(decision.point)
+                tuner = controller(store_path=path)
+                self.assertFalse(tuner.rejected_pairs)
+                cooldown = tuner.episode_cooldowns["895:1175"]
+                self.assertAlmostEqual(cooldown["cooldown_until_epoch"] - when, expected)
+                self.assertEqual(cooldown["failures"], 0)
+
+    def test_only_measured_board_cooling_can_reconsider_a_failed_pair(self):
+        tuner = controller()
+        rejected = dict(asic_temp_c=55, vr_temp_c=65, outdoor_temperature_c=28)
+        for t, vr in ((55, 65), (65, 75), (40, 65), (55, 50)):
+            self.assertFalse(tuner._environment_changed(rejected, observation(temp=t, vr_temp=vr, outdoor=-20)))
+        self.assertTrue(tuner._environment_changed(rejected, observation(temp=40, vr_temp=50, outdoor=30)))
+
+    def test_bridge_accelerates_only_outside_nearby_cooldowns_and_floors(self):
+        tuner = controller()
+        tuner.episode_cooldowns["895:1175"] = {
+            "point": OperatingPoint(895, 1175).as_dict(), "cooldown_until_epoch": BASE_TIME + 300}
+        self.assertTrue(tuner.bridge_clear(OperatingPoint(850, 1175), 25, BASE_TIME))
+        self.assertFalse(tuner.bridge_clear(OperatingPoint(870, 1175), 25, BASE_TIME))
+        tuner.learned_floors["875"] = dict(frequency_mhz=875, voltage_mv=1180, expires_at_epoch=BASE_TIME + 800)
+        self.assertFalse(tuner.bridge_clear(OperatingPoint(850, 1175), 25, BASE_TIME))
+        self.assertTrue(tuner.bridge_clear(OperatingPoint(850, 1180), 25, BASE_TIME))
+
+    def test_deadline_rollback_survives_restart_until_verified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "timing.json")
+            tuner = controller(store_path=path)
+            self.tick(tuner, observation(vr_slope=0.5), 0)
+            expired = tuner.poll_deadline(now=BASE_TIME + 1200, point=OperatingPoint(895, 1175))
+            restored = controller(store_path=path)
+            self.assertEqual(restored.pending_rollback, expired.point)
+            restored.require_reduction(OperatingPoint(885, 1180))
+            self.assertEqual(restored.pending_rollback, OperatingPoint(885, 1175))
+            with self.assertRaises(ValueError):
+                restored.confirm_rollback(expired.point)
+            restored.confirm_rollback(OperatingPoint(885, 1175))
+            self.assertIsNone(controller(store_path=path).pending_rollback)
 
     def test_six_regular_60_second_windows_can_verify_recovery_anchor(self):
         tuner = controller()
@@ -1251,6 +1361,16 @@ class TimingMarginDiagnosisTests(unittest.TestCase):
             self.assertTrue(review["allowed"])
             self.assertTrue(review["redirected"])
             self.assertEqual(review["point"], OperatingPoint(890, 1180))
+
+    def test_external_cooling_prepares_learned_floor_one_rung_at_a_time(self):
+        tuner = controller(TimingMarginPolicy(fan_telemetry_enabled=False))
+        tuner.learned_floors["900"] = {
+            "frequency_mhz": 900, "voltage_mv": 1200, "expires_at_epoch": BASE_TIME + 600,
+        }
+        live = observation(hashrate=1800, domain_ratio=0.96, collapsed=(), fan=None, fan_rpm=None)
+        review = tuner.review_candidate(live, OperatingPoint(900, 1175), now=BASE_TIME)
+        self.assertTrue(review["redirected"])
+        self.assertEqual(review["point"], OperatingPoint(895, 1180))
 
     def test_live_high_fan_point_incrementally_prepares_learned_floor(self):
         tuner = controller()

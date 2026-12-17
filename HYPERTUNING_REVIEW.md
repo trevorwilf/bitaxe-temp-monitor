@@ -1048,7 +1048,7 @@ The controller now treats one physical miner, rather than one nickname or IP add
 as the unit of policy and learned state.
 
 - Every enabled miner requires a MAC and receives a derived immutable ID such as
-  `mac:1cdbd455a8dc`. Nicknames remain display labels and IP addresses remain
+  `mac:00005e0053ab`. Nicknames remain display labels and IP addresses remain
   replaceable network locations.
 - Recovery, metrics, qualified optimizer state, timing-margin evidence, commission
   receipts, runtime-controller maps, and structured sessions are selected by this

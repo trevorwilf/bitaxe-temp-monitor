@@ -18,7 +18,8 @@ import json
 import math
 import re
 from dataclasses import dataclass
-from typing import Dict, Iterable, Optional, Tuple
+from functools import lru_cache
+from typing import Iterable, Optional, Tuple
 
 
 CONTROL_MODES = frozenset({"commission", "active"})
@@ -64,7 +65,7 @@ class OutputCurrentPolicy:
             current = float(value) if value is not None and not isinstance(value, bool) else None
         except (TypeError, ValueError, OverflowError):
             current = None
-        if current is None or not math.isfinite(current) or current < 0:
+        if current is None or not math.isfinite(current) or current <= 0:
             return OutputCurrentAssessment(
                 False, None, False, False, ("regulator output current unavailable or invalid",)
             )
@@ -110,6 +111,48 @@ def resolve_output_current_policy(
     hard = limit("regulator_current_hard_limit_a", 27.0)
     warning = min(hard, limit("regulator_current_warning_a", 25.0))
     return OutputCurrentPolicy(warning_a=warning, hard_limit_a=hard)
+
+
+def verified_mining_pause(info: dict) -> bool:
+    """Only builds checked for POST /api/system/pause and power-stage shutdown."""
+    return bool(
+        isinstance(info, dict) and resolve_output_current_policy(info)
+        and str(info.get("version") or info.get("axeOSVersion") or "").lower().lstrip("v")
+        in {"2.15.3", "2.15.4"}
+        and isinstance(info.get("miningPaused"), bool)
+    )
+
+
+@lru_cache(maxsize=512)
+def bm1370_pll_clock(requested):
+    """Closest realizable BM1370 clock per AxeOS 2.15.x components/asic/pll.c.
+
+    The 25 MHz reference, feedback range 160..239 and ordered post-dividers
+    come from the firmware. Tie breaks prefer lower VCO then lower post-divider.
+    Used only to interpret readback, never to generate a hardware request.
+    """
+    if not math.isfinite(requested) or not 0 < requested <= 2000:
+        return None
+    choices = []
+    for ref in (1, 2):
+        for first in range(2, 8):
+            for second in range(1, first):
+                post = first * second
+                feedback = math.floor(requested * post * ref / 25 + 0.5)
+                if 160 <= feedback <= 239:
+                    vco = feedback * 25 / ref
+                    clock = vco / post
+                    choices.append((abs(requested - clock), vco, post, clock))
+    return min(choices)[-1] if choices else None
+
+
+def clock_matches(requested, actual, *, gamma601):
+    if not all(isinstance(x, (int, float)) and math.isfinite(x) and x > 0 for x in (requested, actual)):
+        return False
+    if abs(requested - actual) <= 1.0:
+        return True
+    expected = bm1370_pll_clock(requested) if gamma601 else None
+    return expected is not None and abs(expected - actual) <= 0.02 and abs(requested - actual) < 2.5
 
 
 def output_current_amps(info: dict, policy: Optional[OutputCurrentPolicy]):

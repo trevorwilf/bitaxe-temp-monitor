@@ -470,11 +470,22 @@ shows mode, capability, optimizer phase, champion, active search, timing-margin
 state, environment, hardened-profile level, recovery constraints, weather, and the
 latest decision.
 
+The performance panel compares the last hour, six hours, day and week. Its wall
+average divides observed work by elapsed time, including known idle time and
+gaps. The hashing average uses only time spent hashing. Missing data earns no
+credit, so check coverage, offline and unknown time before comparing runs.
+The pool-adjusted estimate discounts disconnected time and rejected shares.
+Accepted work uses the reported share difficulty and accepted counter changes
+only while difficulty and pool selection are comparable. Both are estimates.
+Use pool records for credited work. A reboot, switch or counter reset can
+reduce coverage. Minute summaries are retained for seven days.
+
 Important local evidence includes:
 
 | Path | Contents |
 |---|---|
 | `logs/autotune_metrics-<MAC>.csv` | One row per completed observation window. |
+| `logs/performance-<MAC>.sqlite3` | Minute summaries, events, recent verified points and a single-use controller restart checkpoint. |
 | `logs/recovery-state-<MAC>.json` | Current persistent recovery state. |
 | `logs/recovery-events-<MAC>.jsonl` | Append-only recovery audit trail. |
 | `logs/commission-receipt-<MAC>.json` | Active authorization receipt. |
@@ -487,6 +498,7 @@ Important local evidence includes:
 The following read-only endpoints are useful for automation and troubleshooting:
 
 - `GET /api/autotune/status`
+- `GET /api/performance/<MAC-or-device-id>?period=24h` accepts `1h`, `6h`, `24h` or `7d`.
 - `GET /api/miners`
 - `GET /api/capabilities`
 - `GET /api/hardened-profiles/<MAC-or-device-id>`
@@ -689,15 +701,90 @@ These software thresholds may be lowered, not raised above 25/27 A. Every upward
 settings write rechecks fresh identity, firmware context, current, live mining,
 fault flags, and the caller's hard safety limits—including startup, commissioning,
 and **Apply Best Settings**. Lowering the load remains possible during a fault.
-Missing current pauses learning; it never suppresses another thermal or electrical
-fault. A 5-second poll cannot catch every fast transient, so this is an additional
-guard, not a replacement for firmware/regulator protections.
+Missing current pauses learning. In Active mode, three consecutive invalid
+current readings at load trigger a reduction to the recovery settings. AxeOS
+can turn off the ASIC while waiting for pools to return. An identified pool
+outage suspends liveness detection while explicit electrical faults and hard
+limits remain active. Five-second polls cannot catch every fast transient.
+Keep firmware and regulator protections enabled.
 
 Recovery qualification requires current live hashrate and measured VCORE; a high
 one-minute average with zero live hash cannot qualify. Before an electrical-fault
 recovery restart, after reducing the load, a bounded best-effort log read records
 only recognized TPS status register values and fault labels. Retained firmware
 logs may describe an older event and are never used alone to authorize a write.
+
+### Sustained hashrate with external cooling
+
+See the [Gamma preflight and validation report](GAMMA_PREFLIGHT.md) for the
+read-only firmware check, the staged policy, and reproducible simulation runs.
+
+In Active mode, use the existing per-miner **Policy Overrides** to set
+`hypertune_bridge_frequency_step_mhz` to `25` for an adaptive approach to
+`min_freq`. Keep `frequency_step` at `5` for fine adjustments. Preserve the
+miner’s cooling-profile label unless the physical cooling setup changed. The
+default bridge cap remains 5 MHz. The controller never uses the season or
+outside temperature as permission to raise electrical limits.
+
+With 5 MHz fine steps and 25 MHz coarse and bridge caps, a registered Gamma 601
+can advance at fixed voltage by up to 25 MHz below 90% of the current warning,
+10 MHz from 90% to below 96%, and 5 MHz approaching the warning. The controller
+adds one minute of positive current trend to the window peak when choosing a
+step, then checks fresh current again before writing. A larger bridge step
+requires a full, stable window (at least 35 samples and 175 seconds), at least
+6 °C ASIC and 10 °C regulator headroom, less than 85% of the power budget,
+balanced domains, at least 95% of expected yield, measured clock and voltage
+agreement, and errors no higher than half the configured maximum. Tier pairing,
+cooling pressure and recent failed probes keep the bridge on smaller steps.
+Learned voltage floors are approached one voltage step at a time.
+
+Three consecutive polls at the current warning or within 1 °C of either
+temperature ceiling trigger a protective reduction. Hard limits still act
+immediately. After a reduction, upward exploration waits at least five minutes
+and two consecutive eligible windows with peak current below 98% of the warning
+where current telemetry is supported. The dashboard shows the last window peak,
+the limits, and pending reductions. A completed optimizer hold can reopen fine
+search when both ASIC and regulator stay at least 5 °C cooler at the same
+settings for at least three eligible windows. Maximum soak, recovery limits,
+operator caps and normal challenger confirmation still apply.
+
+On a Gamma 601, exploration uses the lowest configured power ceiling, firmware
+`maxPower` when present and the 40 W board reference. A measured current model
+uses positive trends, recent qualified windows and at least 0.25 A of reserve
+to reduce or reject a probe.
+It cannot increase a limit. The independent hard watts setting still governs
+immediate protection. The firmware clock is a PLL calculation. For example,
+605 MHz can produce 606.25 MHz. The timing controller accepts that specific
+divider result and still checks that a requested change moved in the right
+direction. Neither the PLL field nor an HTTP acknowledgement proves productive
+hashing. Qualifying windows check delivered work and individual domains.
+
+Fast temperature rises at comparable power trigger an early reduction.
+Two windows at least 5 °C warmer than a comparable historical point raise an
+airflow warning. A local ambient sensor is optional. With an external fan
+supply the controller cannot directly detect motor failure or restore airflow.
+On verified Gamma 601 firmware v2.15.3 and v2.15.4 in Active or Commission, two
+consecutive measured hard temperature, power or current breaches trigger a
+fresh safety check and a firmware pause request. A breach after a verified
+retreat to recovery load can trigger that check on the first poll. The worker
+requires the pause flag, low VCORE and low regulator current to confirm power
+down. Check the device immediately if confirmation is missing. The controller
+keeps a manual hold and never sends a resume command. A board reboot can
+clear the firmware pause. Check cooling and power before restarting.
+
+When a controller restarts, a checkpoint can avoid an unnecessary downclock
+only after three consecutive full qualifying windows at the same champion.
+The evidence expires in ten minutes and is consumed once. Device identity,
+firmware, policy, uptime, readback, current, domains, yield, errors and thermal
+headroom must all still agree. The healthy startup soak still runs. Recovery
+holds, failed points and pending reductions take priority.
+
+Active mode saves a pending protective reduction in the per-device timing state.
+If an acknowledgement is lost or the settings do not change, the worker keeps
+polling and retries reductions with backoff. A lower point already reached is
+accepted after readback. No retry may increase either clock or voltage. An
+unresolved reduction blocks Apply Best. Check the live device if the dashboard
+continues to show a pending reduction, especially during a network outage.
 
 ### Domain-aware timing-margin recovery
 
@@ -750,8 +837,12 @@ previously verified healthy lower-frequency anchor. The anchor requires at least
 invented. There is no A-B-A return to an already collapsed baseline. Existing
 healthy-domain error/yield comparisons retain their bounded A-B-A verification.
 Hard faults always hand control to containment without another voltage increase.
-Episode deadlines are checked at sample cadence and produce a lower-load fallback
-with a separate five-minute deferral, not a fabricated hardware-failure record.
+Episode deadlines are checked at sample cadence and produce a lower-load fallback.
+The first expiry defers a retry for five minutes. Repeated expiries back off
+up to six hours without counting them as electrical faults. Brief settling
+and thermal-trend reads leave the full confirmation windows inside the
+20-minute budget. If the API fails during a trial, a pending reduction is
+saved for reconciliation when communications return.
 
 Real failed diagnostics use context-specific cooldowns; hard electrical faults use
 quarantine that cannot be released merely by a weather change. Firmware, cooling,
@@ -812,10 +903,10 @@ After the configured number of failures, that lower point becomes the
 **reachable frontier**. It is passed to normal maximum confirmation instead of
 resetting the optimizer and repeating the same hourly loop.
 
-Failed exact pairs use environment-conditioned hysteresis. Repeated failures extend
-their cooldown up to the configured maximum; a material ASIC or modeled-outdoor
-temperature change releases stale frontier evidence so a genuinely different
-thermal condition can be explored. The persisted timing-margin state includes the
+Repeated failures extend the cooldown for that exact pair up to the configured
+maximum. An environmental retry requires **both** the ASIC and regulator to
+cool by the configured threshold. Outdoor temperature alone cannot clear the
+failure. The persisted timing-margin state includes the
 blocked pair, reachable champion, failure count, environment, and firmware
 fingerprint, so a controller restart does not lose the handoff.
 
@@ -843,7 +934,7 @@ non-retriggering qualification described above):
 4. **B:** restore the candidate and reproduce the healthy response before learning
    a durable voltage floor.
 
-After the maximum TH/s frontier is confirmed, the controller parks the exact point
+By default, after the maximum TH/s frontier is confirmed, the controller parks the exact point
 in `maximum_soak`. It continues recording normal evidence and, when enabled, runs
 the hardened-profile restart tests. Efficiency descent does not begin until the
 point is soak-qualified and (by default) restart-qualified. A controller process
@@ -851,6 +942,19 @@ restart resumes this parked state from the MAC-bound hardening registry rather t
 rediscovering the same maximum. With the supplied 24-hour/two-day and two-restart
 policy, efficiency optimization is intentionally delayed; hard safety and crash
 recovery remain active throughout.
+
+To proceed directly to efficiency trials after maximum confirmation, merge
+these fields into the miner's **Policy Overrides**. This also disables automatic
+qualification reboots. The startup health check, observation windows,
+emergency reductions and crash recovery stay enabled. The controller does
+not award soak or restart credit for skipped tests.
+
+```json
+{
+  "hypertune_maximum_soak_enabled": false,
+  "hardened_profile_auto_restart_tests_enabled": false
+}
+```
 
 Efficiency trials use a statistical non-inferiority floor. The accepted hashrate
 loss is the larger of measured observation noise, the configured ordinary
@@ -925,7 +1029,7 @@ controller:
 ### Fleet identity, per-device policy, and firmware capabilities
 
 Every enabled miner must have a valid MAC address. The application derives an
-immutable `device_id` in the form `mac:1cdbd455a8dc`; it is never generated from a
+immutable `device_id` in the form `mac:00005e0053ab`; it is never generated from a
 nickname, IP address, user-entered type, or list position. Runtime controllers and
 all durable evidence are keyed by that identity. The live MAC is verified at startup
 and on every telemetry poll. If DHCP changes an address, the worker stops and must be
@@ -956,8 +1060,8 @@ For example:
 
 ```json
 {
-  "device_id": "mac:1cdbd455a8dc",
-  "mac": "1C:DB:D4:55:A8:DC",
+  "device_id": "mac:00005e0053ab",
+  "mac": "00:00:5E:00:53:AB",
   "mode": "active",
   "policy_overrides": {
     "hypertune_cooling_profile": "garage-summer",
@@ -1330,6 +1434,18 @@ It aggregates repeated visits to a requested operating point, uses robust hash/e
 and efficiency statistics, and ignores one-off lucky profiles when repeatedly measured
 profiles are available. Its goal selector does not change the live maximum-then-
 efficiency state machine.
+
+Where regulator current is supported, Apply Best requires at least two separate,
+non-overlapping qualifying windows in the last 24 hours. A higher configured
+confirmation count wins. The MAC, firmware, cooling profile, fan policy, current
+limits and qualification criteria must match. Older CSV rows lacking this
+evidence remain available for analysis. Pending recovery, an active timing
+trial, cooldowns and learned floors can block a saved point. An increase is
+limited to one axis and no more than the current-dependent clock step or 5 mV.
+Use Active for a larger ramp. Two healthy readbacks must confirm the requested
+settings and sensor response before saving startup settings. A failed increase
+can be reversed only if it is still the current request. Readback verifies
+that reversal too.
 
 -----
 

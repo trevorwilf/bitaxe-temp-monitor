@@ -1,0 +1,69 @@
+#perf {
+    --pf-quiet: #a8b9cc;
+    --pf-edge: #34445b;
+    --pf-accent: #fbbf24;
+    --pf-green: #5eead4;
+    background: #172234;
+    color: #f3f4f6;
+    border: 1px solid var(--pf-edge);
+    border-radius: 12px;
+    margin-bottom: 18px;
+    padding: clamp(12px, 1.5vw, 22px);
+    font: 14px/1.47 system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+#perf *, #perf *::before, #perf *::after { box-sizing: border-box; }
+#perf [hidden], #perf[hidden] { display: none; }
+#perf h2, #perf h3, #perf p { margin: 0; }
+#perf h2 { font-size: 19px; font-weight: 650; }
+#perf h3 { font-weight: 650; font-size: 14px; margin-bottom: 8px; color: #dce6f5; }
+#perf p { color: var(--pf-quiet); }
+#perf .pf-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+#perf select { max-width: 100%; background: #111b2a; border: 1px solid #546782; padding: 7px; }
+#perf #pf-warnings { margin-top: 12px; border-left: 3px solid var(--pf-accent); padding: 8px 12px; background: #392f21; color: #ffe9aa; }
+#perf .pf-grid { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 10px; margin-top: 14px; }
+#pf-periods button, #perf figure { margin: 0; padding: 12px; text-align: left; border: 1px solid var(--pf-edge); border-radius: 8px; background: #101a2a; }
+#pf-periods button { cursor: pointer; color: inherit; font: inherit; }
+#pf-periods button:hover { border-color: #9caec8; }
+#pf-periods button[aria-pressed=true] { border-color: var(--pf-accent); background: #2b2b2a; }
+#pf-periods button[aria-pressed=true] span { color: var(--pf-accent); }
+#pf-periods button > * { display: block; }
+#pf-periods small, #pf-periods span, #perf .pf-note { font-size: 12px; color: var(--pf-quiet); }
+#pf-periods strong { font-size: clamp(17px, 1.55vw, 24px); letter-spacing: -.025em; font-weight: 630; }
+#perf .pf-note { margin-top: 10px; }
+#pf-summary { display: flex; gap: 6px 16px; flex-wrap: wrap; margin-top: 12px; font-size: 13px; }
+#pf-summary span { display: inline-block; }
+#pf-summary b { color: var(--pf-quiet); font-weight: 450; margin-right: 5px; }
+#perf figure { padding: 10px; min-width: 0; }
+#perf figcaption, #perf .pf-row { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
+#perf figcaption { font-size: 13px; flex-wrap: wrap; }
+#perf figcaption strong { font-weight: 650; }
+#perf svg { display: block; width: 100%; height: 106px; cursor: crosshair; }
+#perf .pf-ticks { display: flex; justify-content: space-between; font-size: 11px; color: var(--pf-quiet); }
+#perf .pf-columns { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 18px; padding: 16px 0 10px; }
+#perf article { min-width: 0; font-size: 13px; }
+#perf article strong { font-weight: 600; color: var(--pf-green); }
+#perf article p { margin-top: 6px; }
+#perf .pf-row { padding: 3px 0; align-items: center; }
+#perf .pf-row span:first-child { color: var(--pf-quiet); }
+#perf .pf-row span:last-child { text-align: right; }
+#perf .pf-bad { color: #fda4af !important; }
+#perf .pf-bar { flex: 1; background: #31425b; border-radius: 4px; height: 6px; overflow: hidden; }
+#perf .pf-bar i { display: block; height: 100%; background: var(--pf-green); }
+#perf .pf-bar i.pf-bad { background: #fb7185; }
+#perf details { border-top: 1px solid var(--pf-edge); padding-top: 10px; }
+#perf summary { cursor: pointer; color: #ffdc8b; width: fit-content; }
+#perf .pf-scroll { max-height: 220px; overflow: auto; padding-right: 4px; }
+#perf :focus-visible { outline: 2px solid #fcd34d; outline-offset: 2px; }
+@media(max-width: 1040px) {
+    #perf #pf-charts { grid-template-columns: repeat(2,minmax(0,1fr)); }
+    #perf .pf-columns { grid-template-columns: minmax(0,1fr); gap: 12px; }
+    #perf article + article { border-top: 1px solid var(--pf-edge); padding-top: 12px; }
+}
+@media(max-width: 680px) {
+    #perf .pf-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
+    #perf #pf-charts { grid-template-columns: minmax(0,1fr); }
+    #pf-periods button { padding: 8px; }
+    #perf #pf-summary { gap: 4px 10px; }
+}

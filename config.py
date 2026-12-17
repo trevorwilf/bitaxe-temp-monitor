@@ -1559,6 +1559,13 @@ def effective_config_for_miner(global_config: dict, miner: dict) -> dict:
     return effective
 
 
+def exploration_power_limit(miner):
+    """The hard trip always bounds exploration, including saved-profile selection."""
+    limits = [float(miner[k]) for k in ("max_watts", "hard_max_watts")
+              if miner.get(k) not in ("", None)]
+    return min(limits) if limits else None
+
+
 def validate_tuning_settings(miner):
     """Return normalized tuning bounds, raising ValueError when unsafe/invalid."""
     if not isinstance(miner, dict):
@@ -1626,6 +1633,7 @@ def validate_tuning_settings(miner):
             raise ValueError(f"{key} must be greater than zero.")
         normalized[key] = value
 
+    normalized["max_watts"] = exploration_power_limit(normalized)
     if normalized["min_freq"] > normalized["max_freq"]:
         raise ValueError("min_freq must not exceed max_freq.")
     if normalized["min_volt"] > normalized["max_volt"]:

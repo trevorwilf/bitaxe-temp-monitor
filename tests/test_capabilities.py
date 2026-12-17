@@ -8,12 +8,15 @@ from capabilities import (
     OutputCurrentPolicy,
     resolve_output_current_policy,
     assess_output_current,
+    verified_mining_pause,
+    bm1370_pll_clock,
+    clock_matches,
 )
 
 
 def gamma_info(**updates):
     result = {
-        "macAddr": "1C:DB:D4:55:A8:DC",
+        "macAddr": "00:00:5E:00:53:AB",
         "ASICModel": "BM1370",
         "boardVersion": "601",
         "version": "v2.14.2",
@@ -36,6 +39,28 @@ def gamma_info(**updates):
 
 
 class CapabilityRegistryTests(unittest.TestCase):
+    def test_emergency_pause_is_scoped_to_verified_build_and_board(self):
+        for firmware in ("v2.15.3", "v2.15.4"):
+            self.assertTrue(verified_mining_pause(gamma_info(version=firmware)))
+        for change in ({"version": "v2.16.0rc0"}, {"version": "v2.15.4-rc"},
+                       {"boardVersion": "603", "version": "v2.15.4"},
+                       {"version": "v2.15.4", "miningPaused": None}):
+            self.assertFalse(verified_mining_pause(gamma_info(**change)))
+
+    def test_bm1370_clock_mapping_confirms_physical_pll_steps(self):
+        for requested, reported in ((605, 606.25), (620, 618.75), (630, 631.25),
+                                    (645, 643.75), (655, 656.25), (705, 704.166687),
+                                    (895, 895), (1000, 1000)):
+            self.assertAlmostEqual(bm1370_pll_clock(requested), reported, places=3)
+            self.assertTrue(clock_matches(requested, reported, gamma601=True))
+        self.assertFalse(clock_matches(605, 606.25, gamma601=False))
+        self.assertFalse(clock_matches(605, 603.75, gamma601=True))
+        for requested in range(525, 1201, 5):
+            actual = bm1370_pll_clock(requested)
+            self.assertTrue(clock_matches(requested, actual, gamma601=True))
+            self.assertFalse(clock_matches(requested - 5, actual, gamma601=True))
+            self.assertFalse(clock_matches(requested + 5, actual, gamma601=True))
+
     def test_current_units_and_thresholds_are_board_specific(self):
         policy = resolve_output_current_policy(gamma_info())
         self.assertEqual(assess_output_current(gamma_info(current=23000), policy).current_a, 23.0)
@@ -46,7 +71,7 @@ class CapabilityRegistryTests(unittest.TestCase):
             self.assertIsNone(resolve_output_current_policy(gamma_info(**changes)))
 
     def test_current_missing_nonfinite_or_negative_fails_closed(self):
-        for value in (None, float("nan"), float("inf"), -1, True, "NaN"):
+        for value in (None, float("nan"), float("inf"), -1, 0, True, "NaN"):
             info = gamma_info(current=value)
             policy = resolve_output_current_policy(info)
             self.assertFalse(assess_output_current(info, policy).valid)

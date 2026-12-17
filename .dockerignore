@@ -2,6 +2,8 @@
 .github
 .claude
 .codex
+.portainer-token
+scripts
 .venv
 .vscode
 __pycache__

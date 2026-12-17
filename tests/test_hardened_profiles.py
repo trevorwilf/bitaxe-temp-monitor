@@ -104,7 +104,7 @@ class HardenedProfileRegistryTests(unittest.TestCase):
         )
         self.registry = HardenedProfileRegistry(
             self.path,
-            "mac:1cdbd455a8dc",
+            "mac:00005e0053ab",
             DEVICE_CONTEXT,
             "garage-summer",
             self.policy,
@@ -192,7 +192,7 @@ class HardenedProfileRegistryTests(unittest.TestCase):
         self.assertTrue(os.path.exists(self.path))
         with open(self.path, "r", encoding="utf-8") as handle:
             persisted = json.load(handle)
-        self.assertEqual(persisted["device_id"], "mac:1cdbd455a8dc")
+        self.assertEqual(persisted["device_id"], "mac:00005e0053ab")
 
     def test_optimizer_soak_and_restart_accreditation_are_distinct(self):
         qualified = self.soak_qualify()
@@ -338,7 +338,7 @@ class HardenedProfileRegistryTests(unittest.TestCase):
     def test_unverified_board_does_not_inherit_gamma_current_semantics(self):
         context = {**DEVICE_CONTEXT, "board_version": "602"}
         self.registry = HardenedProfileRegistry(
-            self.path, "mac:1cdbd455a8dc", context, "garage-summer", self.policy
+            self.path, "mac:00005e0053ab", context, "garage-summer", self.policy
         )
         result = self.record(now=1000.0, obs=observation(output_current=None, current_max=None))
         self.assertTrue(result["eligible"])
@@ -346,7 +346,7 @@ class HardenedProfileRegistryTests(unittest.TestCase):
     def test_stricter_current_policy_is_respected_and_gets_separate_context(self):
         original_context = self.registry.context_id
         self.registry = HardenedProfileRegistry(
-            self.path, "mac:1cdbd455a8dc", DEVICE_CONTEXT, "garage-summer", self.policy,
+            self.path, "mac:00005e0053ab", DEVICE_CONTEXT, "garage-summer", self.policy,
             output_current_policy=OutputCurrentPolicy(warning_a=23.0, hard_limit_a=24.0),
         )
         self.assertNotEqual(self.registry.context_id, original_context)
@@ -380,7 +380,7 @@ class HardenedProfileRegistryTests(unittest.TestCase):
         with open(self.path, "w", encoding="utf-8") as handle:
             json.dump(persisted, handle)
         reloaded = HardenedProfileRegistry(
-            self.path, "mac:1cdbd455a8dc", DEVICE_CONTEXT, "garage-summer", self.policy
+            self.path, "mac:00005e0053ab", DEVICE_CONTEXT, "garage-summer", self.policy
         )
         self.assertIn(legacy_id, reloaded.data["contexts"])
         self.assertEqual(reloaded.status(now=1200.0)["profile_count"], 0)
@@ -484,7 +484,7 @@ class HardenedProfileRegistryTests(unittest.TestCase):
         changed_context["fingerprint"] = "firmware-context-b"
         other = HardenedProfileRegistry(
             self.path,
-            "mac:1cdbd455a8dc",
+            "mac:00005e0053ab",
             changed_context,
             "garage-summer",
             self.policy,
@@ -495,7 +495,7 @@ class HardenedProfileRegistryTests(unittest.TestCase):
 
         changed_cooling = HardenedProfileRegistry(
             self.path,
-            "mac:1cdbd455a8dc",
+            "mac:00005e0053ab",
             DEVICE_CONTEXT,
             "replacement-heatsink",
             self.policy,
@@ -505,7 +505,7 @@ class HardenedProfileRegistryTests(unittest.TestCase):
 
         original = HardenedProfileRegistry(
             self.path,
-            "mac:1cdbd455a8dc",
+            "mac:00005e0053ab",
             DEVICE_CONTEXT,
             "garage-summer",
             self.policy,

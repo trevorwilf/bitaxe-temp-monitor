@@ -1835,6 +1835,26 @@ class RecoveryOrchestrationTests(unittest.TestCase):
 
     @mock.patch("autotune.restart_bitaxe")
     @mock.patch("autotune.apply_system_settings")
+    @mock.patch("autotune.get_system_info")
+    def test_new_hard_fault_during_verification_prevents_another_restart(self, get, apply_settings, restart):
+        get.return_value = healthy_info(vrTemp=95)
+        restart.return_value = "restart acknowledged"
+        apply_settings.return_value = (True, "safe acknowledged")
+        fault = CrashSignal("unsafe_recovery", "Regulator still hot", restart_recommended=False, manual_hold=True)
+        recovered, _, reason = autotune._perform_crash_recovery(
+            "192.0.2.10", self.tracker, CrashSignal("zero_hash", "stopped"),
+            healthy_info(hashRate=0), 900, 1250, 1070, lambda *_: None, threading.Event(),
+            poll_check=lambda sample: fault if sample["vrTemp"] >= 89 else None,
+        )
+        self.assertFalse(recovered)
+        self.assertEqual(reason, fault.message)
+        self.assertTrue(self.tracker.hold)
+        self.assertFalse(self.tracker.startup_release_allowed)
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(restart.call_count, 1)
+
+    @mock.patch("autotune.restart_bitaxe")
+    @mock.patch("autotune.apply_system_settings")
     def test_manual_hold_derates_without_restart(self, apply_settings, restart):
         apply_settings.return_value = (True, "safe applied")
         recovered, _, _ = autotune._perform_crash_recovery(

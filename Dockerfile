@@ -15,8 +15,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # dependencies cannot accidentally become part of the image.
 COPY autotune.py capabilities.py config.py environment.py hardened_profiles.py ./
 COPY headless.py hypertune.py notifications.py recovery.py run_logging.py ./
-COPY timing_margin.py cpu_voltage_scaling_safeguards.csv ./
+COPY timing_margin.py safety_governor.py performance.py cpu_voltage_scaling_safeguards.csv ./
 COPY templates ./templates
+COPY static ./static
 
 EXPOSE 5050
 VOLUME ["/data"]

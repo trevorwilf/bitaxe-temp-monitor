@@ -815,6 +815,7 @@ class VoltageAndEfficiencyTests(unittest.TestCase):
         upper = tune.observe(observation(champion, 2000, **kwargs), can_optimize=True).point
         tune.observe(observation(upper, 2040, **kwargs), can_optimize=True)
         rejected = tune.observe(observation(champion, 2060, **kwargs), can_optimize=True)
+        self.assertNotEqual(rejected.point, upper)
         self.assertNotEqual(tune.champion, upper)
         self.assertGreaterEqual(tune.last_comparison["noise_requirement_ghs"], 60.0)
 

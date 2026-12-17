@@ -5,6 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Bitaxe Multi Autotuner</title>
     <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="/static/performance.css">
+    <script defer src="/static/performance.js"></script>
     <style>
         body { font-family: 'Inter', sans-serif; background-color: #111827; color: #f3f4f6; }
         .modal { display: none; position: fixed; z-index: 100; left: 0; top: 0; width: 100%; height: 100%; overflow: auto; background-color: rgba(0,0,0,0.6); }
@@ -82,6 +84,41 @@
         <button id="start-autotuner-btn" onclick="startAutotuning()" class="btn bg-green-500 hover:bg-green-600">Start Autotuner</button>
         <button id="stop-autotuner-btn" onclick="stopAutotuning()" class="btn bg-red-500 hover:bg-red-600">Stop Autotuner</button>
     </div>
+
+    <section id="perf" hidden aria-label="Sustained mining performance">
+        <header class="pf-head">
+            <div>
+                <h2>Sustained performance</h2>
+                <p id="pf-subtitle">Waiting for the first sample</p>
+            </div>
+            <select id="pf-miner" aria-label="Performance history for miner"></select>
+        </header>
+        <div id="pf-warnings" role="status" hidden></div>
+        <div class="pf-grid" id="pf-periods" role="group" aria-label="Chart time range">
+            <button type="button" data-period="1h"><span>1 hour</span><strong>—</strong><small></small></button>
+            <button type="button" data-period="6h"><span>6 hours</span><strong>—</strong><small></small></button>
+            <button type="button" data-period="24h"><span>24 hours</span><strong>—</strong><small></small></button>
+            <button type="button" data-period="7d"><span>7 days</span><strong>—</strong><small></small></button>
+        </div>
+        <div id="pf-summary"></div>
+        <div class="pf-grid" id="pf-charts"></div>
+        <div id="pf-inspect" class="pf-note" aria-live="polite"></div>
+        <div class="pf-columns">
+            <article><h3>Controller</h3><div id="pf-controller"></div></article>
+            <article><h3>ASIC domains</h3><div id="pf-domains"></div></article>
+            <article><h3>Power and cooling</h3><div id="pf-cooling"></div></article>
+        </div>
+        <details>
+            <summary>Verified points and recent events</summary>
+            <div class="pf-columns">
+                <article><h3>Best by ASIC temperature</h3><div id="pf-bands"></div></article>
+                <article><h3>Recent comparable settings</h3><div id="pf-curve"></div></article>
+                <article><h3>Controller events</h3><div id="pf-events"></div></article>
+            </div>
+            <p class="pf-note">A verified record needs at least three consecutive healthy windows. Comparable settings use the last 24 hours. Neither list authorizes a settings change.</p>
+        </details>
+        <p class="pf-note">Wall-clock rates include stops. Missing intervals contribute zero and reduce coverage. Useful rate discounts rejected shares and known pool outages. Pool work is an estimate based on accepted shares at unchanged reported difficulty. Recovery and restart times can overlap.</p>
+    </section>
 
     <!-- Live Optimizer State -->
     <div class="overflow-x-auto shadow-md rounded-lg mb-4">
@@ -402,6 +439,13 @@
                 const logger = state.logger || {};
                 const recovery = state.recovery || {};
                 const timing = state.timing_margin || {};
+                const guard = state.load_guard || {};
+                const rollback = timing.pending_rollback;
+                const protection = rollback
+                    ? `Verifying reduction to ≤${rollback.frequency_mhz} MHz / ≤${rollback.voltage_mv} mV`
+                    : guard.reason
+                    ? `Holding after ${guard.reason} (${guard.clear_windows}/2 clear windows)`
+                    : '';
                 const hardening = state.hardened_profiles || {};
                 const weather = state.weather || {};
                 const capabilityAssessment = state.capability || {};
@@ -419,7 +463,7 @@
                     ? `hardening maximum at ${champion.frequency_mhz ?? '-'} MHz / ${champion.voltage_mv ?? '-'} mV`
                     : frontier.point
                     ? `reachable frontier ${frontier.point.frequency_mhz ?? '-'} MHz / ${frontier.point.voltage_mv ?? '-'} mV`
-                    : `${state.search_step_mhz ?? '-'} MHz step`;
+                    : `${state.effective_search_step_mhz ?? state.search_step_mhz ?? '-'} MHz step`;
                 const recoveryText = recovery.policy_mode
                     ? `${recovery.policy_mode} / ${recovery.state || '-'} / cap ${recovery.runtime_max_frequency_mhz ?? '-'} MHz / ${(recovery.constraints || []).length} constraint(s)`
                     : '-';
@@ -458,13 +502,14 @@
                     timingText,
                     state.environment_bucket || '-',
                     hardenedText,
-                    recoveryText,
+                    recoveryText + (guard.peak_a == null ? '' :
+                        ` / last window peak ${Number(guard.peak_a).toFixed(2)} A (warn ${guard.warning_a} A, hard ${guard.hard_limit_a} A)`),
                     weatherText,
-                    (timing.last_reason && timing.phase && timing.phase !== 'idle')
+                    protection || ((timing.last_reason && timing.phase && timing.phase !== 'idle')
                         ? timing.last_reason
                         : state.persistence_warning
                         ? `${state.last_reason || '-'}; history warning: ${state.persistence_warning}`
-                        : (state.last_reason || '-'),
+                        : (state.last_reason || '-')),
                 ];
                 values.forEach((value, index) => {
                     const cell = document.createElement('td');
@@ -1099,6 +1144,7 @@
                 apiCall('/api/autotune/status').catch(() => ({ active: false, miners: {} })),
             ]);
             renderHypertuneStatus(hypertuneStatus);
+            window.BitaxePerformance?.update(miners, hypertuneStatus.miners || {});
             const tableBody = document.getElementById('miners-table').getElementsByTagName('tbody')[0];
             const existingRows = new Map([...tableBody.querySelectorAll('tr')].map(tr => [tr.dataset.id, tr]));
 
@@ -2101,7 +2147,7 @@
                     <td class="p-2"><input type="number" id="at-max_volt-${i}" value="${escapeHtml(miner.max_volt ?? '')}" class="w-20"></td>
                     <td class="p-2"><input type="number" id="at-start_volt-${i}" value="${escapeHtml(miner.start_volt ?? '')}" class="w-20"></td>
                     <td class="p-2"><input type="number" id="at-max_temp-${i}" value="${escapeHtml(miner.max_temp ?? '')}" class="w-20"></td>
-                    <td class="p-2"><input type="number" id="at-max_watts-${i}" value="${escapeHtml(miner.max_watts ?? '')}" class="w-20"></td>
+                    <td class="p-2"><input type="number" step="0.1" id="at-max_watts-${i}" value="${escapeHtml(miner.max_watts ?? '')}" class="w-20"></td>
                     <td class="p-2"><input type="number" step="0.1" id="at-hard_max_watts-${i}" value="${escapeHtml(miner.hard_max_watts ?? '')}" class="w-20" placeholder="= Max W"></td>
                     <td class="p-2"><input type="number" id="at-max_vr_temp-${i}" value="${escapeHtml(miner.max_vr_temp ?? '')}" class="w-20"></td>
                     <td class="p-2"><input type="number" step="0.01" id="at-max_error_pct-${i}" value="${escapeHtml(miner.max_error_pct ?? '')}" class="w-20" placeholder="1.25"></td>
@@ -2187,7 +2233,7 @@
                 miner.max_volt = parseInt(document.getElementById(`at-max_volt-${i}`).value) || null;
                 miner.start_volt = parseInt(document.getElementById(`at-start_volt-${i}`).value) || null;
                 miner.max_temp = parseInt(document.getElementById(`at-max_temp-${i}`).value) || null;
-                miner.max_watts = parseInt(document.getElementById(`at-max_watts-${i}`).value) || null;
+                miner.max_watts = parseFloat(document.getElementById(`at-max_watts-${i}`).value) || null;
                 miner.hard_max_watts = parseFloat(document.getElementById(`at-hard_max_watts-${i}`).value) || null;
                 miner.max_vr_temp = parseInt(document.getElementById(`at-max_vr_temp-${i}`).value) || null;
                 miner.recovery_freq = parseInt(document.getElementById(`at-recovery_freq-${i}`).value) || null;

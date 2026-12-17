@@ -21,7 +21,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Dict, Optional
 
+from capabilities import clock_matches
 from hypertune import OperatingPoint, TuningObservation
+from safety_governor import CurrentForecast
 
 
 class TimingMarginPhase(str, Enum):
@@ -366,6 +368,7 @@ class TimingMarginController:
         self.store_path = store_path
         self.device_context = dict(device_context or {})
         self.output_current_policy = output_current_policy
+        self.current_forecast = CurrentForecast()
         self.phase = TimingMarginPhase.IDLE
         self.records: Dict[str, dict] = {}
         self.learned_floors: Dict[str, dict] = {}
@@ -376,6 +379,8 @@ class TimingMarginController:
         self.last_healthy: Optional[dict] = None
         self.context_history: list = []
         self.episode_cooldowns: Dict[str, dict] = {}
+        self.pending_rollback: Optional[OperatingPoint] = None
+        self.rollback_reference = None
         self._healthy_streak: Optional[dict] = None
         self._window_seconds = 180.0
         self.last_reason = "waiting for timing-margin evidence"
@@ -702,6 +707,11 @@ class TimingMarginController:
                 current.valid and not current.pressure and not current.hard_fault,
                 "regulator output current requires valid telemetry below its warning limit",
             )
+            if candidate_voltage > observation.point.voltage_mv:
+                estimate = self.current_forecast.for_window(
+                    observation, observation.point.frequency_mhz, candidate_voltage)
+                gate("projected_current", estimate is not None and estimate < self.output_current_policy.warning_a,
+                     "predicted regulator current must remain below the exploration limit")
         gate(
             "input_voltage_reserve",
             input_mv is not None and input_mv >= self.policy.min_input_voltage_mv,
@@ -813,20 +823,14 @@ class TimingMarginController:
     def _environment_changed(
         self, rejected: dict, observation: TuningObservation
     ) -> bool:
-        threshold = self.policy.environment_retry_delta_c
-        for key, current in (
-            ("outdoor_temperature_c", observation.outdoor_temperature_c),
-            ("asic_temp_c", observation.asic_temp_c),
-        ):
-            prior = self._finite(rejected.get(key))
-            current_value = self._finite(current)
-            if (
-                prior is not None
-                and current_value is not None
-                and abs(current_value - prior) >= threshold
-            ):
-                return True
-        return False
+        # A modeled weather swing or a warmer board cannot clear a failure.
+        threshold = max(1, self.policy.environment_retry_delta_c)
+        for key, current in (("asic_temp_c", observation.asic_temp_c),
+                             ("vr_temp_c", observation.vr_temp_c)):
+            prior, value = self._finite(rejected.get(key)), self._finite(current)
+            if prior is None or value is None or value > prior - threshold:
+                return False
+        return True
 
     def _pair_rejected(
         self, point: OperatingPoint, observation: TuningObservation, now: float
@@ -865,7 +869,7 @@ class TimingMarginController:
                 self.policy.retry_cooldown_seconds
                 * (
                     self.policy.retry_backoff_multiplier
-                    ** max(0, failures - 1)
+                    ** min(10, max(0, failures - 1))
                 ),
             ),
             self.policy.retry_max_cooldown_seconds,
@@ -879,6 +883,7 @@ class TimingMarginController:
             "cooldown_seconds": cooldown_seconds,
             "cooldown_until_epoch": now + cooldown_seconds,
             "asic_temp_c": self._round(observation.asic_temp_c, 3),
+            "vr_temp_c": self._round(observation.vr_temp_c, 3),
             "outdoor_temperature_c": self._round(
                 observation.outdoor_temperature_c, 3
             ),
@@ -914,6 +919,7 @@ class TimingMarginController:
             "reason": str(reason),
             "locked_at_epoch": now,
             "asic_temp_c": self._round(observation.asic_temp_c, 3),
+            "vr_temp_c": self._round(observation.vr_temp_c, 3),
             "outdoor_temperature_c": self._round(
                 observation.outdoor_temperature_c, 3
             ),
@@ -1056,21 +1062,26 @@ class TimingMarginController:
     def requested_window_seconds(self, default_seconds: int = 180) -> int:
         """Ask the worker for short diagnostics, never short qualifications."""
         trial = self.active_trial or {}
-        if trial.get("stage") == "deferred_start" or (
-            trial.get("kind") == "domain_recovery"
-            and trial.get("stage") not in ("qualifying", "recovery_verify")
-        ):
+        if self.requested_window_kind(default_seconds) == "diagnostic":
             return max(60, min(90, self.policy.diagnostic_window_seconds))
-        if trial.get("kind") == "domain_recovery":
+        if trial:
             return max(180, self.policy.qualification_window_seconds)
         return max(1, int(default_seconds))
 
     def requested_window_kind(self, default_seconds: int = 180) -> str:
         trial = self.active_trial or {}
-        return "diagnostic" if (trial.get("stage") == "deferred_start" or (
-            trial.get("kind") == "domain_recovery"
-            and trial.get("stage") not in ("qualifying", "recovery_verify")
-        )) else "qualification"
+        stage = trial.get("stage")
+        if stage == "deferred_start":
+            return "diagnostic"
+        if trial.get("kind") == "domain_recovery":
+            return "qualification" if stage in ("qualifying", "recovery_verify") else "diagnostic"
+        if stage in ("candidate", "restore_candidate") and (
+                trial.get("settling_windows_remaining", 0)
+                or (self.policy.settling_windows and not trial.get("thermal_history"))):
+            # Two short settling reads and one regression seed fit the
+            # full-length confirmations, A-B-A and restore inside 20 minutes.
+            return "diagnostic"
+        return "qualification"
 
     def poll_deadline(
         self, *, now: Optional[float] = None, point: Optional[OperatingPoint] = None,
@@ -1098,20 +1109,55 @@ class TimingMarginController:
         origin = OperatingPoint(int(origin_data["frequency_mhz"]), int(origin_data["voltage_mv"]))
         fallback = OperatingPoint(min(live.frequency_mhz, max(self.min_frequency, live.frequency_mhz - self.frequency_step_mhz)),
                                   min(live.voltage_mv, origin.voltage_mv))
-        for blocked in (origin, live):
-            self.episode_cooldowns[self._point_key(blocked)] = {
+        for blocked in dict.fromkeys((origin, live)):
+            key = self._point_key(blocked)
+            attempts = int(self.episode_cooldowns.get(key, {}).get("expirations", 0)) + 1
+            cooldown = min(21600, 300 * 4 ** min(4, attempts - 1))
+            self.episode_cooldowns[key] = {
                 "point": blocked.as_dict(), "reason": "bounded diagnostic episode expired",
                 "result": "episode_exhausted", "failures": 0,
-                "cooldown_until_epoch": now + 300,
+                "cooldown_until_epoch": now + cooldown, "expirations": attempts,
+                "expires_at_epoch": now + 86400,
             }
         self.active_trial = None
+        # Commit the intent with the expired episode, before any HTTP request.
+        # A timeout can mean either a lost request or a lost acknowledgement.
+        self.pending_rollback = fallback
         self.derating = {"reason": "bounded diagnostic episode expired",
                          "origin_point": origin.as_dict(), "origin_voltage_mv": fallback.voltage_mv,
                          "started_at_epoch": now}
         self.phase = TimingMarginPhase.DERATE
         return self._decision(True, "rollback_derate", fallback,
-                              "Bounded timing episode reached its wall-clock deadline; lower load and defer renewed diagnosis for five minutes without learning a hardware fault.",
+                              "Bounded timing episode expired. Lower load and defer renewed diagnosis without learning a hardware fault.",
                               trial_id=trial.get("trial_id"), budget_expired=True)
+
+    def confirm_rollback(self, point: OperatingPoint) -> None:
+        target = self.pending_rollback
+        if (target is None or point.frequency_mhz > target.frequency_mhz
+                or point.voltage_mv > target.voltage_mv):
+            raise ValueError("rollback readback exceeds the pending target")
+        self.pending_rollback = None
+        self.rollback_reference = None
+        self.note_timing_action_applied(point)
+
+    def require_reduction(self, point: OperatingPoint, *, reference=None) -> None:
+        """A stronger protection action may tighten, never relax, a pending rollback."""
+        prior = self.pending_rollback
+        if prior:
+            point = OperatingPoint(min(point.frequency_mhz, prior.frequency_mhz),
+                                   min(point.voltage_mv, prior.voltage_mv))
+        self.pending_rollback = point
+        if reference and (not self.rollback_reference or point != prior):
+            self.rollback_reference = self._readback_reference(reference)
+        self._persist()
+
+    def _readback_reference(self, source):
+        """Never persist a raw firmware payload or any credentials."""
+        if not isinstance(source, dict):
+            return None
+        values = {k: self._finite(source.get(k)) for k in
+                  ("frequency", "actualFrequency", "coreVoltage", "coreVoltageActual")}
+        return values if all(x is not None and x > 0 for x in values.values()) else None
 
     def _hard_fault_reason(self, observation: TuningObservation) -> Optional[str]:
         """Independent containment; a timing symptom is not a power fault."""
@@ -1138,6 +1184,21 @@ class TimingMarginController:
             if current.hard_fault:
                 return "regulator output current reached the containment limit"
         return None
+
+    def interrupt_trial(self, reason, point, *, now, reference=None):
+        """An interrupted voltage experiment must shed load on reconnection."""
+        if not self.active_trial:
+            return None
+        origin = self.active_trial.get("origin") or {}
+        fallback = OperatingPoint(
+            min(point.frequency_mhz, max(self.min_frequency, point.frequency_mhz - self.frequency_step_mhz)),
+            min(point.voltage_mv, int(origin.get("voltage_mv") or point.voltage_mv)),
+        )
+        # Persist the intent before discarding the trial. A worker restart
+        # during an outage must still reconcile this reduction first.
+        self.require_reduction(fallback, reference=reference)
+        self.abort_for_safety(reason, now=now)
+        return self.pending_rollback
 
     def abort_for_safety(
         self, reason: str, observation: Optional[TuningObservation] = None,
@@ -1187,7 +1248,7 @@ class TimingMarginController:
             and observation.fault_active is not True
             and actual is not None and actual > 100
             and frequency is not None
-            and abs(frequency - observation.point.frequency_mhz) <= 1.0
+            and clock_matches(observation.point.frequency_mhz, frequency, gamma601=self.output_current_policy is not None)
             and self._finite(observation.median_hashrate_ghs) is not None
             and observation.median_hashrate_ghs > 0
             and domains and len(domains) == expected_domains
@@ -1201,21 +1262,26 @@ class TimingMarginController:
             and error is not None and error <= self.max_error_pct
         )
 
-    def _inconclusive_telemetry(self, observation: TuningObservation) -> bool:
-        required = [observation.actual_voltage_mv, observation.actual_frequency_mhz,
-                    observation.median_hashrate_ghs, observation.error_pct,
-                    observation.power_w, observation.asic_temp_c,
-                    observation.asic_temp_slope_c_per_min, observation.min_input_voltage_mv]
+    def _telemetry_problem(self, observation: TuningObservation) -> str:
+        required = ["actual_voltage_mv", "actual_frequency_mhz", "median_hashrate_ghs", "error_pct",
+                    "power_w", "asic_temp_c", "asic_temp_slope_c_per_min", "min_input_voltage_mv"]
         if self.max_vr_temperature_c is not None:
-            required.extend([observation.vr_temp_c, observation.vr_temp_slope_c_per_min])
-        if not observation.valid or any(self._finite(value) is None for value in required):
-            return True
-        if abs(observation.actual_frequency_mhz - observation.point.frequency_mhz) > 1.0:
-            return True
+            required.extend(["vr_temp_c", "vr_temp_slope_c_per_min"])
+        missing = [key for key in required if self._finite(getattr(observation, key)) is None]
+        if missing:
+            return "Missing or invalid " + ", ".join(missing) + "."
+        if not observation.valid:
+            return "The telemetry window is incomplete."
+        if not clock_matches(observation.point.frequency_mhz, observation.actual_frequency_mhz,
+                             gamma601=self.output_current_policy is not None):
+            return (f"Reported clock {observation.actual_frequency_mhz:g} MHz does not match "
+                    f"the {observation.point.frequency_mhz:g} MHz request.")
+        if self.output_current_policy and abs(observation.actual_voltage_mv - observation.point.voltage_mv) > 30:
+            return "Measured VCORE differs from the requested voltage by more than 30 mV."
         if self.output_current_policy is not None and not self.output_current_policy.assess_amps(
             getattr(observation, "output_current_max_a", None)
         ).valid:
-            return True
+            return "Peak regulator output current is unavailable."
         if (self.active_trial or {}).get("kind") == "domain_recovery":
             domains = observation.domain_hashrates_ghs
             near_zero = observation.domain_near_zero_ratios
@@ -1227,8 +1293,11 @@ class TimingMarginController:
                     or any(self._finite(value) is None for value in (*domains, *near_zero))
                     or self._domain_ratio(observation) is None
                     or self._finite(observation.expected_yield_ratio) is None):
-                return True
-        return False
+                return "The domain recovery window lacks complete per-domain or yield measurements."
+        return ""
+
+    def _inconclusive_telemetry(self, observation: TuningObservation) -> bool:
+        return bool(self._telemetry_problem(observation))
 
     def _remember_healthy(self, observation: TuningObservation, signals: dict, now: float) -> None:
         if (self._window_seconds < 60
@@ -1743,8 +1812,8 @@ class TimingMarginController:
         if prior is not None and now - prior + 0.001 < self._window_seconds:
             return self._decision(True, "inconclusive", None, "Overlapping timing windows cannot qualify independent recovery evidence.")
         trial["last_observation_epoch"] = now
-        if self._inconclusive_telemetry(observation):
-            return self._decision(True, "inconclusive", None, "Invalid telemetry cannot advance or qualify a timing diagnostic.")
+        if problem := self._telemetry_problem(observation):
+            return self._decision(True, "inconclusive", None, f"Timing diagnostic on hold. {problem}")
         if trial.get("stage") == "deferred_start":
             if self._fully_healthy(signals):
                 self.active_trial = None
@@ -1766,7 +1835,11 @@ class TimingMarginController:
             int(candidate_data.get("voltage_mv", target.voltage_mv)),
         )
 
+        full_window = (observation.window_kind == "qualification"
+                       and self._window_seconds >= max(180, self.policy.qualification_window_seconds))
         if stage == "return_baseline":
+            if not full_window:
+                return self._decision(True, "hold", None, "Waiting for a full A-B-A return window.")
             safety = self.voltage_safety(
                 observation,
                 origin.voltage_mv,
@@ -1915,6 +1988,8 @@ class TimingMarginController:
                 voltage_safety=safety,
             )
 
+        if not full_window:
+            return self._decision(True, "hold", None, "Settling reads cannot confirm a timing floor.")
         baseline_actual = self._finite(
             (trial.get("baseline") or {}).get("actual_voltage_mv")
         )
@@ -1960,6 +2035,7 @@ class TimingMarginController:
 
         if successful and actual_applied:
             trial["confirmations"] = int(trial.get("confirmations", 0)) + 1
+            trial["healthy_seconds"] = float(trial.get("healthy_seconds", 0)) + self._window_seconds
             required_confirmations = int(
                 trial.get(
                     "required_confirmations",
@@ -2067,6 +2143,7 @@ class TimingMarginController:
             trial["stage"] = "candidate"
             trial["boost_mv"] = next_voltage - origin_voltage
             trial["confirmations"] = 0
+            trial["healthy_seconds"] = 0
             trial["settling_windows_remaining"] = (
                 self.policy.settling_windows
             )
@@ -2213,9 +2290,8 @@ class TimingMarginController:
             return self.abort_for_safety(hard_fault, observation, now=now)
         if self.active_trial is not None:
             return self._observe_trial(observation, signals, now)
-        if self._inconclusive_telemetry(observation):
-            return self._decision(True, "inconclusive", None,
-                                  "Invalid telemetry cannot start a timing diagnosis.")
+        if problem := self._telemetry_problem(observation):
+            return self._decision(True, "inconclusive", None, f"Timing diagnostic on hold. {problem}")
         self._remember_healthy(observation, signals, now)
         if self.derating is not None:
             return self._next_derate(observation, signals, now)
@@ -2265,6 +2341,56 @@ class TimingMarginController:
                 floor = max(floor, voltage)
         return min(self.max_voltage, floor)
 
+    @classmethod
+    def saved_point_allowed(cls, state: dict, point: OperatingPoint, now: float) -> bool:
+        """Check a manual request without loading or rewriting the live worker's state."""
+        key = cls._point_key(point)
+        for name in ("episode_cooldowns", "rejected_pairs", "learned_floors"):
+            table = state.get(name, {})
+            if not isinstance(table, dict):
+                return False
+            if name != "learned_floors":
+                if key in table:
+                    item = table[key]
+                    if not isinstance(item, dict):
+                        return False
+                    until = cls._finite(item.get("cooldown_until_epoch"))
+                    if until is None or until > now:
+                        return False
+                continue
+            for item in table.values():
+                if not isinstance(item, dict):
+                    return False
+                expiry = cls._finite(item.get("expires_at_epoch"))
+                frequency = cls._finite(item.get("frequency_mhz"))
+                voltage = cls._finite(item.get("voltage_mv"))
+                if None in (expiry, frequency, voltage):
+                    return False
+                if expiry > now and frequency <= point.frequency_mhz and voltage > point.voltage_mv:
+                    return False
+        return True
+
+    def resume_allowed(self, point: OperatingPoint, now: float) -> bool:
+        """Never skip a cooldown based on weather when resuming a worker."""
+        if point.voltage_mv < self.minimum_voltage_for_frequency(point.frequency_mhz, now):
+            return False
+        key = self._point_key(point)
+        return all((self._finite((table.get(key) or {}).get("cooldown_until_epoch")) or 0) <= now
+                   for table in (self.episode_cooldowns, self.rejected_pairs))
+
+    def bridge_clear(self, point: OperatingPoint, distance: int, now: float) -> bool:
+        """A distant failed pair should not slow every recovery step below it."""
+        for table in (self.episode_cooldowns, self.rejected_pairs):
+            for item in table.values():
+                target = item.get("point") or {}
+                frequency = self._finite(target.get("frequency_mhz"))
+                if (frequency is None or
+                        (point.frequency_mhz <= frequency <= point.frequency_mhz + distance
+                         and (self._finite(item.get("cooldown_until_epoch")) or 0) > now)):
+                    return False
+        return not any(point.frequency_mhz < f <= point.frequency_mhz + distance and v > point.voltage_mv
+                       for f, v in self.learned_floor_entries())
+
     def review_candidate(
         self,
         observation: TuningObservation,
@@ -2276,14 +2402,15 @@ class TimingMarginController:
         now = time.time() if now is None else float(now)
         floor = self.minimum_voltage_for_frequency(candidate.frequency_mhz, now)
         if candidate.voltage_mv < floor:
+            if observation.point.voltage_mv >= floor:
+                return {"allowed": False, "redirected": False, "point": observation.point,
+                        "reason": f"Undervolt would cross the learned {floor}mV timing floor."}
             cooling_pressure = self._cooling_pressure(observation)
-            prepared_voltage = floor
-            if cooling_pressure["active"]:
-                prepared_voltage = min(
-                    floor,
-                    observation.point.voltage_mv
-                    + int(cooling_pressure["voltage_step_mv"]),
-                )
+            # A learned floor is a destination, not permission to jump VCORE
+            # multiple rungs when the external fan has no duty telemetry.
+            prepared_voltage = min(
+                floor, observation.point.voltage_mv + int(cooling_pressure["voltage_step_mv"])
+            )
             safety = self.voltage_safety(observation, prepared_voltage)
             if safety["eligible"]:
                 # Prepare voltage at the current frequency first so only one
@@ -2401,6 +2528,7 @@ class TimingMarginController:
             "last_healthy": self.last_healthy,
             "context_history": list(self.context_history),
             "episode_cooldowns": list(self.episode_cooldowns.values()),
+            "pending_rollback": self.pending_rollback.as_dict() if self.pending_rollback else None,
             "derating": dict(self.derating) if self.derating else None,
             "bridge_frontier": (
                 dict(self.bridge_frontier)
@@ -2430,7 +2558,7 @@ class TimingMarginController:
     def _prune(self, now: float) -> None:
         self.episode_cooldowns = {
             key: item for key, item in self.episode_cooldowns.items()
-            if (self._finite(item.get("cooldown_until_epoch")) or 0) > now
+            if (self._finite(item.get("expires_at_epoch") or item.get("cooldown_until_epoch")) or 0) > now
         }
         self.records = {
             key: item
@@ -2467,6 +2595,8 @@ class TimingMarginController:
             "last_healthy": self.last_healthy,
             "context_history": list(self.context_history),
             "episode_cooldowns": self.episode_cooldowns,
+            "pending_rollback": self.pending_rollback.as_dict() if self.pending_rollback else None,
+            "rollback_reference": self.rollback_reference,
             "derating": self.derating,
             "phase": self.phase.value,
             "trial_sequence": self.trial_sequence,
@@ -2576,6 +2706,16 @@ class TimingMarginController:
                 self.learned_floors = {}
             self.rejected_pairs = dict(payload.get("rejected_pairs") or {})
             self.episode_cooldowns = dict(payload.get("episode_cooldowns") or {})
+            pending = payload.get("pending_rollback")
+            if isinstance(pending, dict):
+                frequency = int(pending.get("frequency_mhz") or 0)
+                voltage = int(pending.get("voltage_mv") or 0)
+                if frequency > 0 and voltage > 0:
+                    self.rollback_reference = self._readback_reference(payload.get("rollback_reference"))
+                    self.pending_rollback = OperatingPoint(
+                        max(self.min_frequency, min(frequency, self.max_frequency)),
+                        max(self.min_voltage, min(voltage, self.max_voltage)),
+                    )
             loaded_frontier = payload.get("bridge_frontier")
             self.bridge_frontier = (
                 dict(loaded_frontier)

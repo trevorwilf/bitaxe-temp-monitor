@@ -79,23 +79,23 @@ class HostValidationTests(unittest.TestCase):
 
     def test_mac_normalization_rejects_extra_or_mixed_syntax(self):
         self.assertEqual(
-            config._normalize_mac("1c-db-d4-55-a8-dc"),
-            "1C:DB:D4:55:A8:DC",
+            config._normalize_mac("00-00-5e-00-53-ab"),
+            "00:00:5E:00:53:AB",
         )
-        self.assertEqual(config._normalize_mac("xx1cdbd455a8dc"), "")
-        self.assertEqual(config._normalize_mac("1c-db:d4-55-a8-dc"), "")
+        self.assertEqual(config._normalize_mac("xx00005e0053ab"), "")
+        self.assertEqual(config._normalize_mac("00-00:5e-00-53-ab"), "")
 
     def test_canonical_identity_round_trips_without_nickname_or_ip(self):
-        expected = "mac:1cdbd455a8dc"
+        expected = "mac:00005e0053ab"
         self.assertEqual(
-            config.canonical_device_id("1C:DB:D4:55:A8:DC"),
+            config.canonical_device_id("00:00:5E:00:53:AB"),
             expected,
         )
         self.assertEqual(
             config.normalize_device_mac_reference(expected),
-            "1C:DB:D4:55:A8:DC",
+            "00:00:5E:00:53:AB",
         )
-        self.assertEqual(config.device_identity_slug("1cdbd455a8dc"), "1C-DB-D4-55-A8-DC")
+        self.assertEqual(config.device_identity_slug("00005e0053ab"), "00-00-5E-00-53-AB")
 
 
 class BitcoinAddressValidationTests(unittest.TestCase):
@@ -221,7 +221,7 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
     @mock.patch("config.requests.get")
     def test_scan_persists_new_ip_for_known_miner(self, request_get):
         miner = config._new_miner(
-            "Gamma", "192.168.1.10", "Office", "1C:DB:D4:55:A8:DC"
+            "Gamma", "192.168.1.10", "Office", "00:00:5E:00:53:AB"
         )
         current = config.get_default_config()
         current["miners"] = [miner]
@@ -229,7 +229,7 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
 
         response = mock.Mock(status_code=200)
         response.json.return_value = {
-            "macAddr": "1C:DB:D4:55:A8:DC",
+            "macAddr": "00:00:5E:00:53:AB",
             "model": "Gamma",
             "hostname": "bitaxe",
         }
@@ -265,6 +265,9 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
         miner["hard_max_watts"] = "45.5"
         normalized = config.validate_tuning_settings(miner)
         self.assertEqual(normalized["hard_max_watts"], 45.5)
+        self.assertEqual(normalized["max_watts"], 45.5)
+        self.assertEqual(config.exploration_power_limit(miner), 45.5)
+        self.assertEqual(config.exploration_power_limit({"max_watts": 44, "hard_max_watts": "45"}), 44)
         with self.assertRaises(ValueError):
             config.validate_tuning_settings({**miner, "hard_max_watts": "0"})
         del miner["hard_max_watts"]
@@ -384,7 +387,7 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
                     "Gamma",
                     "192.168.1.4",
                     "Before Rename",
-                    "1C:DB:D4:55:A8:DC",
+                    "00:00:5E:00:53:AB",
                 ),
             }
         ]
@@ -395,7 +398,7 @@ class ConfigPersistenceTests(ConfigIsolationMixin, unittest.TestCase):
 
         loaded = config.load_config()
 
-        self.assertEqual(loaded["miners"][0]["device_id"], "mac:1cdbd455a8dc")
+        self.assertEqual(loaded["miners"][0]["device_id"], "mac:00005e0053ab")
         self.assertEqual(loaded["miners"][0]["mode"], "commission")
         self.assertEqual(loaded["miners"][0]["policy_overrides"], {})
 

@@ -1,0 +1,495 @@
+import tempfile
+import threading
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import autotune
+import config
+from capabilities import OutputCurrentPolicy
+from hypertune import OperatingPoint, TunePhase, TrialRole
+from safety_governor import LoadGuard, RollbackRetry, measured_step
+from tests.test_hypertune import controller, observation
+
+
+def window(**changes):
+    sample = observation(OperatingPoint(1000, 1200), 2020, sample_count=36)
+    sample.window_duration_seconds = 180
+    sample.output_current_a = 20
+    sample.output_current_max_a = 21
+    sample.output_current_slope_a_per_min = 0.1
+    sample.domain_min_max_ratio = 0.95
+    for key, value in changes.items():
+        setattr(sample, key, value)
+    return sample
+
+
+class LoadTests(unittest.TestCase):
+    def fine_window(self, f, v=1200, **overrides):
+        values = dict(point=OperatingPoint(f, v), actual_frequency_mhz=f, actual_voltage_mv=v,
+                      expected_hashrate_ghs=2*f, mean_hashrate_ghs=2*f,
+                      median_hashrate_ghs=2*f, p10_hashrate_ghs=2*f-2,
+                      output_current_a=24, output_current_max_a=24.1)
+        return window(**{**values, **overrides})
+
+    def test_efficiency_search_exhausts_voltage_at_learned_floor(self):
+        tune = controller()
+        tune.phase = TunePhase.EFFICIENCY
+        tune.learned_voltage_floors = ((980, 1200), (1010, 1220))
+        result = tune._next_efficiency_trial(self.fine_window(1000))
+        self.assertTrue(tune.efficiency_voltage_exhausted)
+        self.assertEqual(tune._efficiency_floor(1000), 1200)
+        if result.changed:
+            self.assertGreaterEqual(result.point.voltage_mv, 1200)
+
+    def test_fine_probe_crosses_fixed_floor_only_after_three_consistent_pairs(self):
+        tune = controller(coarse=25, output_current_policy=OutputCurrentPolicy())
+        for i, f in enumerate((1000, 1005, 1000, 1005, 1000, 1005, 1000)):
+            result = tune.observe(self.fine_window(f), can_optimize=True)
+            if i < 6:
+                self.assertEqual(tune.champion.frequency_mhz, 1000)
+        self.assertEqual(tune.champion.frequency_mhz, 1005)
+        self.assertTrue(result.details["promoted"])
+        self.assertEqual(tune.last_comparison["paired_deltas_ghs"], [10]*3)
+        self.assertEqual(tune.paired_deltas, [])
+
+    def test_fine_probe_rejects_noise_tail_loss_and_wrong_sensor_direction(self):
+        for overrides in ({"median_hashrate_ghs": 2003}, {"p10_hashrate_ghs": 1997},
+                          {"actual_frequency_mhz": 999}, {"sample_count": 5},
+                          {"error_pct": 0.8}, {"hashrate_mad_ghs": 60},
+                          {"rejected_delta": 2}, {"collapsed_domain_indexes": (0,)}):
+            with self.subTest(**overrides):
+                tune = controller(coarse=25, output_current_policy=OutputCurrentPolicy())
+                for f in (1000, 1005, 1000):
+                    o = self.fine_window(f, **(overrides if f == 1005 else {}))
+                    tune.observe(o, can_optimize=True)
+                self.assertFalse(tune.paired_deltas)
+                self.assertEqual(tune.last_comparison["outcome"], "reject")
+
+    def test_inconsistent_pair_sequence_is_discarded(self):
+        tune = controller(coarse=25, output_current_policy=OutputCurrentPolicy())
+        for f, gain in ((1000, 0), (1005, 6), (1000, 0), (1005, 12), (1000, 0),
+                        (1005, 6), (1000, 0)):
+            tune.observe(self.fine_window(f, median_hashrate_ghs=2000 + gain), can_optimize=True)
+        self.assertEqual(tune.last_comparison["outcome"], "reject")
+        self.assertEqual(tune.champion.frequency_mhz, 1000)
+
+    def test_verified_electrical_saving_buys_one_reversible_probe(self):
+        for gain, peak in ((0, 24.1), (10, 24.1), (10, 24.65)):
+            tune = controller(coarse=25, output_current_policy=OutputCurrentPolicy())
+            tune.phase = TunePhase.EFFICIENCY_CONFIRM
+            tune.maximum_champion = tune.champion
+            tune.champion = OperatingPoint(1000, 1195)
+            tune.hashrate_floor_ghs = 1990
+            for _ in range(3):
+                tune._profile(tune.maximum_champion).add(
+                    self.fine_window(1000, output_current_max_a=24.7, power_w=36))
+            for _ in range(3):
+                result = tune.observe(self.fine_window(1000, 1195, output_current_max_a=peak),
+                                      can_optimize=True)
+            if peak > 24.5:
+                self.assertFalse(result.changed)
+                continue
+            self.assertEqual(result.point, OperatingPoint(1005, 1195))
+            for _ in range(3 if gain else 1):
+                result = tune.observe(self.fine_window(1005, 1195, median_hashrate_ghs=2000 + gain),
+                                      can_optimize=True)
+                self.assertEqual(result.point, OperatingPoint(1000, 1195))
+                tune.observe(self.fine_window(1000, 1195), can_optimize=True)
+            if gain:
+                self.assertEqual(tune.phase, TunePhase.MAX_CONFIRM)
+                self.assertEqual(tune.champion, OperatingPoint(1005, 1195))
+            else:
+                self.assertEqual(tune.phase, TunePhase.HOLD)
+                self.assertFalse(tune.observe(self.fine_window(1000, 1195), can_optimize=True).changed)
+
+    def test_coarse_probe_requires_positive_evidence(self):
+        def step(**changes):
+            return measured_step(window(**changes), fine=5, coarse=50,
+                                 current_policy=OutputCurrentPolicy(), max_temp=70,
+                                 max_vr_temp=90, max_power=50, max_error_pct=1)
+        self.assertEqual(step(), 25)
+        self.assertEqual(step(output_current_max_a=23), 10)
+        for key, value in dict(output_current_max_a=24, output_current_slope_a_per_min=3,
+                               domain_min_max_ratio=None, collapsed_domain_indexes=(0,),
+                               vr_temp_c=81, asic_temp_c=65, window_kind="diagnostic",
+                               error_pct=0.7, actual_frequency_mhz=980, actual_voltage_mv=1100,
+                               sample_count=10, power_w=45, vr_temp_slope_c_per_min=0.4,
+                               window_duration_seconds=60, expected_hashrate_ghs=2300).items():
+            with self.subTest(key=key):
+                self.assertEqual(step(**{key: value}), 5)
+
+    def test_pressure_needs_consecutive_samples_and_a_cooldown(self):
+        policy, guard = OutputCurrentPolicy(), LoadGuard()
+        def sample(now, amps=25.1, temp=50, vr=60):
+            return guard.sample(now, current=policy.assess_amps(amps), temp=temp, vr_temp=vr,
+                                max_temp=68, max_vr_temp=90)
+        for now in (0, 5, 25, 30):
+            self.assertIsNone(sample(now))
+        self.assertIsNone(sample(35, 23))
+        for now in (40, 45):
+            self.assertIsNone(sample(now))
+        self.assertIn("current", sample(50))
+        for now in (100, 200):
+            guard.qualify(now, window(), eligible=True, current_policy=policy)
+            self.assertTrue(guard.reason)
+        guard.qualify(350, window(output_current_max_a=24.9), eligible=True, current_policy=policy)
+        guard.qualify(530, window(), eligible=True, current_policy=policy)
+        self.assertTrue(guard.reason)
+        guard.qualify(710, window(), eligible=True, current_policy=policy)
+        self.assertFalse(guard.reason)
+        for now in (715, 720, 725):
+            reason = sample(now, 20, vr=89)
+        self.assertIn("regulator", reason)
+
+    def test_only_sustained_board_cooling_reopens_a_fine_probe(self):
+        tune = controller(coarse=25, output_current_policy=OutputCurrentPolicy())
+        tune.phase = TunePhase.HOLD
+        tune.maximum_champion = tune.champion
+        def tick(**changes):
+            return tune.observe(window(**changes), can_optimize=True)
+        self.assertFalse(tick().changed)
+        for _ in range(4):
+            self.assertFalse(tick(outdoor_temperature_c=-15).changed)
+        cold = dict(asic_temp_c=48, vr_temp_c=62)
+        self.assertFalse(tick(**cold).changed)
+        self.assertFalse(tick(**cold, output_current_max_a=25).changed)
+        self.assertFalse(tick(**cold).changed)
+        self.assertFalse(tick(**cold).changed)
+        result = tick(**cold)
+        self.assertEqual(result.point, OperatingPoint(1005, 1200))
+        self.assertEqual(result.role, TrialRole.CHALLENGER)
+
+    def test_warm_or_current_limited_frontier_uses_fine_step(self):
+        for peak, expected in ((21, 1025), (24, 1005)):
+            tune = controller(coarse=25, output_current_policy=OutputCurrentPolicy())
+            result = tune.observe(window(output_current_max_a=peak), can_optimize=True)
+            self.assertEqual(result.point, OperatingPoint(expected, 1200))
+
+    def test_retry_delay_and_readback_grace(self):
+        retry = RollbackRetry()
+        for delay in (5, 10, 20, 40, 60, 60):
+            retry.scheduled(100, False, 30)
+            self.assertEqual(retry.next_attempt, 100 + delay)
+        retry = RollbackRetry()
+        retry.scheduled(100, True, 30)
+        self.assertEqual(retry.next_attempt, 130)
+
+
+class WorkerTests(unittest.TestCase):
+    """Run the real worker with a synthetic clock, no host or hardware writes."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.miner = config._new_miner("Gamma", "192.0.2.10", "Test", "AA:BB:CC:DD:EE:01")
+        self.miner.update(mode="active", enabled=True, max_error_pct=1,
+                          policy_overrides={"fan_telemetry_enabled": False,
+                                            "hypertune_bridge_frequency_step_mhz": 25})
+        self.cfg = config.get_default_config()
+        self.cfg.update(miners=[self.miner], logs_dir=directory.name, frequency_step=5,
+                        hypertune_require_commission_for_active=False,
+                        recovery_startup_soak_seconds=0, hypertune_structured_logging_enabled=False,
+                        refresh_interval=180, autotune_settle_time=0, enforce_safe_pairing=False,
+                        weather_tracking_enabled=False, flatline_detection_enabled=False)
+        self.now = 1800000000
+        self.info = dict(ASICModel="BM1370", boardVersion="601", version="v2.15.3",
+                         macAddr=self.miner["mac"], frequency=800, actualFrequency=800,
+                         coreVoltage=1175, coreVoltageActual=1168, hashRate=1620,
+                         expectedHashrate=1632, temp=45, vrTemp=55, current=18500,
+                         power=26, voltage=5200, miningPaused=False, errorPercentage=0.05,
+                         hashrateMonitor={"asics": [{"domains": [400, 405, 410, 405]}]})
+        self.writes = []
+        self.messages = []
+        self.restarts = []
+        self.pauses = []
+        self.ignore_pause = False
+        self.read = lambda: self.info.copy()
+
+    def run_polls(self, count, write=None, on_poll=None):
+        stop = threading.Event()
+        def wait(seconds):
+            nonlocal count
+            self.now += seconds
+            count -= 1
+            if on_poll:
+                on_poll(count)
+            if count <= 0:
+                stop.set()
+        def apply(ip, voltage, frequency, **kwargs):
+            self.writes.append((frequency, voltage))
+            if write:
+                return write(frequency, voltage)
+            self.info.update(frequency=frequency, coreVoltage=voltage, actualFrequency=frequency,
+                             coreVoltageActual=voltage - 7)
+            return True, "ack"
+        def pause(url, **kwargs):
+            self.assertEqual(url, "http://192.0.2.10/api/system/pause")
+            self.assertFalse(kwargs["allow_redirects"])
+            self.pauses.append(self.now)
+            if not self.ignore_pause:
+                self.info.update(miningPaused=True, coreVoltageActual=0, actualFrequency=50,
+                                 hashRate=0, expectedHashrate=0, current=0, power=5)
+            return SimpleNamespace(is_redirect=False, raise_for_status=lambda: None)
+        stop.wait = wait
+        with (patch.multiple(autotune, load_config=lambda: self.cfg, configure_weather=lambda *_: None,
+                             get_weather_snapshot=lambda *_: {}, get_system_info=lambda *_: self.read(),
+                             get_asic_info=lambda *_: dict(defaultFrequency=800, defaultVoltage=1175),
+                             restart_bitaxe=lambda ip, **kw: self.restarts.append(self.now) or "reboot",
+                             _capture_regulator_fault_evidence=lambda *_: {},
+                             apply_system_settings=apply, send_alert=lambda *_: None),
+              patch("autotune.time.time", side_effect=lambda: self.now),
+              patch("autotune.time.monotonic", side_effect=lambda: self.now),
+              patch("autotune.requests.post", side_effect=pause),
+              patch("autotune.requests.sessions.Session.request", side_effect=AssertionError("network"))):
+            autotune.monitor_and_adjust(
+                self.miner["ip"], "Gamma", 5, lambda msg, *_: self.messages.append(msg),
+                1000, 1200, 1175, 1300, 68, 44, 1050, 1250, 90,
+                self.miner["mac"], "Test", stop)
+        self.assertTrue(stop.is_set(), self.messages[-6:])
+        self.assertFalse([m for m in self.messages if "UNCAUGHT" in m], self.messages[-6:])
+
+    def test_bridge_uses_full_windows_and_respects_configured_cap(self):
+        self.run_polls(36)
+        self.assertEqual(self.writes, [(800, 1175), (825, 1175)], self.messages[-6:])
+
+    def test_synthetic_ramp_reaches_floor_without_voltage_increases(self):
+        def track(frequency, voltage):
+            self.info.update(frequency=frequency, actualFrequency=frequency,
+                             expectedHashrate=2.04 * frequency, hashRate=2.03 * frequency,
+                             current=frequency * 21, power=frequency * 0.032,
+                             hashrateMonitor={"asics": [{"domains": [frequency * 0.5075] * 4}]})
+            return True, "ack"
+        self.run_polls(36 * 8, write=track)
+        self.assertEqual(self.writes, [(f, 1175) for f in range(800, 1001, 25)], self.messages[-6:])
+
+    def test_sustained_warning_retreats(self):
+        self.cfg["recovery_safe_start_enabled"] = False
+        self.info.update(current=25200)
+        self.run_polls(4)
+        self.assertEqual(self.writes, [(1050, 1250), (1025, 1250)], self.messages[-6:])
+
+    def test_last_sample_spike_does_not_reset_to_startup_or_advance(self):
+        self.cfg["recovery_safe_start_enabled"] = False
+        self.info.update(hashRate=2100, expectedHashrate=2142)
+        def spike(remaining):
+            if remaining == 1:
+                self.info.update(current=25200)
+        self.run_polls(36, on_poll=spike)
+        self.assertEqual(self.writes, [(1050, 1250)], self.messages[-6:])
+
+    def test_load_recovery_retreats_on_collapsed_domain_without_more_voltage(self):
+        self.cfg["recovery_safe_start_enabled"] = False
+        self.info.update(current=25200, expectedHashrate=2140, hashRate=2100)
+        def collapse(remaining):
+            if remaining == 82:
+                self.info.update(current=22800, expectedHashrate=2091, hashRate=1550,
+                                 hashrateMonitor={"asics": [{"domains": [520, 515, 515, 0]}]})
+        self.run_polls(85, on_poll=collapse)
+        self.assertEqual(self.writes[:2], [(1050, 1250), (1025, 1250)])
+        self.assertGreaterEqual(len(self.writes), 3, self.messages[-6:])
+        self.assertTrue(all(f < 1025 and v <= 1250 for f, v in self.writes[2:]))
+        self.assertTrue(any("domain collapse" in m for m in self.messages))
+
+    def seed_checkpoint(self):
+        self.cfg["recovery_safe_start_enabled"] = False
+        self.info.update(frequency=1050, actualFrequency=1050, coreVoltage=1250,
+                         coreVoltageActual=1242, current=22750, hashRate=2130, expectedHashrate=2142,
+                         uptimeSeconds=2000, hashrateMonitor={"asics": [{"domains": [530]*4}]})
+        def tick(remaining):
+            self.info["uptimeSeconds"] += 5
+        with patch.object(autotune.HypertuneController, "observe",
+                          lambda tuner, *args, **kw: tuner._hold("qualified test hold")):
+            self.run_polls(109, on_poll=tick)
+        self.assertEqual(self.writes, [(1050, 1250)], self.messages[-6:])
+        self.writes.clear()
+        self.cfg["recovery_safe_start_enabled"] = True
+
+    def test_live_checkpoint_skips_write_but_keeps_healthy_soak(self):
+        self.seed_checkpoint()
+        self.cfg["recovery_startup_soak_seconds"] = 360
+        self.run_polls(37)
+        self.assertEqual(self.writes, [], self.messages[-8:])
+        self.assertTrue(any("Verified live checkpoint" in m for m in self.messages))
+
+    def test_live_checkpoint_rejected_on_device_reset(self):
+        self.seed_checkpoint()
+        self.info.update(uptimeSeconds=100)
+        self.run_polls(3)
+        self.assertEqual(self.writes, [(800, 1175)])
+        self.assertTrue(any("Checkpoint rejected" in m for m in self.messages))
+
+    def test_live_checkpoint_rejected_on_hotter_regulator(self):
+        self.seed_checkpoint()
+        self.info.update(vrTemp=68)
+        self.run_polls(3)
+        self.assertEqual(self.writes, [(800, 1175)])
+
+    def test_external_fan_loss_at_fixed_load_derates_early(self):
+        self.cfg["recovery_safe_start_enabled"] = False
+        self.info.update(hashRate=2130, expectedHashrate=2142)
+        def warm(remaining):
+            if remaining < 9:
+                self.info.update(temp=self.info["temp"] + 1.5, vrTemp=self.info["vrTemp"] + 2)
+        self.run_polls(34, on_poll=warm)
+        self.assertEqual(self.writes, [(1050, 1250), (800, 1175)], self.messages[-8:])
+        self.assertTrue(any("rapid heating" in m for m in self.messages))
+
+    def test_persistent_overcurrent_reduces_without_automatic_reboot(self):
+        self.cfg["recovery_safe_start_enabled"] = False
+        def trip(remaining):
+            if not self.info["miningPaused"]:
+                self.info.update(current=27400)
+        self.run_polls(15, on_poll=trip)
+        self.assertEqual(self.writes, [(1050, 1250), (800, 1175)], self.messages[-8:])
+        self.assertEqual(self.restarts, [])
+        self.assertEqual(len(self.pauses), 1)
+        self.assertTrue(any("Emergency pause verified" in m for m in self.messages))
+        self.assertEqual(sum("CRASH RECOVERY" in m for m in self.messages), 1)
+
+    def test_hot_recovery_load_requests_and_confirms_pause_without_resuming(self):
+        self.cfg["recovery_safe_start_enabled"] = False
+        self.info.update(version="v2.15.4")
+        def fail(remaining):
+            self.info.update(vrTemp=94 if remaining > 10 else 48)
+        self.run_polls(23, on_poll=fail)
+        self.assertEqual(self.writes, [(1050, 1250), (800, 1175)])
+        self.assertEqual(len(self.pauses), 1)
+        self.assertTrue(self.info["miningPaused"])
+        self.assertTrue(any("Emergency pause verified" in m for m in self.messages))
+        self.assertEqual(self.restarts, [])
+
+    def test_emergency_ignores_one_spike(self):
+        self.cfg["recovery_safe_start_enabled"] = False
+        def spike(remaining):
+            self.info.update(temp=69 if remaining == 12 else 50)
+        self.run_polls(15, on_poll=spike)
+        self.assertEqual(self.writes, [(1050, 1250), (800, 1175)])
+        self.assertFalse(self.pauses)
+
+    def test_ignored_emergency_pause_retries_with_backoff_without_reboot(self):
+        self.cfg["recovery_safe_start_enabled"] = False
+        self.ignore_pause = True
+        self.run_polls(20, on_poll=lambda _: self.info.update(temp=70))
+        self.assertEqual(self.writes, [(1050, 1250), (800, 1175)])
+        self.assertEqual([b-a for a, b in zip(self.pauses, self.pauses[1:])], [10, 20, 40])
+        self.assertFalse(any("Emergency pause verified" in m for m in self.messages))
+        self.assertFalse(self.restarts)
+
+    def test_missing_current_must_persist_and_cannot_authorize_an_increase(self):
+        self.cfg["recovery_safe_start_enabled"] = False
+        def blind(remaining):
+            self.info.update(current=None if remaining in {17, 16, 9, 8, 7} else 18500)
+            if remaining == 9:
+                self.assertEqual(self.writes, [(1050, 1250)])
+        self.run_polls(20, on_poll=blind)
+        self.assertEqual(self.writes, [(1050, 1250), (800, 1175)])
+        self.assertFalse(self.pauses)
+
+    def test_firmware_pool_power_down_does_not_prompt_reboot_or_derating(self):
+        self.cfg["recovery_safe_start_enabled"] = False
+        def idle(remaining):
+            self.info.update(poolConnectionInfo="IPv4 (TLS)", actualFrequency=50, expectedHashrate=0,
+                             coreVoltageActual=0, hashRate=0, power=5, current=0)
+        self.run_polls(80, on_poll=idle)
+        self.assertFalse(self.restarts)
+        self.assertFalse(self.pauses)
+        self.assertEqual(self.writes, [(1050, 1250)])
+        self.assertFalse(any("CRASH RECOVERY" in m for m in self.messages))
+
+    def test_unacknowledged_fault_reduction_does_not_reboot_at_high_load(self):
+        self.cfg["recovery_safe_start_enabled"] = False
+        self.info.update(frequency=1050, actualFrequency=1050, coreVoltage=1250, coreVoltageActual=1242)
+        def trip(remaining):
+            self.info.update(power_fault="Power Fault Detected.")
+        self.run_polls(20, write=lambda *_: (True, "ignored"), on_poll=trip)
+        self.assertEqual(self.restarts, [])
+        self.assertGreaterEqual(self.writes.count((800, 1175)), 2, self.messages[-8:])
+        self.assertTrue(all(f == 800 and v == 1175 for f, v in self.writes[1:]))
+
+    def test_api_outage_in_voltage_trial_discards_evidence_and_derates_on_reconnect(self):
+        self.cfg["recovery_safe_start_enabled"] = False
+        self.info.update(frequency=1050, actualFrequency=1050, coreVoltage=1250, coreVoltageActual=1242,
+                         hashRate=2130, expectedHashrate=2142)
+        def inject_trial(timer, **kwargs):
+            if self.now == 1800000000:
+                timer.active_trial = dict(origin=OperatingPoint(1050, 1245).as_dict(),
+                                          target=OperatingPoint(1050, 1250).as_dict())
+        self.read = lambda: None if 1800000005 <= self.now <= 1800000020 else self.info.copy()
+        with patch.object(autotune.TimingMarginController, "poll_deadline", inject_trial):
+            self.run_polls(15)
+        self.assertEqual(self.writes, [(1050, 1250), (1045, 1245)], self.messages[-8:])
+        self.assertTrue(any("Rollback verified" in m for m in self.messages))
+
+    def test_pool_disconnect_blocks_probes_but_not_derates(self):
+        self.cfg["recovery_safe_start_enabled"] = False
+        self.info.update(hashRate=2130, expectedHashrate=2142, stratumConnected=False)
+        def hot(remaining):
+            if remaining == 1:
+                self.info.update(vrTemp=91)
+        self.run_polls(75, on_poll=hot)
+        self.assertEqual(len(self.writes), 2, self.messages[-8:])
+        self.assertLess(self.writes[-1][0], 1050)
+
+    def test_unmoved_fine_clock_is_rolled_back_without_yielding_worker(self):
+        self.miner["policy_overrides"]["hypertune_bridge_frequency_step_mhz"] = 5
+        def register_only(f, v):
+            self.info.update(frequency=f, coreVoltage=v)
+            return True, "ack"
+        self.run_polls(68, write=register_only)
+        self.assertEqual(self.writes, [(800, 1175), (805, 1175), (800, 1175)], self.messages[-6:])
+        self.assertTrue(any("Setting unverified" in m for m in self.messages))
+        self.assertTrue(any("Rollback verified" in m for m in self.messages))
+
+    def test_unmoved_vcore_does_not_verify_protection_even_after_restart(self):
+        self.cfg["recovery_safe_start_enabled"] = False
+        self.info.update(frequency=1050, actualFrequency=1050, coreVoltage=1250, coreVoltageActual=1242)
+        def expire_once(timer, **kwargs):
+            if not timer.pending_rollback:
+                timer.require_reduction(OperatingPoint(1050, 1245))
+        def register_only(f, v):
+            self.info.update(coreVoltage=v)
+            return True, "ack"
+        with patch.object(autotune.TimingMarginController, "poll_deadline", expire_once):
+            self.run_polls(4, write=register_only)
+        self.assertEqual(self.writes[-1], (1050, 1245))
+        self.writes.clear()
+        self.run_polls(4, write=register_only)
+        self.assertNotIn((1050, 1250), self.writes)
+        self.assertFalse(any("Rollback verified" in m for m in self.messages))
+        self.info.update(coreVoltageActual=1237)
+        self.run_polls(4, write=register_only)
+        self.assertTrue(any("Rollback verified" in m for m in self.messages))
+
+    def test_ignored_protective_write_retries_even_after_verification_timeout(self):
+        self.cfg["recovery_safe_start_enabled"] = False
+        self.info.update(current=25200, frequency=1050, coreVoltage=1250,
+                         actualFrequency=1050, coreVoltageActual=1242)
+        self.run_polls(11, write=lambda *_: (True, "ack without change"))
+        self.assertEqual(self.writes, [(1050, 1250), (1025, 1250), (1025, 1250)], self.messages[-6:])
+
+    def test_fast_bridge_disabled_by_instability_and_small_operator_cap(self):
+        self.info.update(errorPercentage=0.65)
+        self.run_polls(36)
+        self.assertEqual(self.writes[-1], (805, 1175), self.messages[-6:])
+        self.miner["policy_overrides"]["hypertune_bridge_frequency_step_mhz"] = 5
+        self.info.update(errorPercentage=0.05)
+        self.run_polls(36)
+        self.assertEqual(self.writes[-1], (805, 1175), self.messages[-6:])
+
+    def test_deadline_survives_failure_restart_and_lost_ack(self):
+        self.cfg["recovery_safe_start_enabled"] = False
+        self.info.update(frequency=1050, actualFrequency=1050, coreVoltage=1250, coreVoltageActual=1242)
+        def expire_once(timer, **kwargs):
+            if not timer.pending_rollback:
+                timer.require_reduction(OperatingPoint(1045, 1225))
+        with patch.object(autotune.TimingMarginController, "poll_deadline", expire_once):
+            self.run_polls(3, write=lambda f, v: (f == 1050, "simulated timeout"))
+        self.assertEqual(self.writes, [(1050, 1250), (1045, 1225), (1045, 1225)], self.messages[-6:])
+        self.writes.clear()
+        def lost_ack(f, v):
+            self.info.update(frequency=f, actualFrequency=f, coreVoltage=v, coreVoltageActual=v - 7)
+            return False, "ack lost"
+        self.run_polls(4, write=lost_ack)
+        self.assertEqual(self.writes, [(1045, 1225)], self.messages[-6:])
+        self.assertTrue(any("Rollback verified" in m for m in self.messages))

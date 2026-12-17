@@ -12,6 +12,7 @@ from autotune import (
     get_system_info,
     get_hardened_profile_status,
     get_hypertune_status,
+    get_performance_history,
     is_apply_best_active,
     is_autotuning_active,
     monitor_and_adjust,
@@ -151,6 +152,16 @@ def autotune_status():
         "miners": get_hypertune_status(),
         "weather": get_weather_status(),
     })
+
+
+@app.route('/api/performance/<path:miner_id>', methods=['GET'])
+def performance_history_api(miner_id):
+    try:
+        return jsonify(get_performance_history(miner_id, request.args.get("period", "24h")))
+    except ValueError as exc:
+        return jsonify({"message": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"message": str(exc)}), 503
 
 
 @app.route('/api/miners', methods=['GET'])
@@ -1035,6 +1046,7 @@ def start_daily_reset_watcher():
 
 def create_app():
     """Gunicorn application factory that also starts background maintenance."""
+    configure_weather(load_config())
     start_daily_reset_watcher()
     start_headless_autotune_supervisor()
     start_pool_health_watcher()
@@ -1042,6 +1054,7 @@ def create_app():
 
 
 def run_web_server(host='0.0.0.0', port=5050):  # noqa: S104 - intentional LAN UI
+    configure_weather(load_config())
     app.run(host=host, port=port, debug=False, use_reloader=False)
 
 

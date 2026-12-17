@@ -9,7 +9,7 @@ import headless
 
 def configured_miner():
     miner = config._new_miner(
-        "Gamma", "192.168.1.42", "Test Miner", "1C:DB:D4:55:A8:DC"
+        "Gamma", "192.168.1.42", "Test Miner", "00:00:5E:00:53:AB"
     )
     miner.update({
         "min_freq": 500,
@@ -183,7 +183,7 @@ class HeadlessApiTests(unittest.TestCase):
     @mock.patch("headless.get_system_info")
     def test_canonical_device_id_resolves_to_the_configured_host(self, get_info):
         get_info.return_value = {"hashRate": 1000}
-        response = self.client.get("/api/miner-info/mac:1cdbd455a8dc")
+        response = self.client.get("/api/miner-info/mac:00005e0053ab")
         self.assertEqual(response.status_code, 200)
         get_info.assert_called_once_with("192.168.1.42")
 
@@ -200,7 +200,7 @@ class HeadlessApiTests(unittest.TestCase):
     @mock.patch("headless.get_hardened_profile_status")
     def test_hardened_profile_ledger_is_exposed_read_only(self, status):
         status.return_value = {
-            "device_id": "mac:1cdbd455a8dc",
+            "device_id": "mac:00005e0053ab",
             "profile_count": 1,
             "best_profile": {
                 "level": "restart_qualified",
@@ -208,11 +208,11 @@ class HeadlessApiTests(unittest.TestCase):
             },
         }
         response = self.client.get(
-            "/api/hardened-profiles/mac:1cdbd455a8dc"
+            "/api/hardened-profiles/mac:00005e0053ab"
         )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["profile_count"], 1)
-        status.assert_called_once_with("mac:1cdbd455a8dc")
+        status.assert_called_once_with("mac:00005e0053ab")
 
     def test_read_only_or_unknown_setting_is_rejected(self):
         response = self.client.post("/api/settings", json={"logs_dir": "C:/Windows"})
@@ -266,7 +266,7 @@ class HeadlessApiTests(unittest.TestCase):
         self.assertEqual(updated[1]["nickname"], "Second Miner")
 
     def test_open_web_ui_returns_configured_url_without_host_browser_side_effect(self):
-        response = self.client.get("/api/open-web-ui/1C:DB:D4:55:A8:DC")
+        response = self.client.get("/api/open-web-ui/00:00:5E:00:53:AB")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["url"], "http://192.168.1.42")
 
@@ -274,7 +274,7 @@ class HeadlessApiTests(unittest.TestCase):
     def test_clear_recovery_uses_only_the_configured_target(self, clear_state):
         clear_state.return_value = "cleared"
         response = self.client.post(
-            "/api/recovery/clear/1C:DB:D4:55:A8:DC"
+            "/api/recovery/clear/00:00:5E:00:53:AB"
         )
         self.assertEqual(response.status_code, 200)
         clear_state.assert_called_once_with("192.168.1.42")
@@ -347,7 +347,7 @@ class PoolGroupRouteTests(unittest.TestCase):
                      "fallbackStratumUser": address},
                 ]
                 response = self.client.post("/api/pools/apply", json={
-                    "miner": "1C:DB:D4:55:A8:DC", "name": name,
+                    "miner": "00:00:5E:00:53:AB", "name": name,
                 })
                 self.assertEqual(response.status_code, 200)
                 settings = patch.call_args.kwargs["json"]
@@ -377,7 +377,7 @@ class PoolGroupRouteTests(unittest.TestCase):
         restart.return_value = "192.168.1.42 -> Restart initiated."
         response = self.client.post(
             "/api/pools/apply",
-            json={"miner": "1C:DB:D4:55:A8:DC", "name": "bch2 solopool"},
+            json={"miner": "00:00:5E:00:53:AB", "name": "bch2 solopool"},
         )
         self.assertEqual(response.status_code, 200)
         called_ip, called_group = apply_pool.call_args[0]
@@ -396,7 +396,7 @@ class PoolGroupRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 404)
         response = self.client.post(
             "/api/pools/apply",
-            json={"miner": "1C:DB:D4:55:A8:DC", "name": "missing"},
+            json={"miner": "00:00:5E:00:53:AB", "name": "missing"},
         )
         self.assertEqual(response.status_code, 404)
         apply_pool.assert_not_called()
@@ -409,7 +409,7 @@ class PoolGroupRouteTests(unittest.TestCase):
         apply_pool.return_value = (False, "192.168.1.42 -> Error setting pool: boom")
         response = self.client.post(
             "/api/pools/apply",
-            json={"miner": "1C:DB:D4:55:A8:DC", "name": "BCH2 SoloPool"},
+            json={"miner": "00:00:5E:00:53:AB", "name": "BCH2 SoloPool"},
         )
         self.assertEqual(response.status_code, 502)
         restart.assert_not_called()
@@ -422,7 +422,7 @@ class PoolGroupRouteTests(unittest.TestCase):
         get_info.return_value = {"stratumURL": "unchanged.example.org"}
         patch.return_value.is_redirect = False
         response = self.client.post("/api/pools/apply", json={
-            "miner": "1C:DB:D4:55:A8:DC", "name": self.group["name"],
+            "miner": "00:00:5E:00:53:AB", "name": self.group["name"],
         })
         self.assertEqual(response.status_code, 502)
         self.assertIn("not verified", response.get_json()["message"])
@@ -788,7 +788,7 @@ class WalletAndCoinRouteTests(unittest.TestCase):
         restart.return_value = "192.168.1.42 -> Restart initiated."
         response = self.client.post(
             "/api/pools/apply-coin",
-            json={"miner": "1C:DB:D4:55:A8:DC", "coin": "bch2"},
+            json={"miner": "00:00:5E:00:53:AB", "coin": "bch2"},
         )
         self.assertEqual(response.status_code, 200)
         body = response.get_json()
@@ -805,7 +805,7 @@ class WalletAndCoinRouteTests(unittest.TestCase):
         probe.return_value = {"ok": False, "host": "x", "port": 1, "message": "down"}
         response = self.client.post(
             "/api/pools/apply-coin",
-            json={"miner": "1C:DB:D4:55:A8:DC", "coin": "BCH2"},
+            json={"miner": "00:00:5E:00:53:AB", "coin": "BCH2"},
         )
         self.assertEqual(response.status_code, 502)
         apply_pool.assert_not_called()
@@ -814,7 +814,7 @@ class WalletAndCoinRouteTests(unittest.TestCase):
     def test_apply_coin_unknown_coin_or_miner_is_404(self):
         response = self.client.post(
             "/api/pools/apply-coin",
-            json={"miner": "1C:DB:D4:55:A8:DC", "coin": "DOGE"},
+            json={"miner": "00:00:5E:00:53:AB", "coin": "DOGE"},
         )
         self.assertEqual(response.status_code, 404)
         response = self.client.post(
@@ -885,7 +885,7 @@ class WalletAndCoinRouteTests(unittest.TestCase):
 
         response = self.client.post(
             "/api/pools/apply-coin",
-            json={"miner": "1C:DB:D4:55:A8:DC", "coin": "BTC"},
+            json={"miner": "00:00:5E:00:53:AB", "coin": "BTC"},
         )
 
         self.assertEqual(response.status_code, 200)
