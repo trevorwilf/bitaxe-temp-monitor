@@ -82,7 +82,20 @@ class CapabilityRegistryTests(unittest.TestCase):
         })
         self.assertEqual((policy.warning_a, policy.hard_limit_a), (25, 27))
         with self.assertRaises(ValueError):
-            OutputCurrentPolicy(hard_limit_a=30)
+            OutputCurrentPolicy(hard_limit_a=30.01)
+        for version in ("v2.15.3", "2.15.4"):
+            info = gamma_info(version=version)
+            policy = resolve_output_current_policy(info, {"regulator_current_hard_limit_a": 30})
+            self.assertEqual(policy.hard_limit_a, 30)
+            self.assertTrue(policy.assess_amps(27).pressure)
+            self.assertFalse(policy.assess_amps(29.99).hard_fault)
+            self.assertTrue(policy.assess_amps(30).hard_fault)
+            self.assertEqual(resolve_output_current_policy(info, {
+                "regulator_current_hard_limit_a": 30.01,
+            }).hard_limit_a, 27)
+        self.assertEqual(resolve_output_current_policy(gamma_info(), {
+            "regulator_current_hard_limit_a": 30,
+        }).hard_limit_a, 27)
         context = capability_context(gamma_info())
         self.assertIsNotNone(resolve_output_current_policy(context))
 

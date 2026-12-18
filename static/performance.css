@@ -56,6 +56,45 @@
 #perf summary { cursor: pointer; color: #ffdc8b; width: fit-content; }
 #perf .pf-scroll { max-height: 220px; overflow: auto; padding-right: 4px; }
 #perf :focus-visible { outline: 2px solid #fcd34d; outline-offset: 2px; }
+#perf #pf-limits { margin-top: 12px; }
+#perf #pf-limits summary { font-weight: 600; }
+#pf-limit-badge { margin-left: 8px; font-size: 12px; font-weight: 500; color: var(--pf-green); }
+#pf-limit-form { padding-top: 10px; }
+#pf-limit-note { font-size: 13px; }
+#pf-limit-groups { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+#pf-limits .pf-limit-group { border-radius: 8px; background: #101a2a; padding: 4px 14px; }
+#pf-limits .pf-limit-row {
+    display: grid; grid-template-columns: minmax(0, 1fr) 14% 14% minmax(86px, 22%);
+    gap: 8px; align-items: center; padding: 8px 0; font-size: 13px;
+}
+#pf-limits .pf-limit-row + .pf-limit-row { border-top: 1px solid #26354a; }
+#pf-limits .pf-limit-head, #pf-limits small { color: var(--pf-quiet); font-size: 12px; }
+#pf-limits small { display: block; }
+#pf-limits .pf-limit-head span:first-child { font-size: 14px; color: var(--pf-green); font-weight: 620; }
+#pf-limits .pf-limit-row span:not(:first-child) { text-align: right; }
+#pf-limits .pf-limit-row input {
+    width: 100%; min-width: 0; padding: 7px 4px; background: #1d2c42; border: 1px solid #50617b;
+    color: #f3f4f6; border-radius: 6px; text-align: right; font-size: 14px;
+}
+#pf-limits .pf-limit-row input:disabled { opacity: .75; }
+#pf-limits .pf-different { color: #ffdc8b !important; border-color: var(--pf-accent) !important; }
+#pf-limits input:invalid { border-color: #fda4af !important; }
+#perf #pf-trip-warning { color: #ffdc8b; font-size: 13px; margin-top: 8px; }
+#pf-limits .pf-limit-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 12px; }
+#pf-limit-result { font-size: 13px; color: var(--pf-green); }
+#pf-limits button { font: inherit; font-weight: 600; border-radius: 6px; padding: 8px 12px; cursor: pointer; }
+#pf-limits button:disabled { opacity: .55; cursor: default; }
+#pf-apply { border: 1px solid var(--pf-accent); background: var(--pf-accent); color: #111827; }
+#pf-undo { border: 1px solid #52627d; background: transparent; color: inherit; }
+@media(max-width: 1040px) {
+    #pf-limit-groups { grid-template-columns: minmax(0, 1fr); }
+}
+@media(max-width: 540px) {
+    #pf-limits .pf-limit-group { padding: 3px 8px; }
+    #pf-limits .pf-limit-row { gap: 4px; font-size: 12px; grid-template-columns: minmax(0, 1fr) 15% 15% 25%; }
+    #pf-limits .pf-limit-row input { font-size: 16px; }
+    #pf-limits small { font-size: 11px; }
+}
 @media(max-width: 1040px) {
     #perf #pf-charts { grid-template-columns: repeat(2,minmax(0,1fr)); }
     #perf .pf-columns { grid-template-columns: minmax(0,1fr); gap: 12px; }

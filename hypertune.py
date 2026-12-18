@@ -675,6 +675,18 @@ class HypertuneController:
         self.cooler_windows = 0
         self.store = QualifiedProfileStore(store_path)
 
+    def apply_limits(self, limits, current_policy, point, reason):
+        """Reopen search from the live point without mixing comparison windows."""
+        self.configured_max_frequency = limits["frequency_mhz"]
+        self.max_voltage = limits["voltage_mv"]
+        self.max_temperature = limits["asic_c"]
+        self.max_vr_temperature = limits["vr_c"]
+        self.max_power = limits["power_w"]
+        self.max_error_pct = limits["error_pct"]
+        self.output_current_policy = current_policy
+        self.current_forecast.fit([])
+        self.reset(point, reason, preserve_profiles=False)
+
     def update_policy(self, policy: OptimizerPolicy) -> None:
         self.policy = policy
         self.search_step_mhz = max(

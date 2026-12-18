@@ -24,7 +24,7 @@ EVENTS = {
     "controller_stop", "reattached", "recovery", "derate", "rollback_verified",
     "rollback_pending", "pool_disconnected", "pool_reconnected", "cooling_warning",
     "share_counter_reset", "current_warning", "current_trip", "clock_discontinuity",
-    "emergency_pause", "pause_verified", "current_unavailable",
+    "emergency_pause", "pause_verified", "current_unavailable", "limits_updated",
 }
 
 
@@ -348,6 +348,13 @@ class OperatingHistory:
                 start = end
         except (sqlite3.Error, ValueError, TypeError, OverflowError) as exc:
             self._disable(exc)
+
+    def rebind_limits(self, context):
+        """Keep accounting, retire the checkpoint and use only matching new evidence."""
+        self.invalidate()
+        self.context = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
+        self.last_qualified = False
+        self.points, self.bands, self.best = [], [], None
 
     def invalidate(self):
         self.streak = 0

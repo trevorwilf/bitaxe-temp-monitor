@@ -102,9 +102,9 @@ class VirtualMiner:
             amperage = (base * (v / 1150)**1.15 + max(v - 1280, 0) * 0.011
                         + (intake - 12) * 0.019 + self.rng.gauss(0, 0.07))
         if stress and 6 * HOUR <= t < 6 * HOUR + 15:
-            amperage = 25.35
+            amperage = self.args.warning_a + 0.35
         if stress and t == 18 * HOUR:
-            amperage = 27.3
+            amperage = self.args.trip_a + 0.3
         self.pool_down = stress and 12 * HOUR <= t < 12 * HOUR + 600
         idle = self.paused or (self.pool_down and t >= 12 * HOUR + 60)
         if idle:
@@ -169,7 +169,7 @@ class VirtualMiner:
             if self.args.staged and self.f >= 1000 and (
                     f - self.f > 5 or v - self.v > 5 or (v != self.v and f != self.f)):
                 self.events["oversized_steps"] += 1
-            if (self.amps >= 25 or self.asic >= 65 or self.vr >= 89
+            if (self.amps >= self.args.warning_a or self.asic >= 65 or self.vr >= 89
                     or self.info.get("current") is None or self.power >= min(40, self.args.trip_w)
                     or self.pool_down or self.paused
                     or self.info["voltage"] < self.args.input_floor_mv):
@@ -195,7 +195,7 @@ class VirtualMiner:
             # The controller sees quantized sensor readings, not the hidden
             # full-precision temperature of this virtual hardware.
             if not (self.info["temp"] >= 65 or self.info["vrTemp"] >= 89 or self.power >= self.args.trip_w
-                    or (self.info["current"] or 0) >= 27000):
+                    or (self.info["current"] or 0) >= self.args.trip_a * 1000):
                 raise AssertionError("Pause requested without a hard-limit reading")
             self.events["emergency_pauses"] += 1
             self.events["pause_at_seconds"] = self.elapsed
@@ -241,9 +241,9 @@ class VirtualMiner:
             self.high_vr = max(self.vr, self.high_vr)
             self.high_asic = max(self.asic, self.high_asic)
             self.high_power = max(self.power, self.high_power)
-            if self.amps >= 25:
+            if self.amps >= self.args.warning_a:
                 self.events["seconds_above_warning"] += delta
-            if self.amps >= 27:
+            if self.amps >= self.args.trip_a:
                 self.events["seconds_above_hard"] += delta
             if self.asic >= 65 or self.vr >= 89:
                 self.events["seconds_over_temp"] += delta
@@ -296,8 +296,10 @@ def main():
     parser.add_argument("--restart-at", type=int, default=0, help="Restart the controller once at this hour")
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--decisions", action="store_true", help="Print optimizer decisions to stderr")
-    parser.add_argument("--trip-w", type=int, default=45, choices=range(40, 46), help="Simulated hard power limit")
+    parser.add_argument("--trip-w", type=float, default=45, help="Simulated hard power limit in watts (40 to 45)")
     args = parser.parse_args()
+    if not 40 <= args.trip_w <= 45:
+        parser.error("--trip-w must be between 40 and 45 W")
     if not (args.controller_dir / "autotune.py").is_file():
         parser.error("Controller directory must contain autotune.py")
     sys.path.insert(0, str(args.controller_dir.resolve()))
@@ -322,6 +324,9 @@ def main():
             overrides["hypertune_bridge_frequency_step_mhz"] = args.bridge
         args.bridge = overrides["hypertune_bridge_frequency_step_mhz"]
         args.staged = overrides.get("hypertune_sustained_search_enabled", False)
+        current_policy = autotune.resolve_output_current_policy(
+            dict(version=args.firmware, boardVersion="601", ASICModel="BM1370"), overrides)
+        args.warning_a, args.trip_a = current_policy.warning_a, current_policy.hard_limit_a
         cfg = config.get_default_config()
         args.input_floor_mv = overrides.get("recovery_min_input_voltage_mv", cfg["recovery_min_input_voltage_mv"])
         args.verify_seconds = overrides.get("hypertune_setting_verify_timeout_seconds",

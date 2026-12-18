@@ -411,6 +411,22 @@ class TimingMarginController:
             # be accepted without the current schema and capability context.
             self._persist()
 
+    def apply_limits(self, limits, current_policy, point, reason):
+        """Requalify under new limits while retaining failed pairs and cooldowns."""
+        self.max_frequency = limits["frequency_mhz"]
+        self.max_voltage = limits["voltage_mv"]
+        self.max_temperature_c = limits["asic_c"]
+        self.max_vr_temperature_c = limits["vr_c"]
+        self.max_power_w = limits["power_w"]
+        self.max_error_pct = limits["error_pct"]
+        self.output_current_policy = current_policy
+        self.device_context.update(current_warning_a=current_policy.warning_a,
+                                   current_hard_limit_a=current_policy.hard_limit_a)
+        self.records.clear()
+        self.last_safety = self.last_signal = self.last_decision = None
+        self.last_healthy = None
+        self.note_external_action(point, reason)
+
     def update_policy(self, policy: TimingMarginPolicy) -> None:
         self.policy = policy
         self._prune(time.time())

@@ -8,6 +8,8 @@
     "autotune_settle_time": 30,
     "hypertune_enabled": true,
     "fan_telemetry_enabled": true,
+    "regulator_current_warning_a": 25.0,
+    "regulator_current_hard_limit_a": 27.0,
     "headless_autostart_autotune": false,
     "headless_clear_recovery_lockout_on_startup": false,
     "hypertune_mode": "observe",

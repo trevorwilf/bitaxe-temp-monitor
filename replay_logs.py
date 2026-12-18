@@ -176,6 +176,7 @@ def replay_policy(
     )
     bridge_handoff_failures = max(1, int(bridge_handoff_failures))
     settling_windows = max(0, int(settling_windows))
+    recorded_limits = limits is None
     limits = dict(limits or {})
     transitions = []
     rollback_counts = Counter()
@@ -240,7 +241,7 @@ def replay_policy(
                 if (
                     boundary is not None
                     and value is not None
-                    and float(value) > float(boundary)
+                    and float(value) >= float(boundary)
                 ):
                     failed.append(limit_field)
             except (TypeError, ValueError):
@@ -267,7 +268,29 @@ def replay_policy(
     for row in rows:
         event_type = str(row.get("event") or "")
         payload = row.get("payload") or {}
-        if event_type == "timing_margin_probe_requested":
+        # Explicit replay limits are a fixed what-if policy. Otherwise replay
+        # the worker-confirmed limits, never pending or rejected proposals.
+        if recorded_limits and event_type == "session_started":
+            bounds = payload.get("configured_bounds") or {}
+            policy = payload.get("output_current_policy") or {}
+            limits = {
+                "max_asic_temperature_c": bounds.get("max_asic_temperature_c"),
+                "max_vr_temperature_c": bounds.get("max_vr_temperature_c"),
+                "max_power_w": bounds.get("hard_max_power_w", bounds.get("max_power_w")),
+                "regulator_current_warning_a": policy.get("warning_a"),
+                "regulator_current_hard_limit_a": policy.get("hard_limit_a"),
+            }
+        elif recorded_limits and event_type == "live_limits_updated":
+            after = payload.get("after") or {}
+            for source, name in (
+                ("max_temp", "max_asic_temperature_c"), ("max_vr_temp", "max_vr_temperature_c"),
+                ("hard_max_watts", "max_power_w"), ("regulator_current_warning_a", "regulator_current_warning_a"),
+                ("regulator_current_hard_limit_a", "regulator_current_hard_limit_a"),
+            ):
+                if finite(after.get(source)) is not None:
+                    limits[name] = after[source]
+            active_probe = None
+        elif event_type == "timing_margin_probe_requested":
             point = _point(payload.get("point"))
             if point is not None:
                 active_probe = {

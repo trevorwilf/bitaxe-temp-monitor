@@ -10,6 +10,8 @@ import errno
 import tempfile
 import math
 
+from capabilities import DEFAULT_CURRENT_TRIP_A, GAMMA_FAULT_A, GAMMA_WARNING_A
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.environ.get("BITAXE_CONFIG_FILE", os.path.join(BASE_DIR, "config.json"))
 MAX_SCAN_ADDRESSES = 256
@@ -1001,8 +1003,8 @@ def get_default_config():
         "recovery_min_hashrate_ratio": 0.50,
         # Verified Gamma 601 output-current guards; these never alter the TPS546
         # hardware warning/trip registers and may only be lowered by operators.
-        "regulator_current_warning_a": 25.0,
-        "regulator_current_hard_limit_a": 27.0,
+        "regulator_current_warning_a": GAMMA_WARNING_A,
+        "regulator_current_hard_limit_a": DEFAULT_CURRENT_TRIP_A,
         # Pool share-flow watch: restart a healthy-looking miner whose shares
         # the pool has stopped accepting (stratum-session desync).
         "recovery_share_stall_enabled": True,
@@ -1176,8 +1178,8 @@ _FLOAT_SETTINGS = {
     "hashrate_drop_threshold_pct": (0.0, 100.0),
     "recovery_min_input_voltage_mv": (3000.0, 6000.0),
     "recovery_min_hashrate_ratio": (0.05, 1.0),
-    "regulator_current_warning_a": (1.0, 25.0),
-    "regulator_current_hard_limit_a": (1.0, 27.0),
+    "regulator_current_warning_a": (1.0, GAMMA_WARNING_A),
+    "regulator_current_hard_limit_a": (1.0, GAMMA_FAULT_A),
     "hypertune_noise_floor_pct": (0.0, 25.0),
     "hypertune_efficiency_hashrate_tolerance_pct": (0.0, 25.0),
     "hypertune_efficiency_noninferiority_margin_pct": (0.0, 25.0),

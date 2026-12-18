@@ -513,6 +513,46 @@ python replay_logs.py "logs\structured\events\hypertune-events-<miner>-<session>
   --settling-windows 2
 ```
 
+### Adjust limits while tuning
+
+On a verified Gamma 601 in Active mode, select the miner under **Sustained
+performance** and expand **Live tuning limits**. Edit only the values you
+want to change and choose **Apply**. **Active** shows the worker's limits.
+**Saved** shows the configuration for the next start, including inherited
+settings. A family power cap can make these columns differ.
+
+| Setting | How live changes work |
+|---|---|
+| Frequency and voltage ceilings | Whole MHz and mV. Each edit can extend the active ceiling by up to 25 MHz and 5 mV, or restore the session's initial ceiling. The new bounds must cover the configured start, recovery and current operating points. A commissioning receipt locks these two fields. |
+| Hashrate target | Positive GH/s. Clear the field to remove the user cap. A target never guarantees a rate. |
+| Power budget and hard trip | The budget cannot exceed the hard trip or the lower of 40 W and the board's reported maximum. The hard trip can be lowered and restored up to the session's initial trip. |
+| ASIC and regulator temperatures | Lower or restore either trip up to its initial value in °C. Configure the regulator trip before starting. |
+| Maximum error rate | Positive percentage up to the larger of the initial limit and the 1.25% application default. |
+| Regulator output warning and hard trip | Each is editable in amps. The warning is limited to 25 A and cannot exceed the trip. See [current protection](#regulator-output-current-protection) for firmware limits. |
+
+An edit changes the selected miner's search limits. It does not command a
+frequency, voltage or restart. The worker first applies its existing guards
+to a fresh sample. It requires verified settings, productive domains, and
+headroom under the proposed limits. Recovery, trial comparisons and timing
+diagnosis take precedence. Unsafe edits fail together. A request waiting
+for readback or settling expires after 90 seconds.
+
+After saving an accepted edit, the worker starts a fresh observation window
+at the existing operating point. A tuner in Hold can explore again once the
+new window qualifies. Prior faults, cooldowns, voltage floors and crash
+budgets still apply. Rate history stays available. Current thresholds are
+stored in that miner's `policy_overrides`.
+
+For API clients, read `device_id` and `live_limits.revision` for the selected
+miner from `GET /api/autotune/status`. Send a JSON object with that `revision`
+and a sparse `changes` object to `PATCH /api/autotune/limits/<device_id>`.
+Use the keys from `live_limits.active` and numeric values in the units above.
+Only `target_hashrate` accepts JSON `null`. The response `202` means queued.
+Read status again for `applied` or `rejected` and the new revision.
+Stale revisions and competing edits return `409`. Invalid input returns
+`400`. A worker restart discards uncommitted edits. The structured journal
+records accepted limits so replay can follow the settings for each window.
+
 ### Stopping safely
 
 Select **Stop Autotuner** before changing modes, updating the application, or
@@ -697,7 +737,18 @@ current evidence for the window.
 | `regulator_current_warning_a` | `25.0` | At or above this value, stop upward frequency/VCORE exploration and qualification |
 | `regulator_current_hard_limit_a` | `27.0` | At or above this value, abort the timing episode and contain the load immediately |
 
-These software thresholds may be lowered, not raised above 25/27 A. Every upward
+For [AxeOS v2.15.4](https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/power/TPS546.c#L30-L45)
+and [v2.15.3](https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.3/main/power/TPS546.c#L30-L45),
+the Gamma 601 firmware defaults are 25 A warning and 30 A fault. Live edits
+allow 1–25 A for warning and 1–30 A for the hard trip. Other recognized
+2.x versions retain the 27 A software ceiling. The firmware can
+[load stored overrides](https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/power/vcore.c#L46-L85).
+The status API reports measured current without confirming the active
+hardware thresholds. This controller never writes those registers.
+At 30 A, the sampled trip leaves no margin below the default hardware fault.
+Raising only the trip leaves the warning and forecast gates in force.
+
+Every upward
 settings write rechecks fresh identity, firmware context, current, live mining,
 fault flags, and the caller's hard safety limits—including startup, commissioning,
 and **Apply Best Settings**. Lowering the load remains possible during a fault.
@@ -812,8 +863,9 @@ bound to a session. A policy change requires fresh qualification.
 The [simulation settings](scripts/gamma-601-sustained.json) reproduce an
 externally cooled test configuration. They include machine-specific overrides.
 For the board that crashed repeatedly at 45 W, the separate miner settings
-are `max_watts=40` and `hard_max_watts=42`. The latter leaves 3 W below
-the reported crash reading. Neither figure overrides the current governor.
+in the original simulation were `max_watts=40` and `hard_max_watts=42`.
+Use `--trip-w 44.5` to model the later hard trip. This leaves only 0.5 W
+below the reported crash reading. The current governor applies independently.
 The test fixture retains this board's 89 °C VR ceiling and 65 °C ASIC ceiling.
 These settings are specific to that board and are not temperature targets.
 
@@ -1143,9 +1195,10 @@ Each miner row has two independent controls:
   log destinations, and other process-wide settings cannot be overridden per miner.
 - `hard_max_watts` (optional): the absolute power trip used by the instantaneous
   and averaged safety derates. `max_watts` is the tuner's power *budget*: the
-  optimizer stops exploring at 95% of it. When `hard_max_watts` is blank the
-  derates trip at `max_watts`, as before. Example: `max_watts: 47` with
-  `hard_max_watts: 45` explores up to about 44.7 W and derates above 45 W.
+  optimizer also enforces forecast and cooling margins. If the hard trip is
+  blank, it defaults to the configured budget. Editing only the budget while
+  tuning preserves the existing hard trip. The Gamma 601 exploration cap
+  continues to apply even when the hard trip is higher.
 
 For example:
 

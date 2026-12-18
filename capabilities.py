@@ -25,6 +25,18 @@ from typing import Iterable, Optional, Tuple
 CONTROL_MODES = frozenset({"commission", "active"})
 KNOWN_MODES = frozenset({"observe", "commission", "active"})
 
+# Gamma 601 TPS546 defaults in ESP-Miner main/power/TPS546.c. AxeOS can
+# program different NVS values. The status API does not attest the registers.
+GAMMA_WARNING_A = 25.0
+GAMMA_FAULT_A = 30.0
+DEFAULT_CURRENT_TRIP_A = 27.0
+
+
+def current_trip_ceiling(info: dict) -> float:
+    version = str(info.get("version") or info.get("axeOSVersion")
+                  or info.get("firmware_version") or "").lower().removeprefix("v")
+    return GAMMA_FAULT_A if version in {"2.15.3", "2.15.4"} else DEFAULT_CURRENT_TRIP_A
+
 
 @dataclass(frozen=True)
 class OutputCurrentAssessment:
@@ -37,26 +49,28 @@ class OutputCurrentAssessment:
 
 @dataclass(frozen=True)
 class OutputCurrentPolicy:
-    """Software guard below the verified Gamma 601 TPS546 30 A trip.
+    """Sampled current guard for the Gamma 601 TPS546.
 
     This is *output* current, not 5 V input current. Never infer units from the
     numeric magnitude, derive current from reported watts, or change hardware
     protection registers. The sampled guard cannot exclude sub-sample peaks.
     """
 
-    warning_a: float = 25.0
-    hard_limit_a: float = 27.0
+    warning_a: float = GAMMA_WARNING_A
+    hard_limit_a: float = DEFAULT_CURRENT_TRIP_A
     telemetry_field: str = "current"
     scale_to_amps: float = 0.001
 
     def __post_init__(self):
         if not (
-            math.isfinite(self.warning_a)
+            not isinstance(self.warning_a, bool)
+            and not isinstance(self.hard_limit_a, bool)
+            and math.isfinite(self.warning_a)
             and math.isfinite(self.hard_limit_a)
-            and 0 < self.warning_a <= 25.0
-            and self.warning_a <= self.hard_limit_a <= 27.0
+            and 0 < self.warning_a <= GAMMA_WARNING_A
+            and self.warning_a <= self.hard_limit_a <= GAMMA_FAULT_A
         ):
-            raise ValueError("current limits must be positive, warning <= hard, and <=25/27 A")
+            raise ValueError("current limits must be positive, warning <= hard, and <=25/30 A")
         if self.telemetry_field != "current" or self.scale_to_amps != 0.001:
             raise ValueError("verified Gamma 601 telemetry is current in output milliamps")
 
@@ -100,16 +114,16 @@ def resolve_output_current_policy(
         return None
     settings = config if isinstance(config, dict) else {}
 
-    def limit(key, maximum):
-        value = settings.get(key, maximum)
+    def limit(key, default, maximum):
+        value = settings.get(key, default)
         try:
-            numeric = float(value) if not isinstance(value, bool) else maximum
+            numeric = float(value) if not isinstance(value, bool) else default
         except (TypeError, ValueError, OverflowError):
-            numeric = maximum
-        return min(maximum, numeric) if math.isfinite(numeric) and numeric > 0 else maximum
+            numeric = default
+        return numeric if 0 < numeric <= maximum else default
 
-    hard = limit("regulator_current_hard_limit_a", 27.0)
-    warning = min(hard, limit("regulator_current_warning_a", 25.0))
+    hard = limit("regulator_current_hard_limit_a", DEFAULT_CURRENT_TRIP_A, current_trip_ceiling(info))
+    warning = min(hard, limit("regulator_current_warning_a", GAMMA_WARNING_A, GAMMA_WARNING_A))
     return OutputCurrentPolicy(warning_a=warning, hard_limit_a=hard)
 
 

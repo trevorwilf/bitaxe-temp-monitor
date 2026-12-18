@@ -48,6 +48,28 @@ class ReplayAuditTests(unittest.TestCase):
         self.assertEqual(legacy["inconclusive_output_current_windows"], [])
         self.assertEqual(legacy["hard_safety_violations"], [])
 
+    def test_replay_follows_only_worker_confirmed_live_limits(self):
+        def sample(sequence):
+            return dict(event(sequence, "window_completed"),
+                        payload={"observation": {"output_current_a": 27, "power_w": 42}})
+        rows = [
+            dict(event(1, "session_started"), payload={
+                "configured_bounds": {"max_power_w": 40, "hard_max_power_w": 42},
+                "output_current_policy": {"warning_a": 25, "hard_limit_a": 27},
+            }),
+            sample(2),
+            dict(event(3, "live_limits_rejected"), payload={"after": {"regulator_current_hard_limit_a": 30}}),
+            sample(4),
+            dict(event(5, "live_limits_updated"), payload={
+                "after": {"regulator_current_hard_limit_a": 30, "hard_max_watts": 44.5}}),
+            sample(6),
+        ]
+        report = replay_policy(rows)
+        self.assertEqual([v["sequence"] for v in report["hard_safety_violations"]], [2, 4])
+        self.assertEqual([v["sequence"] for v in report["output_current_pressure_windows"]], [2, 4, 6])
+        fixed = replay_policy(rows, limits={"regulator_current_hard_limit_a": 29})
+        self.assertEqual(fixed["hard_safety_violations"], [])
+
     def test_short_diagnostic_windows_are_not_replayed_as_qualification(self):
         point = {"frequency_mhz": 930, "voltage_mv": 1225}
         started = event(1, "timing_margin_probe_requested")

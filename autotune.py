@@ -70,6 +70,7 @@ from safety_governor import (
     CoolingMonitor, CurrentForecast, EmergencyPause, LoadGuard, RollbackRetry, current_step_limit, measured_step,
     projected_power_w,
 )
+from live_limits import LIMIT_KEYS, LimitConflict, LiveLimits
 from notifications import send_alert
 from run_logging import RunLogger
 from performance import OperatingHistory, history_report, pool_disconnected
@@ -98,6 +99,7 @@ _active_run_loggers = {}
 _active_device_hosts = {}
 _active_device_metadata = {}
 _active_histories = {}
+_active_limit_sessions = {}
 _active_hypertune_lock = threading.Lock()
 
 COMMISSION_RECEIPT_VERSION = 2
@@ -147,6 +149,15 @@ def is_apply_best_active():
         return _apply_best_active
 
 
+def submit_live_limits(device_id, payload):
+    """Only the worker that verified this exact MAC may accept a proposal."""
+    with _active_hypertune_lock:
+        session = _active_limit_sessions.get(device_id)
+    if session is None:
+        raise LimitConflict("No active tuner for this device supports live limits.")
+    return session.submit(payload)
+
+
 def get_hypertune_status():
     """Return privacy-limited optimizer state for active miners."""
     with _active_hypertune_lock:
@@ -156,6 +167,7 @@ def get_hypertune_status():
         loggers = dict(_active_run_loggers)
         device_hosts = dict(_active_device_hosts)
         device_metadata = dict(_active_device_metadata)
+        sessions = dict(_active_limit_sessions)
     with _active_recovery_tracker_lock:
         recovery_trackers = dict(_active_recovery_trackers)
     weather = get_weather_status()
@@ -166,6 +178,8 @@ def get_hypertune_status():
         status["device_id"] = device_id
         status["host"] = host
         status.update(device_metadata.get(device_id, {}))
+        if device_id in sessions:
+            status["live_limits"] = sessions[device_id].status()
         timing_controller = timing_controllers.get(device_id)
         status["timing_margin"] = (
             timing_controller.status() if timing_controller else None
@@ -4443,7 +4457,15 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         "error_pct": configured_max_error_pct, "frequency_mhz": max_freq, "voltage_mv": max_volt,
         "input_mv": recovery_tracker.policy.min_input_voltage_mv,
     }
-    history = OperatingHistory(_history_path(logs_dir, normalized_mac), {
+    live_limits = None
+    if hypertune_mode == "active" and current_policy and capability_control_authorized:
+        live_limits = LiveLimits(
+            device_id=device_id, host=bitaxe_ip, info=startup_system_info, miner=configured_miner,
+            config=config, limits=limits, bounds=configured_bounds, stop_event=stop_event,
+            power_ceiling=_exploration_budget(startup_system_info, None),
+            receipt_required=active_commission_authorization_required,
+        )
+    history_context = {
         "identity": device_id, "device": capability_assessment.context, "limits": limits,
         "bounds": configured_bounds, "criteria": OPTIMIZER_CRITERIA_VERSION,
         "cooling": config.get("hypertune_cooling_profile", "default"),
@@ -4451,7 +4473,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         "sustained_search": optimizer.sustained_search,
         "commission_required": active_commission_authorization_required,
         "recovery": [recovery_frequency, recovery_voltage],
-    }, time.time())
+    }
+    history = OperatingHistory(_history_path(logs_dir, normalized_mac), history_context, time.time())
     history.event(time.time(), "controller_start")
     metrics_context = _metrics_context(normalized_mac, capability_assessment.context, config, current_policy)
     resume_reason = "standard startup"
@@ -4495,6 +4518,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     def _apply_settings_logged(core_voltage, frequency, source, reason=""):
         """Correlate request, HTTP acknowledgement, and later telemetry readback."""
         nonlocal pending_setting_verification, rollback_retry
+        if ((frequency > max_freq and frequency > current_frequency)
+                or (core_voltage > max_volt and core_voltage > current_voltage)):
+            return False, f"{bitaxe_ip} -> Increase exceeds the active clock or voltage ceiling"
         if (source not in {"crash_recovery", "persisted_recovery_state", "timing_episode_deadline"}
                 and (load_guard.reason or timing_margin.pending_rollback)
                 and (frequency > current_frequency or core_voltage > current_voltage)):
@@ -4875,6 +4901,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         _active_timing_margin_controllers[device_id] = timing_margin
         _active_hardened_registries[device_id] = hardened_registry
         _active_histories[device_id] = history
+        if live_limits:
+            _active_limit_sessions[device_id] = live_limits
         _active_device_hosts[device_id] = bitaxe_ip
         _active_device_metadata[device_id] = {
             "mode": hypertune_mode,
@@ -5018,6 +5046,29 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     # Fixed auto-tuner sample interval (seconds)
     SAMPLE_INTERVAL = 5.0
 
+    def _limit_edit_denial(point):
+        if (recovering or not can_optimize_now or not recovery_tracker.can_optimize(now)
+                or load_guard.reason or load_guard.strikes or emergency.attempts or error_recovery_mode or undervolt_mode
+                or restart_started_at is not None or recovery_tracker.runtime_max_frequency < max_freq
+                or hardened_registry.verification_active(point)):
+            return "Wait until startup, load recovery and verification are complete."
+        if (controller is not optimizer or optimizer.role != TrialRole.CHAMPION
+                or optimizer.pending_candidate or optimizer.voltage_bridge_origin
+                or timing_margin.active_trial or timing_margin.derating or timing_margin.pending_rollback
+                or not timing_margin.resume_allowed(point, now)):
+            return "Wait for the current trial or timing recovery to finish."
+        if (not _setting_matches(info, current_frequency, current_voltage, measured=True)
+                or not isinstance(domains, list) or len(domains) != 4
+                or any((_coerce_float(value) or 0) <= 0 for value in domains)
+                or error_pct is None or not 0 <= error_pct <= configured_max_error_pct):
+            return "The tuner needs a healthy reading with four working domains and verified settings."
+        return _upward_write_denial(
+            info, current_voltage, current_frequency, current_policy,
+            {"max_temp": max_temp, "max_vr_temp": max_vr_temp,
+             "hard_max_watts": max_watts, "min_input_voltage_mv": limits["input_mv"]},
+            verify_load=True,
+        )
+
     def _reset_observation():
         nonlocal observation_window_seconds, observation_window_kind
         observation_samples.clear()
@@ -5044,6 +5095,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     refreshed_miner,
                 )
                 configured_miner = refreshed_miner
+                if live_limits:
+                    live_limits.refresh_saved(configured_miner, config)
                 # Do not switch comparison methods or step sizes midway through a
                 # trial. Continue enforcing safety while waiting for a new session.
                 if any(config.get(k, v) != v for k, v in search_policy.items()):
@@ -5170,6 +5223,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             required_samples = max(1, int(math.ceil(refresh_interval / SAMPLE_INTERVAL)))
 
             # Fetch system info
+            poll_started = time.monotonic()
             info = get_system_info(bitaxe_ip)
             if stop_event.is_set():
                 break
@@ -5633,6 +5687,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     "warning",
                 )
 
+            if live_limits:
+                # A disk-only edit is not a worker-approved change.
+                miner_cfg = {**miner_cfg, "target_hashrate": live_limits.active["target_hashrate"],
+                             "max_error_pct": configured_max_error_pct}
             user_target = miner_cfg.get("target_hashrate", None)
             try:
                 user_target = float(user_target) if user_target not in (None, "") else None
@@ -6715,6 +6773,58 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 # Don't collect samples during settle time; let the miner stabilize
                 stop_event.wait(SAMPLE_INTERVAL)
                 continue
+
+            # A proposal never owns a hardware write. All existing hard guards,
+            # recovery, setting readback and settling run first under the OLD limits.
+            if live_limits and live_limits.ready(poll_started):
+                point = OperatingPoint(int(current_frequency), int(current_voltage))
+                update = live_limits.commit(poll_started, info, _limit_edit_denial(point))
+                if update is None:
+                    message = live_limits.status()["message"]
+                    _event("live_limits_rejected", {"reason": message})
+                    log_callback(f"{bitaxe_ip} -> Live limits unchanged. {message}", "warning")
+                else:
+                    before = live_limits.active
+                    values, configured_miner, config, current_policy = update
+                    config.update(search_policy)
+                    max_freq, max_volt = values["max_freq"], values["max_volt"]
+                    max_temp, max_vr_temp = values["max_temp"], values["max_vr_temp"]
+                    max_watts, hard_max_watts = values["max_watts"], values["hard_max_watts"]
+                    configured_max_error_pct = values["max_error_pct"]
+                    voltage_range = max_volt - min_volt
+                    configured_bounds.update(max_frequency_mhz=max_freq, max_voltage_mv=max_volt)
+                    limits.update({name: values[key] for key, name in LIMIT_KEYS.items()})
+                    recovery_policy = RecoveryPolicy.from_config(config)
+                    recovery_tracker.configured_max_frequency = max_freq
+                    recovery_tracker.output_current_policy = current_policy
+                    recovery_tracker.current_assessment = assess_output_current(info, current_policy)
+                    recovery_tracker.update_policy(recovery_policy)
+                    recovery_tracker.refresh(now)
+                    last_adjustment = "Live limits applied. Rechecking the current operating point."
+                    optimizer.apply_limits(limits, current_policy, point, last_adjustment)
+                    timing_margin.apply_limits(limits, current_policy, point, last_adjustment)
+                    hardened_registry.note_interruption(point, last_adjustment, now=now)
+                    hardened_registry.rebind_current(current_policy)
+                    metrics_context = _metrics_context(
+                        normalized_mac, capability_assessment.context, config, current_policy)
+                    history.rebind_limits(history_context)
+                    history.event(now, "limits_updated", point)
+                    _reset_observation()
+                    window_hashrate_history.clear()
+                    window_peak_a = window_slope_a = window_peak_w = window_slope_w = None
+                    window_status = {}
+                    _publish_controller_state()
+                    with _active_hypertune_lock:
+                        metadata = _active_device_metadata.get(device_id)
+                        if metadata is not None:
+                            metadata["policy_overrides"] = dict(config["device_policy_overrides"])
+                            metadata["telemetry"]["samples"] = 0
+                    live_limits.applied(values)
+                    _event("live_limits_updated", {"before": before, "after": values, "point": point.as_dict()})
+                    changed = ", ".join(f"{k}={v}" for k, v in values.items() if v != before[k])
+                    log_callback(f"{bitaxe_ip} -> {last_adjustment} {changed}", "info")
+                    stop_event.wait(SAMPLE_INTERVAL)
+                    continue
 
             # Collect a sample for the observation window
             observation_samples.append({
@@ -8503,6 +8613,13 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         new_voltage = optimizer_decision.point.voltage_mv
                         optimizer_managed_change = True
 
+                elif (hypertune_mode == "active" and current_frequency < min_freq
+                      and user_target is not None and 0 < user_target <= avg_hash_rate):
+                    decision_note = (
+                        f"{bitaxe_ip} -> User hashrate target {user_target:g} GH/s reached. "
+                        "Holding at the current bridge point."
+                    )
+
                 elif (
                     (not error_recovery_mode)
                     and can_optimize_now
@@ -9363,6 +9480,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         if _active_recovery_trackers.get(device_id) is recovery_tracker:
             _active_recovery_trackers.pop(device_id, None)
     with _active_hypertune_lock:
+        if _active_limit_sessions.get(device_id) is live_limits:
+            _active_limit_sessions.pop(device_id, None)
         if _active_histories.get(device_id) is history:
             _active_histories.pop(device_id, None)
         if _active_hypertune_controllers.get(device_id) is controller:

@@ -16,11 +16,13 @@ from autotune import (
     is_apply_best_active,
     is_autotuning_active,
     monitor_and_adjust,
+    submit_live_limits,
     release_automatic_recovery_holds_for_enabled_miners,
     restart_bitaxe,
     select_and_apply_pool_for_coin,
     test_pool_connection,
 )
+from live_limits import LimitConflict, TRIP, WARNING
 from notifications import send_alert
 from autotune import stop_autotuning as stop_autotune_logic
 from environment import configure_weather, get_weather_status
@@ -152,6 +154,16 @@ def autotune_status():
         "miners": get_hypertune_status(),
         "weather": get_weather_status(),
     })
+
+
+@app.route('/api/autotune/limits/<string:device_id>', methods=['PATCH'])
+def change_live_limits(device_id):
+    try:
+        return jsonify(submit_live_limits(device_id, _json_object())), 202
+    except LimitConflict as exc:
+        return jsonify({"message": str(exc)}), 409
+    except ValueError as exc:
+        return jsonify({"message": str(exc)}), 400
 
 
 @app.route('/api/performance/<path:miner_id>', methods=['GET'])
@@ -313,6 +325,8 @@ def get_settings():
 def update_settings():
     try:
         payload = _json_object()
+        if {WARNING, TRIP}.intersection(payload) and is_autotuning_active():
+            return jsonify({"message": "Use the running miner's live limits to change current guards."}), 409
         if "miners" in payload and is_autotuning_active():
             return jsonify({"message": "Stop autotuning before changing miner settings."}), 409
         miners = validate_miners(payload.pop("miners")) if "miners" in payload else None

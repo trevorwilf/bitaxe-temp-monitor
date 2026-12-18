@@ -25,13 +25,17 @@ class ConfigIsolationMixin:
 
 
 class HostValidationTests(unittest.TestCase):
-    def test_regulator_current_limits_may_only_be_lowered(self):
+    def test_regulator_current_limits_respect_firmware_defaults(self):
         expected = {"regulator_current_warning_a": 23.0, "regulator_current_hard_limit_a": 25.0}
         self.assertEqual(config.validate_global_settings(expected), expected)
         self.assertEqual(config.validate_device_policy_overrides(expected), expected)
+        self.assertEqual(config.get_default_config()["regulator_current_hard_limit_a"], 27.0)
+        upper = {"regulator_current_warning_a": 25, "regulator_current_hard_limit_a": 30}
+        self.assertEqual(config.validate_global_settings(upper), upper)
+        self.assertEqual(config.validate_device_policy_overrides(upper), upper)
         for updates in (
             {"regulator_current_warning_a": 25.1},
-            {"regulator_current_hard_limit_a": 27.1},
+            {"regulator_current_hard_limit_a": 30.1},
             {"regulator_current_warning_a": 25, "regulator_current_hard_limit_a": 24},
             {"regulator_current_hard_limit_a": float("nan")},
             {"regulator_current_warning_a": False},

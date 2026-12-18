@@ -4,7 +4,7 @@ import argparse
 import math
 from pathlib import Path
 import time
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from playwright.sync_api import sync_playwright
 
@@ -14,8 +14,18 @@ HOST = "192.0.2.10"
 NOW = int(time.time())
 MINER = dict(ip=HOST, mac="02:00:00:00:00:01", nickname="Gamma test bench", type="Gamma", enabled=True)
 PAIR = dict(frequency_mhz=1000, voltage_mv=1185)
+DEVICE = "mac:020000000001"
+TRIP = "regulator_current_hard_limit_a"
+WARNING = "regulator_current_warning_a"
+ACTIVE = dict(max_freq=1200, max_volt=1340, target_hashrate=2400, max_error_pct=1,
+              max_watts=40, hard_max_watts=44.5, max_temp=65, max_vr_temp=89,
+              regulator_current_warning_a=25, regulator_current_hard_limit_a=27)
+MAXIMA = dict(ACTIVE, max_freq=1225, max_volt=1345, target_hashrate=None, max_error_pct=1.25,
+              regulator_current_hard_limit_a=30)
+LIMITS = dict(state="ready", active=ACTIVE, saved=ACTIVE, revision="v1", pending={}, message="",
+              bounds={k: {"min": 1 if k in {TRIP, WARNING} else None, "max": v} for k, v in MAXIMA.items()})
 STATE = dict(
-    mode="active", current_point=PAIR, champion=PAIR, phase="maximum_soak", role="champion",
+    device_id=DEVICE, live_limits=LIMITS, mode="active", current_point=PAIR, champion=PAIR, phase="maximum_soak", role="champion",
     adjustment="Holding the qualified point through its 24-hour soak.",
     limits=dict(current_a=25, hard_current_a=27, asic_c=65, vr_c=89, power_w=40, hard_power_w=42,
                 input_mv=4750, error_pct=1),
@@ -63,6 +73,7 @@ def main():
         args.screenshots.mkdir(parents=True, exist_ok=True)
     errors = []
     requests = []
+    edits = []
 
     def respond(route):
         url = urlparse(route.request.url)
@@ -70,8 +81,12 @@ def main():
             route.fulfill(status=200, content_type="application/javascript", body="")
         elif url.path == "/":
             route.fulfill(path=ROOT / "templates/index.html")
-        elif url.path in {"/static/performance.js", "/static/performance.css"}:
+        elif url.path in {"/static/performance.js", "/static/performance.css", "/static/live-limits.js"}:
             route.fulfill(path=ROOT / url.path[1:])
+        elif unquote(url.path) == "/api/autotune/limits/" + DEVICE and route.request.method == "PATCH":
+            edits.append(route.request.post_data_json)
+            route.fulfill(status=202, json=dict(LIMITS, state="pending", pending=edits[-1]["changes"],
+                                                message="Waiting for fresh readings."))
         elif url.path == "/api/performance/" + HOST:
             period = parse_qs(url.query)["period"][0]
             requests.append(period)
@@ -126,13 +141,60 @@ def main():
         panel.locator("svg").first.focus()
         panel.locator("svg").first.press("ArrowLeft")
         assert "coverage" in panel.locator("#pf-inspect").text_content()
-        panel.locator("summary").click()
+        panel.get_by_text("Verified points and recent events").click()
+        panel.locator("#pf-limits summary").click()
+        assert panel.locator("#pf-limits input").count() == 10
+        trip = panel.locator("#pf-field-" + TRIP)
+        warning = panel.locator("#pf-field-" + WARNING)
+        apply = panel.locator("#pf-apply")
+        assert trip.input_value() == "27" and apply.is_disabled()
+        assert "1–30 A" in panel.inner_text() and "89 °C" in panel.inner_text()
+        assert "GH/s · Blank for auto" in panel.inner_text()
+        trip.fill("30.1")
+        apply.click()
+        assert not edits and not trip.evaluate("(el) => el.validity.valid")
+        trip.fill("30")
+        warning.fill("24.75")
+        page.evaluate("([m,s]) => BitaxePerformance.update([m], {[m.ip]:s})", [MINER, STATE])
+        assert warning.input_value() == "24.75" and trip.input_value() == "30"
+        assert panel.locator("#pf-trip-warning").is_visible()
+        assert "Apply 2 changes" in apply.text_content()
+        for wait in (dict(role="challenger"), dict(load_guard={"reason": "Pressure"}),
+                     dict(telemetry={"at": NOW - 60})):
+            page.evaluate("([m,s]) => BitaxePerformance.update([m], {[m.ip]:s})", [MINER, dict(STATE, **wait)])
+            assert apply.is_disabled()
+        page.evaluate("([m,s]) => BitaxePerformance.update([m], {[m.ip]:s})", [MINER, STATE])
+        assert apply.is_enabled() and trip.input_value() == "30"
         assert "2.020 TH/s" in panel.inner_text()
         for width in (1440, 800, 390):
             page.set_viewport_size(dict(width=width, height=1000))
             assert panel.evaluate("(node) => node.scrollWidth <= node.clientWidth + 1")
             if args.screenshots:
                 panel.screenshot(path=args.screenshots / f"{args.browser}-{width}.png")
+                panel.locator("#pf-limits").screenshot(path=args.screenshots / f"limits-{args.browser}-{width}.png")
+        apply.click()
+        panel.get_by_text("Waiting for fresh readings.").wait_for()
+        assert edits == [dict(revision="v1", changes={TRIP: 30, WARNING: 24.75})]
+        assert apply.is_disabled() and trip.is_disabled()
+        values = {**ACTIVE, **edits[0]["changes"]}
+        confirmed = dict(LIMITS, state="applied", revision="v2", active=values, saved=values,
+                         message="Applied at the current clock and voltage.")
+        render = "([m,s]) => BitaxePerformance.update([m], {[m.ip]:s})"
+        page.evaluate(render, [MINER, dict(STATE, live_limits=confirmed)])
+        assert trip.input_value() == "30" and trip.is_enabled() and apply.is_disabled()
+        assert "Applied" in panel.locator("#pf-limit-result").inner_text()
+        trip.fill("28")
+        panel.locator("#pf-undo").click()
+        assert trip.input_value() == "30" and apply.is_disabled()
+        trip.fill("28")
+        rejected = dict(LIMITS, revision="v3", state="rejected", message="Reading too high.")
+        page.evaluate(render, [MINER, dict(STATE, live_limits=rejected)])
+        assert trip.input_value() == "27" and "Reading too high." in panel.inner_text()
+        trip.fill("26")
+        page.evaluate(render, [MINER, dict(STATE, device_id="mac:020000000002")])
+        assert trip.input_value() == "27" and not panel.locator("#pf-limits").evaluate("(n) => n.open")
+        page.evaluate(render, [MINER, dict(STATE, live_limits=None)])
+        assert panel.locator("#pf-limits").is_hidden()
         degraded = dict(STATE, load_guard=dict(reason="Regulator warning"), pending_readback=True,
                         window=dict(domains=[520, 505, 515, 0], collapsed=[3]),
                         adjustment="<img src=x onerror=alert(1)>")

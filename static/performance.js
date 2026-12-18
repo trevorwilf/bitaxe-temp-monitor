@@ -7,6 +7,7 @@
     const periods = { '1h': 3600, '6h': 21600, '24h': 86400, '7d': 604800 };
     const number = (value, digits = 1, suffix = '') =>
         Number.isFinite(value) ? value.toFixed(digits) + suffix : '—';
+    const limit = (value, unit) => Number.isFinite(value) ? String(value) + unit : '—';
     const rate = value => number(value == null ? null : value / 1000, 3, ' TH/s');
     const duration = seconds => seconds >= 3600
         ? Math.floor(seconds / 3600) + 'h ' + Math.floor(seconds % 3600 / 60) + 'm'
@@ -36,6 +37,7 @@
     }
 
     function showStatus(state) {
+        window.BitaxeLiveLimits?.show(state);
         const m = state.telemetry || {}, w = state.window || {}, l = state.limits || {};
         const p = state.performance || {}, g = state.load_guard || {}, cooling = state.cooling || {};
         const age = m.at ? Date.now() / 1000 - m.at : null;
@@ -100,16 +102,16 @@
         } else add(domains, 'p', 'A complete window is needed for domain health.');
         if (m.at) {
             row(power, 'Regulator current', number(m.amps, 2, ' A'));
-            row(power, 'Warning / hard limit', number(l.current_a, 1, ' A') + ' / ' + number(l.hard_current_a, 1, ' A'));
+            row(power, 'Warning / hard limit', limit(l.current_a, ' A') + ' / ' + limit(l.hard_current_a, ' A'));
             if (w.forecast_a != null) {
                 const target = w.forecast_mhz ?? ('+' + w.next_step_mhz);
                 row(power, 'Estimate at ' + target + ' MHz', number(w.forecast_a, 2, ' A'), w.forecast_a >= l.current_a);
             }
-            row(power, 'Power budget / trip', number(l.power_w, 1, ' W') + ' / ' + number(l.hard_power_w, 1, ' W'));
+            row(power, 'Power budget / trip', limit(l.power_w, ' W') + ' / ' + limit(l.hard_power_w, ' W'));
             if (w.peak_power_w != null) {
                 row(power, 'Last window peak', number(w.peak_power_w, 2, ' W'), w.peak_power_w >= l.power_w);
             }
-            row(power, 'ASIC / regulator limits', number(l.asic_c, 0, '°C') + ' / ' + number(l.vr_c, 0, '°C'));
+            row(power, 'ASIC / regulator limits', limit(l.asic_c, '°C') + ' / ' + limit(l.vr_c, '°C'));
             row(power, 'Input voltage', number(m.input_mv, 0, ' mV'), m.input_mv < l.input_mv);
             row(power, 'ASIC / regulator now', number(m.asic_c, 1, '°C') + ' / ' + number(m.vr_c, 1, '°C'));
             if (w.asic_slope_c_per_min != null || w.vr_slope_c_per_min != null) {
@@ -293,12 +295,14 @@
     }
     window.BitaxePerformance = {
         update(miners, workers) {
-            states = workers;
             const previous = selector.value;
+            const previousRevision = states[previous]?.live_limits?.revision;
+            states = workers;
             const options = miners.filter(m => m.ip && m.mac);
             root.hidden = !options.length;
             if (!options.length) {
                 selector.replaceChildren();
+                window.BitaxeLiveLimits?.show({});
                 delete selector.dataset.options;
                 sequence++;
                 return;
@@ -312,6 +316,8 @@
                 selector.value = options.some(m => m.ip === previous) ? previous :
                     (options.find(m => states[m.ip]) || options[0]).ip;
             }
+            if (previous === selector.value && report &&
+                states[previous]?.live_limits?.revision !== previousRevision) renderReport();
             refresh(previous !== selector.value);
         }
     };

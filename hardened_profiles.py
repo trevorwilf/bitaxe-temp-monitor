@@ -315,6 +315,21 @@ class HardenedProfileRegistry:
         ).encode("utf-8")
         return hashlib.sha256(canonical).hexdigest()[:20]
 
+    def verification_active(self, point) -> bool:
+        with self._lock:
+            restore = self._context().get("restore_request") or {}
+            profile = self._profile(point, create=False) or {}
+            return bool(restore.get("status") not in {None, "completed", "cancelled"}
+                        or any((profile.get(name) or {}).get("pending")
+                               for name in ("restart_tests", "recovery_tests")))
+
+    def rebind_current(self, policy: OutputCurrentPolicy) -> None:
+        """Keep the former profile archive separate from a new current policy."""
+        with self._lock:
+            self.output_current_policy = policy
+            self.context_id = self._context_id(self.device_context, self.cooling_profile, policy)
+            self._ensure_context()
+
     def update_policy(self, policy: HardeningPolicy) -> None:
         with self._lock:
             self.policy = policy

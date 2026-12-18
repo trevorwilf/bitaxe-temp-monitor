@@ -6,6 +6,7 @@
     <title>Bitaxe Multi Autotuner</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <link rel="stylesheet" href="/static/performance.css">
+    <script defer src="/static/live-limits.js"></script>
     <script defer src="/static/performance.js"></script>
     <style>
         body { font-family: 'Inter', sans-serif; background-color: #111827; color: #f3f4f6; }
@@ -94,6 +95,20 @@
             <select id="pf-miner" aria-label="Performance history for miner"></select>
         </header>
         <div id="pf-warnings" role="status" hidden></div>
+        <details id="pf-limits" hidden>
+            <summary>Live tuning limits <span id="pf-limit-badge"></span></summary>
+            <form id="pf-limit-form" autocomplete="off">
+                <p id="pf-limit-note">Changes apply to the selected miner after a fresh safety check. The tuner keeps its clock and voltage and collects a new measurement window.</p>
+                <div id="pf-limit-groups"></div>
+                <p class="pf-note" id="pf-amp-note">Current is the regulator output. At the warning, the tuner stops increasing load. At the hard trip, it starts recovery. These controls leave AxeOS protection settings unchanged.</p>
+                <p id="pf-trip-warning" hidden>30 A is the firmware’s default fault threshold. The hardware may trip before the next five-second poll. The tuner defaults to 27 A.</p>
+                <div class="pf-limit-actions">
+                    <button type="submit" id="pf-apply" disabled>Apply limits</button>
+                    <button type="button" id="pf-undo" disabled>Discard edits</button>
+                    <span id="pf-limit-result" role="status"></span>
+                </div>
+            </form>
+        </details>
         <div class="pf-grid" id="pf-periods" role="group" aria-label="Chart time range">
             <button type="button" data-period="1h"><span>1 hour</span><strong>—</strong><small></small></button>
             <button type="button" data-period="6h"><span>6 hours</span><strong>—</strong><small></small></button>
@@ -2092,7 +2107,7 @@
 
             let headerHTML = `
                 <div class="flex flex-wrap items-center gap-3 mb-3">
-                    <div class="text-xs text-gray-400">Hash Cap is optional and in GH/s. The live optimizer stops climbing when it reaches the cap, but can qualify the real local maximum below it. The goal selector only controls manual Apply Best selection from historical CSV data.</div>
+                    <div class="text-xs text-gray-400">Use Live tuning limits under Sustained performance to edit a running Gamma. Hash Cap is optional and in GH/s. The live optimizer stops climbing when it reaches the cap, but can qualify the real local maximum below it. The goal selector only controls manual Apply Best selection from historical CSV data.</div>
                     <div class="ml-auto flex items-center gap-2">
                         <span class="text-sm">Apply Best goal:</span>
                         <select id="at-autotune_goal">
