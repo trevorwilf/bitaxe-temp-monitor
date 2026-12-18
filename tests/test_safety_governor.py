@@ -253,6 +253,99 @@ class WorkerTests(unittest.TestCase):
         self.run_polls(36)
         self.assertEqual(self.writes, [(800, 1175), (825, 1175)], self.messages[-6:])
 
+    def thermal_window(self, *, asic=30, vr=24, rise=0, tick=None, extra=None):
+        self.info.update(temp=asic, vrTemp=vr)
+        def trend(remaining):
+            i = 36 - remaining
+            self.info.update(temp=asic + i * rise / 12,
+                             vrTemp=vr + int(tick is not None and i >= tick))
+            if extra:
+                extra(i)
+        self.run_polls(36, on_poll=trend)
+        return self.writes[1:]
+
+    def test_cool_gentle_asic_rise_uses_full_step(self):
+        self.assertEqual(self.thermal_window(rise=0.204), [(825, 1175)], self.messages[-5:])
+
+    def test_one_settled_integer_regulator_tick_only_enables_clock(self):
+        self.assertEqual(self.thermal_window(rise=0.08, tick=19), [(825, 1175)], self.messages[-5:])
+        self.assertTrue(any("regulator temperature step settled" in m for m in self.messages))
+
+    def test_recent_tick_still_holds_for_settling(self):
+        self.assertEqual(self.thermal_window(tick=26), [])
+
+    def test_ongoing_regulator_warming_blocks_a_cool_bridge(self):
+        def another_tick(i):
+            if i >= 22:
+                self.info["vrTemp"] += 1
+        self.assertEqual(self.thermal_window(tick=11, extra=another_tick), [])
+
+    def test_cool_bridge_rejects_continuous_heat(self):
+        self.assertEqual(self.thermal_window(rise=0.40), [])
+
+    def test_cool_bridge_rejects_simultaneous_warming(self):
+        self.assertEqual(self.thermal_window(rise=0.2, tick=18), [])
+
+    def test_cool_bridge_respects_stricter_user_trend(self):
+        self.cfg["hypertune_max_vr_temperature_slope_c_per_min"] = 0.1
+        self.assertEqual(self.thermal_window(tick=18), [])
+
+    def test_cool_bridge_respects_small_step_limit(self):
+        self.miner["policy_overrides"]["hypertune_bridge_frequency_step_mhz"] = 5
+        self.assertEqual(self.thermal_window(tick=18), [])
+
+    def test_cool_bridge_preserves_warm_threshold(self):
+        self.assertEqual(self.thermal_window(asic=46, rise=0.2), [(805, 1175)])
+
+    def test_cool_bridge_does_not_waive_warm_vr_hold(self):
+        self.assertEqual(self.thermal_window(vr=55, tick=18), [])
+
+    def test_cool_bridge_does_not_waive_current_forecast(self):
+        self.info.update(current=19600)
+        self.assertEqual(self.thermal_window(tick=18), [])
+
+    def test_cool_bridge_does_not_waive_errors(self):
+        self.info.update(errorPercentage=0.6)
+        self.assertEqual(self.thermal_window(tick=18), [])
+
+    def test_cool_bridge_uses_the_whole_power_window(self):
+        def spike(i):
+            self.info["power"] = 31 if i == 8 else 26
+        self.assertEqual(self.thermal_window(tick=18, extra=spike), [])
+
+    def test_cool_bridge_rejects_accelerating_tail(self):
+        def heat(i):
+            if i > 30:
+                self.info["temp"] += (i - 30) * 0.10
+        self.assertEqual(self.thermal_window(tick=18, extra=heat), [])
+
+    def test_no_second_exception_for_repeated_regulator_rises(self):
+        self.info.update(temp=30, vrTemp=24)
+        def two_ticks(remaining):
+            i = 72 - remaining
+            self.info.update(vrTemp=24 + int(i >= 18) + int(i >= 54))
+        self.run_polls(72, on_poll=two_ticks)
+        self.assertEqual(self.writes, [(800, 1175), (825, 1175)], self.messages[-6:])
+
+    def test_plateau_cannot_be_converted_to_an_upward_voltage_write(self):
+        redirect = dict(allowed=True, redirected=True, point=OperatingPoint(800, 1180),
+                        reason="measured voltage floor")
+        with patch.object(autotune.TimingMarginController, "review_candidate", return_value=redirect) as review:
+            self.assertEqual(self.thermal_window(tick=18), [])
+            review.assert_called_once()
+        self.assertTrue(any("fully qualified voltage" in m for m in self.messages))
+
+    def test_cool_bridge_does_not_override_other_gates(self):
+        self.info.update(voltage=4800)
+        self.cfg["recovery_min_input_voltage_mv"] = 5000
+        self.assertFalse(any(f > 800 or v > 1175 for f, v in self.thermal_window(tick=18)))
+
+    def test_cool_bridge_respects_active_cooling_warning(self):
+        def warning(monitor, *_):
+            monitor.warning = "Check airflow"
+        with patch.object(autotune.CoolingMonitor, "compare", warning):
+            self.assertEqual(self.thermal_window(tick=18), [])
+
     def test_synthetic_ramp_reaches_floor_without_voltage_increases(self):
         def track(frequency, voltage):
             self.info.update(frequency=frequency, actualFrequency=frequency,

@@ -738,6 +738,23 @@ agreement, and errors no higher than half the configured maximum. Tier pairing,
 cooling pressure and recent failed probes keep the bridge on smaller steps.
 Learned voltage floors are approached one voltage step at a time.
 
+The usual fast-step temperature limit is 0.15 °C/min. During the fixed-voltage
+climb below `min_freq`, the controller can accept an ASIC trend up to 0.25 °C/min
+when the regulator stays flat. It can also recognize a single whole-degree
+regulator rise followed by at least 60 seconds of flat readings if the ASIC
+trend stays at or below 0.15 °C/min. This second case requires every other
+preflight check to pass. A regulator trend failure in the preceding window
+prevents consecutive exceptions. The raw measurements still govern profile
+qualification, recovery and voltage changes.
+
+Both cases require the full window to stay below 45 °C ASIC, 55 °C regulator
+and 30 W, with more than 20 °C and 30 °C of respective thermal headroom
+and power below 75% of the configured exploration budget. Measured and
+projected current must stay below both 20 A and 80% of the warning.
+Late warming, missing readings, active cooling warnings and stricter configured
+limits can prevent acceleration. The dashboard shows each sensor's last
+window trend and the frequency used for the current estimate.
+
 Three consecutive polls at the current warning or within 1 °C of either
 temperature ceiling trigger a protective reduction. Hard limits still act
 immediately. After a reduction, upward exploration waits at least five minutes

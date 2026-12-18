@@ -142,8 +142,45 @@ class CoolingMonitor:
         return {"rise": self.rise, "baseline_delta": self.baseline_delta, "warning": self.warning}
 
 
+def _settled_cool_bridge(o, samples, forecast, step, current_policy, max_temp, max_vr_temp, max_power):
+    """Extra evidence for fixed-voltage steps well below the search floor.
+
+    A single 1 C regulator tick near the middle of a three-minute window
+    fits a slope of about 0.5 C/min. Distinguish a plateau from continuing
+    heating. Never change the measurements used for recovery or qualification.
+    """
+    if (not samples or len(samples) != o.sample_count or forecast is None
+            or o.asic_temp_slope_c_per_min > 0.25 or o.vr_temp_slope_c_per_min > 0.52
+            or o.output_current_slope_a_per_min > 0.25):
+        return False
+    estimate = forecast.for_window(o, o.point.frequency_mhz + step, o.point.voltage_mv)
+    if not _finite(estimate) or estimate >= min(20, current_policy.warning_a * 0.8):
+        return False
+    for s in samples:
+        if (not all(_finite(s.get(k)) for k in ("ts", "asic_temp", "vr_temp", "power", "output_current_a"))
+                or not 0 < s["asic_temp"] < min(45, max_temp - 20)
+                or not 0 < s["vr_temp"] < min(55, max_vr_temp - 30)
+                or not 0 < s["power"] < min(30, max_power * 0.75)
+                or not 0 < s["output_current_a"] < min(20, current_policy.warning_a * 0.8)):
+            return False
+    if any(not 0 < b["ts"] - a["ts"] <= 8 for a, b in zip(samples, samples[1:])):
+        return False
+    # Reject an accelerating tail even if the whole-window slope is small.
+    tail = samples[-13:]
+    if (tail[-1]["ts"] - tail[0]["ts"] < 60
+            or max(s["asic_temp"] for s in tail[-3:]) - min(s["asic_temp"] for s in tail[:3]) > 0.25
+            or any(s["vr_temp"] != tail[-1]["vr_temp"] for s in tail)):
+        return False
+    vr = [s["vr_temp"] for s in samples]
+    if max(vr) == min(vr):
+        return True
+    return (o.asic_temp_slope_c_per_min <= 0.15
+            and float(vr[0]).is_integer() and vr[-1] == vr[0] + 1
+            and sum(a != b for a, b in zip(vr, vr[1:])) == 1)
+
+
 def measured_step(observation, *, fine, coarse, current_policy, max_temp,
-                  max_vr_temp, max_power, max_error_pct):
+                  max_vr_temp, max_power, max_error_pct, bridge_samples=(), forecast=None):
     """Allow a larger fixed-voltage probe only on stable, low-load hardware.
 
     Callers still own preflight, tier, recovery, and exact candidate checks.
@@ -167,12 +204,15 @@ def measured_step(observation, *, fine, coarse, current_policy, max_temp,
     if (o.window_duration_seconds < 175 or o.sample_count < 35
             or o.output_current_max_a <= 0
             or o.asic_temp_c >= max_temp - 6 or o.vr_temp_c >= max_vr_temp - 10
-            or max(o.asic_temp_slope_c_per_min, o.vr_temp_slope_c_per_min) > 0.15
             or o.power_w <= 0 or o.power_w >= max_power * 0.85
             or not 0 <= o.error_pct <= max_error_pct * 0.5
             or o.domain_min_max_ratio < 0.8 or o.expected_yield_ratio < 0.95
             or not clock_matches(o.point.frequency_mhz, o.actual_frequency_mhz, gamma601=True)
             or abs(o.actual_voltage_mv - o.point.voltage_mv) > 30):
+        return fine
+    if (max(o.asic_temp_slope_c_per_min, o.vr_temp_slope_c_per_min) > 0.15
+            and not _settled_cool_bridge(o, bridge_samples, forecast, coarse, current_policy,
+                                         max_temp, max_vr_temp, max_power)):
         return fine
     projected = o.output_current_max_a + max(0, o.output_current_slope_a_per_min)
     ceiling = current_step_limit(projected, current_policy.warning_a, fine)

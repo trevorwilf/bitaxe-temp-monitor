@@ -6946,15 +6946,19 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 log_callback(f"{bitaxe_ip} -> {cooling_monitor.warning}", "warning")
                 send_alert(config, "cooling_degradation", f"{bitaxe_ip} -> {cooling_monitor.warning}",
                            "warning", log_callback)
+            prior_vr_rise = "vr_temperature_trend" in window_status.get("failed_gates", ())
             window_status = {
                 "at": now, "ghs": tuning_observation.median_hashrate_ghs,
                 "p10_ghs": tuning_observation.p10_hashrate_ghs,
                 "error_pct": tuning_observation.error_pct, "failed_gates": preflight["failed_gates"],
+                "asic_slope_c_per_min": tuning_observation.asic_temp_slope_c_per_min,
+                "vr_slope_c_per_min": tuning_observation.vr_temp_slope_c_per_min,
                 "yield_ratio": tuning_observation.expected_yield_ratio,
                 "domains": tuning_observation.domain_hashrates_ghs,
                 "collapsed": tuning_observation.collapsed_domain_indexes,
                 "domain_ratio": tuning_observation.domain_min_max_ratio, "current_slope": window_slope_a,
                 "next_step_mhz": optimizer.policy.min_frequency_step_mhz,
+                "forecast_mhz": current_frequency + optimizer.policy.min_frequency_step_mhz,
                 "forecast_a": optimizer.current_forecast.for_window(
                     tuning_observation, current_frequency + optimizer.policy.min_frequency_step_mhz, current_voltage,
                 ) if current_policy else None,
@@ -7871,6 +7875,34 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 and (not undervolt_mode)
                 and not timing_decision.handled
             ):
+                # An exception for one settled VR tick is restricted to an
+                # otherwise fully eligible, fixed-voltage bridge. Keep the raw
+                # preflight for recovery, promotion, history and commissioning.
+                bridge_limit = max(1, _coerce_int(config.get(
+                    "hypertune_bridge_frequency_step_mhz")) or frequency_step)
+                ramp_step = min(adaptive_frequency_step, bridge_limit)
+                settled_tick = False
+                if (hypertune_mode == "active" and current_frequency < min_freq
+                        and can_optimize_now and not error_recovery_mode and not tier_list
+                        and not cooling_pressure_active and current_voltage >= min_volt
+                        and effective_max_frequency >= max_freq
+                        and timing_margin.bridge_clear(tuning_observation.point, bridge_limit, now)
+                        and timing_margin.active_trial is None and timing_margin.derating is None):
+                    cool_evidence = (not cooling_monitor.warning and not load_guard.reason
+                                     and not timing_margin.pending_rollback)
+                    ramp_step = measured_step(
+                        tuning_observation, fine=ramp_step,
+                        coarse=min(bridge_limit, optimizer.policy.coarse_frequency_step_mhz),
+                        current_policy=current_policy, max_temp=max_temp, max_vr_temp=max_vr_temp,
+                        max_power=max_watts, max_error_pct=configured_max_error_pct,
+                        bridge_samples=samples_list if cool_evidence else (),
+                        forecast=optimizer.current_forecast,
+                    )
+                    settled_tick = (
+                        cool_evidence and not prior_vr_rise and ramp_step > adaptive_frequency_step
+                        and preflight["failed_gates"] == ["vr_temperature_trend"]
+                        and preflight["effective_limits"]["max_vr_slope_c_per_min"] >= 0.25
+                    )
                 if avg_power > hard_max_watts or avg_temp > max_temp or avg_vr_temp > max_vr_temp:
                     # Average limits exceeded -> step down
                     reason_text = _format_exceeded_safety(avg_power, avg_temp, avg_vr_temp, hard_max_watts, max_temp, max_vr_temp)
@@ -8426,7 +8458,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 elif (
                     (not error_recovery_mode)
                     and can_optimize_now
-                    and (hypertune_mode != "active" or preflight["eligible"])
+                    and (hypertune_mode != "active" or preflight["eligible"] or settled_tick)
                     and avg_temp < (max_temp - max(2.0, temp_tolerance))
                     and avg_power < (max_watts * 0.95)
                     and (
@@ -8478,19 +8510,6 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         # Safe startup/recovery profiles may deliberately sit
                         # below the optimization floor. Re-enter that range in
                         # bounded steps while maintaining an appropriate voltage.
-                        bridge_limit = max(1, _coerce_int(config.get(
-                            "hypertune_bridge_frequency_step_mhz")) or frequency_step)
-                        ramp_step = min(adaptive_frequency_step, bridge_limit)
-                        if (hypertune_mode == "active" and not tier_list and not cooling_pressure_active
-                                and current_voltage >= min_volt and not quarantine_active
-                                and timing_margin.bridge_clear(tuning_observation.point, bridge_limit, now)
-                                and timing_margin.active_trial is None and timing_margin.derating is None):
-                            ramp_step = measured_step(
-                                tuning_observation, fine=ramp_step,
-                                coarse=min(bridge_limit, optimizer.policy.coarse_frequency_step_mhz),
-                                current_policy=current_policy, max_temp=max_temp, max_vr_temp=max_vr_temp,
-                                max_power=max_watts, max_error_pct=configured_max_error_pct,
-                            )
                         if hypertune_mode == "active" and not tier_list:
                             ramp_step = optimizer.current_forecast.safe_step(
                                 tuning_observation, ramp_step, min(frequency_step, ramp_step), current_policy,
@@ -8583,6 +8602,12 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                 )
                         else:
                             new_frequency = candidate_frequency
+                            window_status["settled_vr_tick"] = settled_tick and new_frequency > current_frequency
+                            if new_frequency > current_frequency and current_policy:
+                                window_status["next_step_mhz"] = new_frequency - current_frequency
+                                window_status["forecast_mhz"] = new_frequency
+                                window_status["forecast_a"] = optimizer.current_forecast.for_window(
+                                    tuning_observation, new_frequency, current_voltage)
                             if not ramp_step and current_policy:
                                 projected = window_status.get("forecast_a")
                                 detail = f"{projected:.2f} A" if projected is not None else "unknown"
@@ -8602,6 +8627,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                     f"{bitaxe_ip} -> Safe-start ramp: increasing frequency "
                                     f"to {new_frequency}MHz."
                                 )
+                                if settled_tick:
+                                    decision_note += " One regulator temperature step settled for a minute."
 
                     elif tier_list:
                         # With safe pairing enforced, step up along the tier table so
@@ -8726,6 +8753,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     now=now,
                 )
                 if not timing_candidate_review["allowed"]:
+                    window_status["settled_vr_tick"] = False
                     optimizer_was_managing = optimizer_managed_change
                     new_frequency = current_frequency
                     new_voltage = current_voltage
@@ -8785,6 +8813,11 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                             ),
                             "timing-margin evidence rejected the proposed candidate",
                         )
+                elif timing_candidate_review.get("redirected") and window_status.get("settled_vr_tick"):
+                    # Never repurpose a frequency-only plateau as voltage headroom.
+                    new_frequency, new_voltage = current_frequency, current_voltage
+                    window_status["settled_vr_tick"] = False
+                    decision_note = f"{bitaxe_ip} -> Holding for a fully qualified voltage window."
                 elif timing_candidate_review.get("redirected"):
                     redirected = timing_candidate_review["point"]
                     new_frequency = redirected.frequency_mhz

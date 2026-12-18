@@ -69,7 +69,9 @@
         if (g.reason) row(control, 'Recovery clearance', (g.clear_windows || 0) + ' / 2 windows');
         const explain = state.adjustment || state.last_reason;
         if (explain) add(control, 'p', explain.split(' -> ').pop());
-        if (w.failed_gates?.length) add(control, 'p', 'Blocked by ' + w.failed_gates.map(clean).join(', '), 'pf-bad');
+        if (w.failed_gates?.length && !w.settled_vr_tick) {
+            add(control, 'p', 'Blocked by ' + w.failed_gates.map(clean).join(', '), 'pf-bad');
+        }
         if (w.domains?.length) {
             const high = Math.max(1, ...w.domains);
             w.domains.forEach((value, i) => {
@@ -85,11 +87,18 @@
         if (m.at) {
             row(power, 'Regulator current', number(m.amps, 2, ' A'));
             row(power, 'Warning / hard limit', number(l.current_a, 1, ' A') + ' / ' + number(l.hard_current_a, 1, ' A'));
-            if (w.forecast_a != null) row(power, 'Estimate at +' + w.next_step_mhz + ' MHz', number(w.forecast_a, 2, ' A'), w.forecast_a >= l.current_a);
+            if (w.forecast_a != null) {
+                const target = w.forecast_mhz ?? ('+' + w.next_step_mhz);
+                row(power, 'Estimate at ' + target + ' MHz', number(w.forecast_a, 2, ' A'), w.forecast_a >= l.current_a);
+            }
             row(power, 'Power budget / trip', number(l.power_w, 1, ' W') + ' / ' + number(l.hard_power_w, 1, ' W'));
             row(power, 'ASIC / regulator limits', number(l.asic_c, 0, '°C') + ' / ' + number(l.vr_c, 0, '°C'));
             row(power, 'Input voltage', number(m.input_mv, 0, ' mV'), m.input_mv < l.input_mv);
             row(power, 'ASIC / regulator now', number(m.asic_c, 1, '°C') + ' / ' + number(m.vr_c, 1, '°C'));
+            if (w.asic_slope_c_per_min != null || w.vr_slope_c_per_min != null) {
+                row(power, 'Last trend · ASIC / regulator',
+                    number(w.asic_slope_c_per_min, 3) + ' / ' + number(w.vr_slope_c_per_min, 3, '°C/min'));
+            }
             const d = cooling.baseline_delta;
             if (d) add(power, 'p', 'Change at similar load of ' + number(d.watts, 1, ' W') +
                 '   ·   ASIC ' + number(d.asic_c, 1, '°C') + '   ·   VR ' + number(d.vr_c, 1, '°C'));

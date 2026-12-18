@@ -22,7 +22,8 @@ STATE = dict(
     telemetry=dict(at=NOW, asic_c=44.1, vr_c=49, watts=33, amps=24.14, ghs=2015,
                    actual_frequency_mhz=1000, actual_voltage_mv=1178, input_mv=5190,
                    required_samples=36, samples=18, window_kind="qualification"),
-    window=dict(domains=[500, 502, 513, 501], p10_ghs=1951, error_pct=0.09, forecast_a=24.73, next_step_mhz=5),
+    window=dict(domains=[500, 502, 513, 501], p10_ghs=1951, error_pct=0.09, forecast_a=24.73, next_step_mhz=5,
+                forecast_mhz=1005, asic_slope_c_per_min=0.082, vr_slope_c_per_min=0.469),
     performance=dict(verified_best=dict(**PAIR, ghs=2020), checkpoint_ready=True,
                      temperature_bands=[dict(**PAIR, band_c=40, ghs=2020)],
                      curve=[dict(**PAIR, peak_a=24.51, ghs=2020)]),
@@ -92,6 +93,8 @@ def main():
         assert panel.locator("svg").count() == 4
         assert panel.locator(".pf-bar").count() == 4
         assert "1.988 TH/s" in panel.inner_text()
+        assert "0.082 / 0.469°C/min" in panel.inner_text()
+        assert "Estimate at 1005 MHz" in panel.inner_text()
         for period in ("1h", "6h", "7d", "24h"):
             panel.locator('[data-period="' + period + '"]').click()
             panel.locator("svg").first.wait_for()
@@ -118,6 +121,11 @@ def main():
             status = "Emergency pause verified" if verified else "Emergency pause unverified"
             assert status in panel.locator("#pf-warnings").inner_text()
         assert panel.locator("img").count() == 0
+        for settled in (False, True):
+            trial = dict(STATE, window=dict(STATE["window"], settled_vr_tick=settled,
+                                            failed_gates=["vr_temperature_trend"]))
+            page.evaluate("([m,s]) => BitaxePerformance.update([m], {[m.ip]:s})", [MINER, trial])
+            assert ("Blocked by vr temperature trend" in panel.inner_text()) != settled
         page.evaluate("() => BitaxePerformance.update([], {})")
         assert panel.is_hidden()
         browser.close()
