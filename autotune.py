@@ -217,7 +217,9 @@ def get_performance_history(miner_reference: str, period="24h") -> dict:
         history = _active_histories.get(device_id)
     path = history.path if history else _history_path(cfg.get("logs_dir") or DEFAULT_LOGS_DIR, miner["mac"])
     try:
-        return history_report(path, time.time(), period, history.live if history else None)
+        return history_report(path, time.time(), period, history.live if history else None,
+                              device=device_id if not history or history.silicon else None,
+                              profile=history.silicon.key if history and history.silicon else None)
     except (sqlite3.Error, OSError, TypeError, json.JSONDecodeError) as exc:
         raise RuntimeError("History is temporarily unavailable.") from exc
 
@@ -2146,7 +2148,8 @@ def _capture_regulator_fault_evidence(bitaxe_ip):
 def apply_system_settings(bitaxe_ip, core_voltage, frequency, *,
                           output_current_policy=None, expected_mac=None,
                           expected_context_fingerprint=None, safety_limits=None,
-                          reduction_only=False, write_evidence=None, expected_before=None):
+                          reduction_only=False, write_evidence=None, expected_before=None,
+                          stop_event=None):
     """Set system parameters via Bitaxe API. Returns (success, message)."""
     settings = {"coreVoltage": core_voltage, "frequency": frequency}
     try:
@@ -2176,6 +2179,8 @@ def apply_system_settings(bitaxe_ip, core_voltage, frequency, *,
         denied = _upward_write_denial(live_info, core_voltage, frequency, output_current_policy, safety_limits)
         if denied:
             return False, f"{bitaxe_ip} -> Error setting system settings: {denied}"
+        if stop_event is not None and stop_event.is_set():
+            return False, f"{bitaxe_ip} -> Tuner stopped during readback. Settings request cancelled."
         if write_evidence is not None:
             write_evidence["previous"] = _setting_reference(live_info)
             write_evidence["in_flight"] = True
@@ -3492,6 +3497,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         hypertune_mode = "legacy"
 
     startup_system_info = get_system_info(bitaxe_ip)
+    if stop_event.is_set():
+        _unregister_worker(stop_event)
+        return
     if not isinstance(startup_system_info, dict):
         log_callback(
             f"{bitaxe_ip} -> Cannot verify the physical device identity; "
@@ -4474,7 +4482,11 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         "commission_required": active_commission_authorization_required,
         "recovery": [recovery_frequency, recovery_voltage],
     }
-    history = OperatingHistory(_history_path(logs_dir, normalized_mac), history_context, time.time())
+    history = OperatingHistory(
+        _history_path(logs_dir, normalized_mac), history_context, time.time(),
+        learn_silicon=bool(current_policy and hypertune_mode in {"active", "observe"}
+                           and capability_control_authorized),
+    )
     history.event(time.time(), "controller_start")
     metrics_context = _metrics_context(normalized_mac, capability_assessment.context, config, current_policy)
     resume_reason = "standard startup"
@@ -4518,6 +4530,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     def _apply_settings_logged(core_voltage, frequency, source, reason=""):
         """Correlate request, HTTP acknowledgement, and later telemetry readback."""
         nonlocal pending_setting_verification, rollback_retry
+        if stop_event.is_set():
+            return False, f"{bitaxe_ip} -> Tuner stopping. Settings request cancelled."
         if ((frequency > max_freq and frequency > current_frequency)
                 or (core_voltage > max_volt and core_voltage > current_voltage)):
             return False, f"{bitaxe_ip} -> Increase exceeds the active clock or voltage ceiling"
@@ -4607,11 +4621,15 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             rollback_retry = RollbackRetry()
         applied_ok, applied_msg = apply_system_settings(
             bitaxe_ip, int(core_voltage), int(frequency),
+            stop_event=stop_event,
             output_current_policy=current_policy,
             write_evidence=write_evidence,
             expected_mac=normalized_mac,
             expected_context_fingerprint=capability_assessment.context.get("fingerprint"),
-            reduction_only=source in {"timing_episode_deadline", "instantaneous_safety", "crash_recovery"},
+            reduction_only=(
+                source in {"timing_episode_deadline", "instantaneous_safety", "crash_recovery"}
+                or (source == "timing_margin" and frequency < current_frequency and core_voltage <= current_voltage)
+            ),
             safety_limits={"max_temp": max_temp - (optimizer.policy.temperature_guardband_c if exploring else 0),
                            "max_vr_temp": max_vr_temp - (optimizer.policy.vr_temperature_guardband_c if exploring else 0),
                            "fine_step_mhz": optimizer.policy.min_frequency_step_mhz if exploring else None,
@@ -4818,6 +4836,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             run_logger.new_id("restart-request") if run_logger is not None else None
         )
         payload = {"planned": bool(planned), "source": source, "reason": reason}
+        if stop_event.is_set():
+            return f"Error: {bitaxe_ip} -> Tuner stopping. Restart request cancelled."
         _event("restart_requested", payload, request_id=request_id)
         history.invalidate()
         request_started = time.monotonic()
@@ -7149,6 +7169,21 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 and startup_soak_complete
                 and active_commission_authorized
             )
+            if history.silicon:
+                optimizer.chip_caution = history.silicon.observe(
+                    history.db, history.context, now, tuning_observation,
+                    eligible=bool(
+                        can_optimize_now and controller is optimizer and not recovering
+                        and not recovery_tracker.hold and not cooling_monitor.warning
+                        and not load_guard.reason and not timing_margin.pending_rollback
+                        and not timing_margin.active_trial
+                        and not pool_disconnected(info) and not pending_setting_verification
+                        and window_peak_a and window_peak_a < current_policy.warning_a
+                        and window_peak_w and window_peak_w < max_watts
+                    ),
+                    qualified=history.last_qualified, failed_gates=preflight["failed_gates"],
+                    error_limit=configured_max_error_pct,
+                )
             _event(
                 "preflight_completed",
                 {
@@ -7766,12 +7801,20 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             timing_policy_active = bool(
                 timing_margin.policy.enabled and hypertune_mode == "active"
             )
+            retreat_frequency = None
+            if (timing_policy_active and can_optimize_now and optimizer.sustained_search and history.silicon
+                    and timing_margin.derating and not timing_margin.pending_rollback and not tier_list
+                    and current_frequency <= effective_max_frequency and not load_guard.reason):
+                retreat_frequency = history.silicon.recent_retreat(
+                    history.db, history.context, now, tuning_observation,
+                )
             timing_decision = timing_margin.observe(
                 tuning_observation,
                 active_mode=(hypertune_mode == "active"),
                 can_adjust=can_optimize_now,
                 now=now,
                 window_seconds=tuning_observation.window_duration_seconds,
+                retreat_frequency=retreat_frequency,
             )
             optimizer.learned_voltage_floors = tuple(timing_margin.learned_floor_entries()) if timing_policy_active else ()
             if observation_window_kind != "qualification" and not timing_decision.handled:
@@ -8056,6 +8099,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         bridge_samples=samples_list if cool_evidence else (),
                         forecast=optimizer.current_forecast,
                     )
+                    ramp_step = optimizer.chip_step(tuning_observation.point, ramp_step)
                     settled_tick = (
                         cool_evidence and not prior_vr_rise and ramp_step > adaptive_frequency_step
                         and preflight["failed_gates"] == ["vr_temperature_trend"]

@@ -14,6 +14,7 @@ import sqlite3
 import statistics
 
 from capabilities import clock_matches, verified_mining_pause
+from silicon import SiliconProfile, silicon_report
 
 
 PERIODS = {"1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800}
@@ -207,11 +208,12 @@ def _rollup(rows, events, now, period):
             "events": [e for e in events if e["at"] > now - span][-40:][::-1]}
 
 
-def history_report(path, now, period="24h", live=None):
+def history_report(path, now, period="24h", live=None, *, device=None, profile=None):
     """Read via a separate handle so web clients cannot interrupt the worker."""
     if period not in PERIODS:
         raise ValueError("Choose 1h, 6h, 24h or 7d.")
     rows, events = {}, []
+    silicon = None
     if Path(path).is_file():
         uri = Path(path).resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
@@ -221,18 +223,26 @@ def history_report(path, now, period="24h", live=None):
             events = [dict(at=t, kind=kind, frequency_mhz=f, voltage_mv=v) for t, kind, f, v in db.execute(
                 "SELECT at, kind, freq, volt FROM events WHERE at BETWEEN ? AND ? ORDER BY at",
                 (now - RETENTION, now))]
+            try:
+                silicon = silicon_report(db, device, now, profile)
+            except (sqlite3.Error, ValueError, TypeError, OverflowError):
+                silicon = {"warning": "Chip profile temporarily unavailable."}
     if live and live.get("end", 0) > now - RETENTION:
         rows[int(live["start"] // 60) * 60] = live
-    return _rollup([rows[k] for k in sorted(rows)], events, now, period)
+    result = _rollup([rows[k] for k in sorted(rows)], events, now, period)
+    if silicon:
+        result["silicon"] = silicon
+    return result
 
 
 class OperatingHistory:
     """One writer per physical device. History failure must not interrupt protection."""
 
-    def __init__(self, path, context, now):
+    def __init__(self, path, context, now, *, learn_silicon=False):
         self.path = path
         self.context = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
         self.db = None
+        self.silicon = None
         self.previous = None
         self.live = None
         self.last_prune = now
@@ -262,6 +272,8 @@ class OperatingHistory:
                 CREATE INDEX IF NOT EXISTS window_context ON windows(context, at);
             """)
             self._prune(now)
+            if learn_silicon:
+                self.silicon = SiliconProfile(self.db, context, now)
             # Single-use proof. Any later reattachment needs fresh continuous evidence.
             saved = self.db.execute("DELETE FROM checkpoint WHERE id=1 RETURNING payload").fetchone()
             if saved:
@@ -357,6 +369,11 @@ class OperatingHistory:
         self.points, self.bands, self.best = [], [], None
 
     def invalidate(self):
+        if self.silicon:
+            self.silicon.reset()
+        self._clear_checkpoint()
+
+    def _clear_checkpoint(self):
         self.streak = 0
         self.last_window = None
         self.checkpoint = None
@@ -388,8 +405,12 @@ class OperatingHistory:
             and clock_matches(f, o.actual_frequency_mhz, gamma601=True) and abs(o.actual_voltage_mv - v) <= 30
         )
         try:
-            if not qualified or not allow_checkpoint:
+            if not qualified:
                 self.invalidate()
+            elif not allow_checkpoint:
+                # Good Observe and below-floor windows can describe this ASIC.
+                # They must never produce a restart or live-reattachment proof.
+                self._clear_checkpoint()
             if qualified:
                 if allow_checkpoint:
                     contiguous = (self.last_window and self.last_window[0] == point
@@ -469,7 +490,8 @@ class OperatingHistory:
         self.best = max(self.bands, key=lambda r: r["ghs"], default=None)
 
     def status(self):
-        return dict(warning=self.error, verified_best=self.best, temperature_bands=self.bands,
+        return dict(warning=self.error or (self.silicon and self.silicon.warning),
+                    verified_best=self.best, temperature_bands=self.bands,
                     curve=sorted(self.points, key=lambda p: (p["frequency_mhz"], p["voltage_mv"])),
                     checkpoint_ready=self._saved, consecutive_windows=self.streak)
 

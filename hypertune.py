@@ -673,6 +673,7 @@ class HypertuneController:
         self.active_trial_id: Optional[str] = None
         self.hold_temperatures = None
         self.cooler_windows = 0
+        self.chip_caution = None
         self.store = QualifiedProfileStore(store_path)
 
     def apply_limits(self, limits, current_policy, point, reason):
@@ -685,6 +686,7 @@ class HypertuneController:
         self.max_error_pct = limits["error_pct"]
         self.output_current_policy = current_policy
         self.current_forecast.fit([])
+        self.chip_caution = None
         self.reset(point, reason, preserve_profiles=False)
 
     def update_policy(self, policy: OptimizerPolicy) -> None:
@@ -976,10 +978,25 @@ class HypertuneController:
             return floor
         return None
 
+    def chip_step(self, point, wanted):
+        """Approach a recently weak clock in fine steps at the affected VCORE."""
+        risk = self.chip_caution
+        if not self.sustained_search or not risk or risk["voltage_mv"] != point.voltage_mv:
+            return wanted
+        distance = risk["frequency_mhz"] - point.frequency_mhz
+        if distance <= 0 or distance > wanted:
+            return wanted
+        proven = (risk.get("confirmed_below_mhz") or 0) - point.frequency_mhz
+        if 0 < proven < distance and proven % 5 == 0:
+            return min(wanted, proven)
+        # Finish the next comparison below the troublesome setting. A later
+        # 5 MHz retest still needs the normal electrical and timing gates.
+        return min(wanted, max(5, ((distance - 1) // 5) * 5))
+
     def _sweep_span(self, o, wanted, runtime_max, target):
         """Select a comparison distance. Each individual write still moves only 5 MHz."""
         f, v = o.point.frequency_mhz, o.point.voltage_mv
-        limit = min(wanted, 25, runtime_max - f)
+        limit = self.chip_step(o.point, min(wanted, 25, runtime_max - f))
         if target and target > 0:
             # Do not use a wider trial to leap past an operator's hashrate cap.
             limit = min(limit, math.floor(f * (target / o.expected_hashrate_ghs - 1) + 1e-6))
@@ -1067,7 +1084,12 @@ class HypertuneController:
 
     @property
     def recheck_required(self):
-        return max(self.policy.qualification_windows, 6 * (2 ** min(2, self.recheck_misses)))
+        risk = self.chip_caution
+        cautious = (self.sustained_search and self.champion and risk
+                    and risk["voltage_mv"] == self.champion.voltage_mv
+                    and 0 < risk["frequency_mhz"] - self.champion.frequency_mhz <= 10)
+        return max(self.policy.qualification_windows, 12 if cautious else 6,
+                   6 * (2 ** min(2, self.recheck_misses)))
 
     def _recheck_maximum(self, o, runtime_max, target):
         """Permit another fixed-voltage comparison even in steady winter conditions."""
@@ -1186,6 +1208,7 @@ class HypertuneController:
             "headroom_probe_pending": self.headroom_probe_pending,
             "sustained_search": {
                 "enabled": self.sustained_search,
+                "chip_caution": self.chip_caution if self.sustained_search else None,
                 "target_mhz": self.sweep.target.frequency_mhz if self.sweep else None,
                 "verifying_promotion": bool(self.sweep and self.sweep.promoting),
                 "recheck_windows": self.recheck_windows,

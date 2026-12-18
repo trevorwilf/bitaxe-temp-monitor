@@ -617,11 +617,17 @@ def detect_miners(start_ip, end_ip):
         for found in discovered:
             mac = found["mac"]
             ip_str = found["ip"]
+            owner = _find_miner_index(config, ip_str)
             existing_idx = (
                 _find_miner_index(config, mac)
                 if mac
-                else _find_miner_index(config, ip_str)
+                else owner
             )
+            if owner is not None and owner != existing_idx:
+                if config["miners"][owner].get("mac") or existing_idx is not None:
+                    # Never merge the configuration of a different board at a reused IP.
+                    continue
+                existing_idx = owner
             if existing_idx is not None:
                 existing = config["miners"][existing_idx]
                 existing["ip"] = ip_str
@@ -1678,6 +1684,7 @@ def validate_miners(miners):
 
     validated = []
     identities = set()
+    hosts = set()
     for index, original in enumerate(miners, start=1):
         if not isinstance(original, dict):
             raise ValueError(f"Miner {index} must be an object.")
@@ -1729,6 +1736,9 @@ def validate_miners(miners):
         if identity in identities:
             raise ValueError(f"Miner {index}: duplicate miner identity {identity}.")
         identities.add(identity)
+        if miner["ip"] in hosts:
+            raise ValueError(f"Miner {index}: another miner already uses this address.")
+        hosts.add(miner["ip"])
 
         if enabled:
             try:
@@ -1766,7 +1776,7 @@ def add_miner(miner_type, ip, nickname=""):
     except (requests.exceptions.RequestException, ValueError):
         miner_info = None
 
-    mac = _normalize_mac((miner_info or {}).get("macAddr") or "")
+    mac = _normalize_mac((miner_info or {}).get("macAddr") or (miner_info or {}).get("mac") or "")
 
     derived_type = miner_type
     if str(miner_type).strip().lower() == "unknown":
@@ -1786,11 +1796,16 @@ def add_miner(miner_type, ip, nickname=""):
     result = {"created": False, "miner": None}
 
     def add_or_update(config):
+        owner = _find_miner_index(config, ip)
         existing_idx = (
             _find_miner_index(config, mac)
             if mac
-            else _find_miner_index(config, ip)
+            else owner
         )
+        if owner is not None and owner != existing_idx:
+            if config["miners"][owner].get("mac") or existing_idx is not None:
+                raise ValueError("Another miner already uses this address. Verify both MAC addresses.")
+            existing_idx = owner
         if existing_idx is not None:
             existing = config["miners"][existing_idx]
             existing["ip"] = ip

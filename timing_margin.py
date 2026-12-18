@@ -2317,7 +2317,7 @@ class TimingMarginController:
         )
 
     def _next_derate(
-        self, observation: TuningObservation, signals: dict, now: float
+        self, observation: TuningObservation, signals: dict, now: float, *, retreat_frequency=None
     ) -> TimingMarginDecision:
         if self._fully_healthy(signals):
             self.derating = None
@@ -2358,6 +2358,15 @@ class TimingMarginController:
         )
         self.phase = TimingMarginPhase.DERATE
         derate_context = str((self.derating or {}).get("reason") or "").strip()
+        if (self.output_current_policy and signals["domain_collapsed"]
+                and isinstance(retreat_frequency, int) and not self.pending_rollback
+                and self.min_frequency <= retreat_frequency < target.frequency_mhz
+                and 0 < observation.point.frequency_mhz - retreat_frequency <= 25
+                and target.voltage_mv == observation.point.voltage_mv):
+            recent = OperatingPoint(retreat_frequency, observation.point.voltage_mv)
+            if self.resume_allowed(recent, now):
+                target = recent
+                derate_context += " Returning to this miner's recent clean clock at the same VCORE."
         prefix = (
             f"{derate_context} "
             if derate_context
@@ -2382,6 +2391,7 @@ class TimingMarginController:
         can_adjust: bool,
         now: Optional[float] = None,
         window_seconds: Optional[float] = None,
+        retreat_frequency: Optional[int] = None,
     ) -> TimingMarginDecision:
         now = time.time() if now is None else float(now)
         self.current_point = observation.point
@@ -2418,7 +2428,7 @@ class TimingMarginController:
             return self._decision(True, "inconclusive", None, f"Timing diagnostic on hold. {problem}")
         self._remember_healthy(observation, signals, now)
         if self.derating is not None:
-            return self._next_derate(observation, signals, now)
+            return self._next_derate(observation, signals, now, retreat_frequency=retreat_frequency)
         if self._fully_healthy(signals):
             self.phase = TimingMarginPhase.IDLE
             return self._decision(

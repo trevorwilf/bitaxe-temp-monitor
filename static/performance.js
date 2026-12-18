@@ -1,4 +1,4 @@
-// Read-only, local charts. Keep history requests off the tuning control path.
+// Keep history requests off the tuning control path. Selection follows a MAC.
 (() => {
     'use strict';
     const root = document.getElementById('perf');
@@ -20,6 +20,8 @@
     const point = p => p ? p.frequency_mhz + ' MHz / ' + p.voltage_mv + ' mV' : '—';
     const clean = str => String(str || '').replaceAll('_', ' ');
     let states = {}, period = '24h', report, lastRequest = 0, sequence = 0, loadError = '';
+    const pending = new Set();
+    const identity = m => m.device_id || 'mac:' + m.mac.replace(/[:-]/g, '').toLowerCase();
 
     function add(parent, tag, text, cls) {
         const node = document.createElement(tag);
@@ -34,6 +36,97 @@
         add(line, 'span', key);
         add(line, 'span', value, alert ? 'pf-bad' : '');
         return line;
+    }
+
+    function fleet(miners, workers) {
+        const list = el('fleet');
+        list.hidden = miners.length < 2;
+        el('stop-note').hidden = list.hidden;
+        list.replaceChildren();
+        if (list.hidden) return;
+        for (const m of miners) {
+            const id = identity(m), s = states[id], run = workers?.[id];
+            const name = m.nickname || m.ip;
+            const card = add(list, 'div', null, 'pf-unit');
+            const view = add(card, 'button', null, 'pf-select');
+            view.type = 'button';
+            view.value = id;
+            view.setAttribute('aria-pressed', String(selector.value === id));
+            add(view, 'strong', name);
+            add(view, 'span', m.ip + ' · ' + m.mac.slice(-5));
+            add(view, 'span', s?.current_point ? point(s.current_point) + ' · ' + rate(s.telemetry?.ghs)
+                : m.enabled ? 'Saved ceiling ' + number(m.max_freq, 0, ' MHz') : 'Awaiting setup');
+            view.onclick = () => {
+                selector.value = id;
+                refresh(true);
+            };
+            const actions = add(card, 'div', null, 'pf-unit-actions');
+            const status = run === 'stopping' ? 'Stopping' : s ? clean(s.phase || s.mode)
+                : run ? 'Starting' : workers ? 'Stopped' : 'Status unavailable';
+            add(actions, 'span', status);
+            const setup = add(actions, 'button', 'Settings');
+            setup.setAttribute('aria-label', 'Settings for ' + name + ' · ' + m.ip);
+            setup.onclick = () => openAutotunerSettings(id);
+            const action = run ? 'stop' : 'start';
+            const button = add(actions, 'button', run ? 'Stop tuner' : 'Start tuner');
+            button.setAttribute('aria-label', button.textContent + ' for ' + name + ' · ' + m.ip);
+            button.disabled = !workers || run === 'stopping' || (!run && !m.enabled) || pending.has(id);
+            button.onclick = async () => {
+                if (pending.has(id)) return;
+                pending.add(id);
+                button.disabled = true;
+                const feedback = el('action-message');
+                feedback.hidden = false;
+                const label = name + ' · ' + m.ip + ' · ';
+                feedback.textContent = label + 'Requesting ' + action;
+                try {
+                    const result = await apiCall('/api/autotune/workers/' + encodeURIComponent(id) + '/' + action,
+                        {method: 'POST'});
+                    feedback.textContent = label + result.message;
+                } catch (e) { feedback.textContent = label + e.message; }
+                finally { pending.delete(id); unifiedRefresh(); }
+            };
+        }
+    }
+
+    function chipProfile(profile) {
+        const box = el('chip'), header = el('chip-summary'), body = el('chip-table');
+        header.replaceChildren();
+        body.replaceChildren();
+        box.hidden = !profile;
+        if (!profile) return;
+        const points = profile.points || [];
+        el('chip-count').textContent = profile.count ? '· ' + profile.count +
+            (profile.count === 1 ? ' measured combination' : ' measured combinations') : '';
+        if (profile.warning) return add(header, 'p', profile.warning, 'pf-bad');
+        if (!points.length) return add(header, 'p', 'Waiting for a complete window with accepted shares.');
+        if (profile.best) {
+            const p = profile.best;
+            add(header, 'strong', 'Best confirmed · ' + rate(p.ghs) + ' at ' + point(p) +
+                ' · ' + p.band_c + '–' + (p.band_c + 5) + '°C');
+        } else add(header, 'p', 'No confirmed point in the last 30 days.');
+        if (points.length < profile.count) add(header, 'p', 'Showing the ' + points.length + ' most recent results.');
+        const table = add(body, 'table'), head = add(add(table, 'thead'), 'tr'), rows = add(table, 'tbody');
+        for (const label of ['Clock', 'Voltage', 'ASIC', 'Evidence', 'Clean / issues', 'Weak domains',
+                             'High errors', 'Rate', 'Change', 'Mean power', 'Peak current', 'Last seen']) {
+            add(head, 'th', label).scope = 'col';
+        }
+        for (const p of points) {
+            const tr = add(rows, 'tr');
+            add(tr, 'td', p.frequency_mhz + ' MHz');
+            add(tr, 'td', p.voltage_mv + ' mV' + (p.lowest_confirmed ? ' · lowest' : ''));
+            add(tr, 'td', p.band_c + '–' + (p.band_c + 5) + '°C');
+            add(tr, 'td', p.state, 'pf-evidence pf-' + p.state);
+            add(tr, 'td', p.good + ' / ' + p.issues + ' · ' + number(p.clean_pct, 1, '%'));
+            add(tr, 'td', p.weak_domains.map(d => 'D' + d).join(', ') || '—');
+            add(tr, 'td', String(p.errors));
+            add(tr, 'td', rate(p.ghs));
+            add(tr, 'td', (p.change_pct > 0 ? '+' : '') + number(p.change_pct, 2, '%'));
+            add(tr, 'td', number(p.watts, 2, ' W'));
+            add(tr, 'td', number(p.peak_a, 2, ' A'));
+            add(tr, 'td', new Date(p.last_at * 1000).toLocaleString());
+            for (const cell of tr.cells) cell.dataset.label = head.cells[cell.cellIndex].textContent;
+        }
     }
 
     function showStatus(state) {
@@ -71,6 +164,12 @@
         if (g.reason) row(control, 'Recovery clearance', (g.clear_windows || 0) + ' / 2 windows');
         const search = state.sustained_search;
         if (search?.enabled) {
+            if (search.chip_caution) {
+                const c = search.chip_caution;
+                add(control, 'p', 'Approaching ' + point(c) + ' in smaller steps after ' + c.reason +
+                    ' on this miner.' + (c.confirmed_below_mhz ?
+                    ' The last confirmed clock below it was ' + c.confirmed_below_mhz + ' MHz.' : ''));
+            }
             if (search.target_mhz != null) {
                 row(control, search.verifying_promotion ? 'Verifying winner' : 'Comparison target',
                     number(search.target_mhz, 0, ' MHz'));
@@ -209,6 +308,7 @@
     }
 
     function renderReport() {
+        chipProfile(report?.silicon);
         const history = report?.summaries || {}, focus = history[period];
         for (const button of el('periods').children) {
             const key = button.dataset.period, sample = history[key];
@@ -264,6 +364,12 @@
     }
 
     async function refresh(force) {
+        if (force) {
+            loadError = '';
+            for (const button of el('fleet').querySelectorAll('.pf-select')) {
+                button.setAttribute('aria-pressed', String(button.value === selector.value));
+            }
+        }
         showStatus(states[selector.value] || {});
         if (!force && Date.now() - lastRequest < 55000) return;
         lastRequest = Date.now();
@@ -294,28 +400,34 @@
         };
     }
     window.BitaxePerformance = {
-        update(miners, workers) {
+        update(miners, workers, lifecycle) {
             const previous = selector.value;
             const previousRevision = states[previous]?.live_limits?.revision;
-            states = workers;
+            states = {};
             const options = miners.filter(m => m.ip && m.mac);
+            for (const m of options) {
+                const worker = workers[m.ip], id = identity(m);
+                if (worker?.device_id === id) states[id] = worker;
+            }
             root.hidden = !options.length;
             if (!options.length) {
                 selector.replaceChildren();
                 window.BitaxeLiveLimits?.show({});
                 delete selector.dataset.options;
+                report = null;
                 sequence++;
                 return;
             }
-            const labels = options.map(m => [m.ip, m.nickname ? m.nickname + ' · ' + m.ip : m.ip]);
+            const labels = options.map(m => [identity(m), m.nickname ? m.nickname + ' · ' + m.ip : m.ip]);
             const saved = JSON.stringify(labels);
             if (selector.dataset.options !== saved) {
                 selector.replaceChildren();
-                for (const [ip, label] of labels) add(selector, 'option', label).value = ip;
+                for (const [id, label] of labels) add(selector, 'option', label).value = id;
                 selector.dataset.options = saved;
-                selector.value = options.some(m => m.ip === previous) ? previous :
-                    (options.find(m => states[m.ip]) || options[0]).ip;
+                selector.value = labels.some(([id]) => id === previous) ? previous :
+                    identity(options.find(m => states[identity(m)]) || options[0]);
             }
+            fleet(options, lifecycle);
             if (previous === selector.value && report &&
                 states[previous]?.live_limits?.revision !== previousRevision) renderReport();
             refresh(previous !== selector.value);

@@ -15,6 +15,14 @@ NOW = int(time.time())
 MINER = dict(ip=HOST, mac="02:00:00:00:00:01", nickname="Gamma test bench", type="Gamma", enabled=True)
 PAIR = dict(frequency_mhz=1000, voltage_mv=1185)
 DEVICE = "mac:020000000001"
+OTHER = "mac:020000000002"
+MINER.update(device_id=DEVICE, mode="active", max_freq=1200, recovery_freq=575, recovery_volt=1175,
+             policy_overrides=dict(hypertune_sustained_search_enabled=True,
+                                   hypertune_require_commission_for_active=False, regulator_current_hard_limit_a=29,
+                                   hypertune_cooling_profile="bench", fan_telemetry_enabled=False))
+SECOND = dict(MINER, device_id=OTHER, mac="02:00:00:00:00:02", nickname="Second Gamma", ip="192.0.2.11",
+              enabled=True, mode="observe", max_freq=900, recovery_freq=525, recovery_volt=1150,
+              policy_overrides={"hypertune_voltage_step_mv": 5, "regulator_current_hard_limit_a": 26})
 TRIP = "regulator_current_hard_limit_a"
 WARNING = "regulator_current_warning_a"
 ACTIVE = dict(max_freq=1200, max_volt=1340, target_hashrate=2400, max_error_pct=1,
@@ -40,7 +48,7 @@ STATE = dict(
 )
 
 
-def fixture(period):
+def fixture(period, device=DEVICE):
     periods = {"1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800}
     samples = []
     for i in range(120):
@@ -59,7 +67,13 @@ def fixture(period):
             coverage_pct=99.8, seconds=seconds, difficulty_coverage_pct=98.3, accepted=13241, rejected=3,
             zero_hash_seconds=25, offline_seconds=50, unknown_seconds=0, pool_down_seconds=0,
             recovering_seconds=302, restarting_seconds=30, events=dict(planned_restart=1))
-    return dict(period=period, summaries=summaries, series=samples,
+    best = dict(PAIR, frequency_mhz=1000 if device == DEVICE else 880, state="confirmed", band_c=40,
+                lowest_confirmed=True, good=36, issues=0, clean_pct=100, errors=0, weak_domains=[],
+                ghs=2020 if device == DEVICE else 1780,
+                peak_a=23.75, watts=33.2, last_at=NOW-3600, change_pct=-0.48)
+    weak = dict(best, frequency_mhz=best["frequency_mhz"]+10, state="recheck", lowest_confirmed=False,
+                good=1, issues=2, clean_pct=33.3, errors=1, weak_domains=[3], change_pct=None)
+    return dict(period=period, summaries=summaries, series=samples, silicon=dict(best=best, points=[weak, best], count=2),
                 events=[dict(at=NOW-900, kind="reattached", **PAIR)])
 
 
@@ -74,6 +88,9 @@ def main():
     errors = []
     requests = []
     edits = []
+    fleet = [MINER]
+    running = {DEVICE: "running"}
+    saves, actions = [], []
 
     def respond(route):
         url = urlparse(route.request.url)
@@ -81,18 +98,34 @@ def main():
             route.fulfill(status=200, content_type="application/javascript", body="")
         elif url.path == "/":
             route.fulfill(path=ROOT / "templates/index.html")
-        elif url.path in {"/static/performance.js", "/static/performance.css", "/static/live-limits.js"}:
+        elif url.path in {"/static/performance.js", "/static/performance.css", "/static/live-limits.js",
+                           "/static/miner-settings.js"}:
             route.fulfill(path=ROOT / url.path[1:])
         elif unquote(url.path) == "/api/autotune/limits/" + DEVICE and route.request.method == "PATCH":
             edits.append(route.request.post_data_json)
             route.fulfill(status=202, json=dict(LIMITS, state="pending", pending=edits[-1]["changes"],
                                                 message="Waiting for fresh readings."))
-        elif url.path == "/api/performance/" + HOST:
+        elif unquote(url.path) in ("/api/performance/" + DEVICE, "/api/performance/" + OTHER):
             period = parse_qs(url.query)["period"][0]
             requests.append(period)
-            route.fulfill(json=fixture(period))
+            route.fulfill(json=fixture(period, unquote(url.path).split("/")[-1]))
+        elif unquote(url.path) == "/api/autotune/settings/" + OTHER and route.request.method == "PATCH":
+            saves.append(route.request.post_data_json)
+            fleet[1] = dict(fleet[1], **saves[-1]["changes"])
+            if not fleet[1]["max_error_pct"]:
+                fleet[1]["max_error_pct"] = 1.25
+            route.fulfill(json=dict(miner=fleet[1]))
+        elif unquote(url.path).startswith("/api/autotune/workers/") and route.request.method == "POST":
+            device, action = unquote(url.path).split("/")[-2:]
+            actions.append((device, action))
+            if action == "start":
+                running[device] = "running"
+            else:
+                running.pop(device)
+            route.fulfill(json={"message": "OK"})
         else:
-            data = {"/api/miners": [MINER], "/api/autotune/status": {"miners": {HOST: STATE}, "active": True},
+            data = {"/api/miners": fleet, "/api/settings": {"miners": fleet},
+                    "/api/autotune/status": {"miners": {HOST: STATE}, "active": True, "workers": running},
                     "/api/logs": [], "/api/wallets": {"wallets": []}, "/api/pools": {"pool_groups": []}}
             route.fulfill(json=data.get(url.path, {}))
 
@@ -192,7 +225,7 @@ def main():
         assert trip.input_value() == "27" and "Reading too high." in panel.inner_text()
         trip.fill("26")
         page.evaluate(render, [MINER, dict(STATE, device_id="mac:020000000002")])
-        assert trip.input_value() == "27" and not panel.locator("#pf-limits").evaluate("(n) => n.open")
+        assert panel.locator("#pf-limits").is_hidden() and trip.count() == 0
         page.evaluate(render, [MINER, dict(STATE, live_limits=None)])
         assert panel.locator("#pf-limits").is_hidden()
         degraded = dict(STATE, load_guard=dict(reason="Regulator warning"), pending_readback=True,
@@ -212,6 +245,65 @@ def main():
                                             failed_gates=["vr_temperature_trend"]))
             page.evaluate("([m,s]) => BitaxePerformance.update([m], {[m.ip]:s})", [MINER, trial])
             assert ("Blocked by vr temperature trend" in panel.inner_text()) != settled
+        fleet.append(SECOND)
+        page.evaluate("() => unifiedRefresh()")
+        panel.locator("#pf-chip summary").click()
+        assert "1000 MHz" in panel.locator("#pf-chip-table").inner_text()
+        assert "1185 mV · lowest" in panel.locator("#pf-chip-table").inner_text()
+        assert "D3" in panel.locator("#pf-chip-table").inner_text()
+        for width in (1440, 800, 390):
+            page.set_viewport_size(dict(width=width, height=1050))
+            assert panel.evaluate("(node) => node.scrollWidth <= node.clientWidth + 1")
+            if args.screenshots:
+                panel.locator("#pf-fleet").screenshot(path=args.screenshots / f"fleet-{args.browser}-{width}.png")
+                panel.locator("#pf-chip").screenshot(path=args.screenshots / f"profile-{args.browser}-{width}.png")
+        panel.locator("#pf-limits summary").click()
+        trip.fill("28")
+        panel.locator("#pf-fleet .pf-select").last.click()
+        assert panel.locator("#pf-miner").input_value() == OTHER
+        assert panel.locator("#pf-limits").is_hidden()
+        panel.locator("#pf-chip-summary").get_by_text("1.780 TH/s", exact=False).wait_for()
+        assert "1000 MHz" not in panel.locator("#pf-chip-table").inner_text()
+        panel.locator("#pf-miner").select_option(DEVICE)
+        assert trip.input_value() == "27" and len(edits) == 1
+        panel.get_by_role("button", name="Settings for Second Gamma").click()
+        modal = page.locator("#autotuner-settings-modal")
+        modal.wait_for()
+        assert modal.locator("#at-save-all").is_disabled()
+        assert modal.locator("#at-max_freq-0").is_disabled()
+        modal.locator("#at-max_freq-1").fill("975")
+        modal.locator("#at-search-1").select_option("true")
+        modal.locator("#at-fan-1").select_option("true")
+        modal.locator("#at-cooling-1").fill("stock")
+        modal.locator("#at-cooling-1").press("Tab")
+        for width in (390, 1440):
+            page.set_viewport_size(dict(width=width, height=1050))
+            assert modal.locator("#autotuner-settings-form").evaluate("(n) => n.scrollWidth <= n.clientWidth + 1")
+            if args.screenshots:
+                modal.locator(".modal-content").screenshot(path=args.screenshots / f"settings-{args.browser}-{width}.png")
+        modal.locator("#at-save-1").click()
+        modal.get_by_text("Saved Second Gamma", exact=False).wait_for()
+        assert modal.locator("#at-max_error_pct-1").input_value() == "1.25"
+        assert len(saves) == 1 and saves[0]["original"] == SECOND and saves[0]["changes"]["max_freq"] == 975
+        assert saves[0]["changes"]["policy_overrides"] == dict(SECOND["policy_overrides"],
+                                                               hypertune_sustained_search_enabled=True,
+                                                               fan_telemetry_enabled=True, hypertune_cooling_profile="stock")
+        modal.locator(".at-unit summary").first.click()
+        modal.get_by_text("Copy settings").first.click()
+        modal.get_by_text("Paste as Observe").click()
+        assert modal.locator("#at-mode-1").input_value() == "observe"
+        assert modal.locator("#at-max_freq-1").input_value() == "1200"
+        assert modal.locator("#at-fan-1").input_value() == "true"
+        assert modal.locator("#at-cooling-1").input_value() == "stock"
+        assert modal.locator("#at-recovery_freq-1").input_value() == "525"
+        assert modal.locator("#at-recovery_volt-1").input_value() == "1150"
+        assert modal.locator("#at-policy_overrides-1").evaluate("(n) => JSON.parse(n.value)") == saves[0]["changes"]["policy_overrides"]
+        modal.locator(".close").click()
+        panel.get_by_role("button", name="Start tuner for Second Gamma").click()
+        panel.get_by_role("button", name="Stop tuner for Second Gamma").click()
+        panel.get_by_role("button", name="Start tuner for Second Gamma").wait_for()
+        assert actions == [(OTHER, "start"), (OTHER, "stop")]
+        assert list(running) == [DEVICE]
         page.evaluate("() => BitaxePerformance.update([], {})")
         assert panel.is_hidden()
         browser.close()

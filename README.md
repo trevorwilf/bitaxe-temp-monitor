@@ -243,7 +243,7 @@ Start the controller and open the web interface before enabling automatic tuning
    - Review every recovery and tuning limit before permitting writes.
    - Keep automatic hardened-profile restart tests disabled until the full staged
      workflow has been validated.
-5. Save both dialogs, then select **Start Autotuner**.
+5. Save both dialogs, then select **Start enabled tuners**.
 
 The default example miner is disabled and uses placeholder identity and settings.
 Replace it with data from the actual device; never enable the placeholder.
@@ -304,12 +304,78 @@ group using the node's LAN hostname/IP and Stratum port; no code change is requi
 | **Commission** | Yes, but only bounded and reversible tests. | Prove that this exact MAC/firmware/cooling context can accept verified writes and return safely; create the receipt required by Active. | Usually several evidence windows; bounded by the configured two-hour maximum. |
 | **Active** | Yes, within every configured safety, recovery, authorization, capability, and readback gate. | Bridge safely from the commissioned anchor, find maximum TH/s, harden it, and then optimize efficiency. | Continuous. |
 
-Changing a miner's mode does not change an already-running worker. Use this sequence:
+Changing mode requires a fresh worker for that miner. With more than one miner,
+use **Stop tuner** on its card, wait for **Stopped**, select **Settings**, change
+the mode, then select **Save this miner** and **Start tuner**. With one miner,
+use **Stop all tuners**, **AutoTuner Settings** and **Start enabled tuners**.
 
-1. Select **Stop Autotuner**.
-2. Open **AutoTuner Settings**.
-3. Change the per-miner mode and save.
-4. Select **Start Autotuner**.
+### Add another Gamma 601 while the first keeps tuning
+
+1. In the web dashboard, choose **Add Miner** and supply the new host. Check the
+   MAC address on the new card. A new miner is disabled and starts in Observe
+   mode. Each miner needs its own address even when the names and models match.
+2. Open **Settings** on the new card. Enable it, choose its own frequency,
+   VCORE, temperature, power and error limits, and verify **Fan monitoring** and
+   **Cooling profile**. Leave recovery fields blank for the firmware defaults.
+   **Paste as Observe** copies proposed tuning values and the sustained search
+   selection. The receiving miner keeps its own enabled flag, recovery pair,
+   cooling, current guards, other advanced policies and all learned history.
+   Review the proposed limits before saving.
+3. Choose **601 sustained search** if desired. The search requires verified
+   Gamma 601 current readings, 5 MHz fine steps and VCORE steps of at most
+   5 mV. Use 180-second windows with five-second samples. The per-miner
+   setting overrides the global default. Observe can collect evidence before
+   Active search begins.
+4. Select **Save this miner** and then **Start tuner** on that card. Follow the
+   normal commissioning workflow for the new MAC. A neighboring 601's receipt,
+   successful settings, failures and learned voltage floors cannot authorize it.
+
+**Start enabled tuners** fills in missing workers without resetting an existing
+search. **Stop tuner** stops the controller for that board and leaves the miner
+hashing at its current settings. The controller stops applying protection once
+the worker exits. **Stop all tuners** addresses the whole group. When headless
+autostart is enabled, the supervisor checks each worker independently. A manual
+stop or individual settings save is respected until an explicit start or a
+controller restart. Disable a miner to keep it out of future group starts.
+
+### Reading a Gamma 601 chip profile
+
+Select the miner in **Sustained performance** and expand **Chip profile**.
+The selection follows the MAC across address changes. Each profile covers one
+firmware and cooling configuration. It starts collecting on the first run of
+this version. Its daily summaries span up to 365 UTC calendar days, separately
+from the seven-day chart. The table shows the 96 most recent combinations of
+clock, requested voltage and 5°C ASIC temperature band.
+
+| Indicator | Meaning |
+|---|---|
+| Observed | Evidence is available but no three consecutive clean windows have confirmed this combination. |
+| Confirmed | Three consecutive full, healthy windows in the same band, most recently within 30 days, with no later qualifying problem. |
+| Lowest | Lowest recently confirmed voltage observed for this clock and band. Lower voltages may be untested. |
+| Recheck | An observed weak domain or excessive errors need fresh confirmation. |
+| Historical | The last confirmation is older than 30 days. |
+| Clean / issues | Counts and the clean percentage among classified windows. Excludes missing telemetry, unsettled trials, recovery, short windows and windows without accepted work or with rejected shares. This fraction describes recorded samples and cannot predict the next trial. |
+| Change | Mean clean hashrate during the last seven UTC days compared with older results at the same clock, voltage and temperature band. Both periods need three clean samples. Power, cooling and workload can also affect the difference. |
+
+With sustained search enabled, a recent weak domain or excessive errors at the
+same voltage can shorten a proposed clock increase or comparison. The controller
+prefers a recently confirmed intermediate clock in the same temperature band,
+then approaches the problem area in fine steps. A nearby issue within 10 MHz
+requires at least 12 stable windows for an ordinary steady-state recheck.
+Reconfirmation in the affected band, both ASIC and regulator cooling by 5°C,
+or seven days of age retire that extra caution for the applicable conditions.
+The normal electrical, thermal, readback, recovery and timing protections still
+apply. History cannot request a voltage change, enlarge an upward step, skip a cooldown,
+create a restart checkpoint or raise a ceiling. A live limit change starts a
+fresh decision context while keeping the historical display.
+
+If the timing controller is already reducing frequency and a domain is still
+down, sustained search can return directly to the highest clean clock up to
+25 MHz below the current one. It needs a full clean window from that miner in
+the past hour at the same VCORE, within 5°C ASIC and 7°C regulator temperature,
+with no later recorded failure at that point. This shortcut is disabled during
+voltage trials, pending rollbacks and tiered tuning. A fresh device check
+prevents a downward move from raising either setting if the miner has changed.
 
 ### Recommended staged workflow
 
@@ -485,7 +551,7 @@ Important local evidence includes:
 | Path | Contents |
 |---|---|
 | `logs/autotune_metrics-<MAC>.csv` | One row per completed observation window. |
-| `logs/performance-<MAC>.sqlite3` | Minute summaries, events, recent verified points and a single-use controller restart checkpoint. |
+| `logs/performance-<MAC>.sqlite3` | Minute summaries, events, recent verified points, Gamma 601 chip history and a single-use controller restart checkpoint. |
 | `logs/recovery-state-<MAC>.json` | Current persistent recovery state. |
 | `logs/recovery-events-<MAC>.jsonl` | Append-only recovery audit trail. |
 | `logs/commission-receipt-<MAC>.json` | Active authorization receipt. |
@@ -502,6 +568,16 @@ The following read-only endpoints are useful for automation and troubleshooting:
 - `GET /api/miners`
 - `GET /api/capabilities`
 - `GET /api/hardened-profiles/<MAC-or-device-id>`
+
+For individual control, use the canonical `device_id` returned by
+`GET /api/miners`. The `workers` map in `GET /api/autotune/status` identifies
+running and stopping threads, including startup before telemetry is available.
+Use `POST /api/autotune/workers/<device_id>/start` or
+`POST /api/autotune/workers/<device_id>/stop`. Wait for the worker to disappear
+before editing a stopped miner with `PATCH /api/autotune/settings/<device_id>`.
+Send the unchanged miner row as `original` and the tuning fields to edit as
+`changes`. A stale row, active worker or concurrent stop returns HTTP 409.
+For a running worker, use the live limits endpoint below.
 
 Replay one structured session without making any miner request:
 
@@ -555,8 +631,8 @@ records accepted limits so replay can follow the settings for each window.
 
 ### Stopping safely
 
-Select **Stop Autotuner** before changing modes, updating the application, or
-intentionally stopping miner control. Stop the headless server with `Ctrl+C` after
+Select **Stop all tuners** before updating the application or intentionally
+stopping all miner control. Stop the headless server with `Ctrl+C` after
 its workers have stopped. Configuration and durable evidence remain on disk and are
 loaded on the next start.
 

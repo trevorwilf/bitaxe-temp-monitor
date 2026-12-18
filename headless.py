@@ -1,6 +1,8 @@
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime
+from functools import wraps
 
 from flask import Flask, jsonify, render_template, request
 from urllib.parse import urlsplit
@@ -29,8 +31,10 @@ from environment import configure_weather, get_weather_status
 from config import (
     BITCOIN_COIN,
     BITCOIN_SOLO_POOL_GROUP_NAMES,
+    DEFAULT_MAX_ERROR_PCT,
     add_miner,
     build_bitcoin_solo_setup,
+    canonical_device_id,
     resolve_pool_group_user,
     detect_miners,
     get_miners,
@@ -79,15 +83,42 @@ def _json_object():
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
 log_messages = []
-autotune_threads = []
-autotune_stop_event = None
-_autotune_lock = threading.Lock()
+_autotune_lock = threading.RLock()
 _log_lock = threading.Lock()
 _scan_lock = threading.Lock()
 _apply_best_lock = threading.Lock()
 _pool_health = {}
 _pool_health_lock = threading.Lock()
 _pool_health_wake = threading.Event()
+
+
+@dataclass(frozen=True)
+class _Worker:
+    host: str
+    thread: threading.Thread
+    stop: threading.Event
+
+
+# Include startup and shutdown, when the optimizer may have no published status.
+_workers: dict[str, _Worker] = {}
+_manually_stopped = set()
+
+
+def _live_workers():
+    with _autotune_lock:
+        for device, worker in list(_workers.items()):
+            if not worker.thread.is_alive():
+                del _workers[device]
+        return dict(_workers)
+
+
+def _serialize_with_start(handler):
+    """Keep a settings save from racing a worker's initial config snapshot."""
+    @wraps(handler)
+    def wrapped(*args, **kwargs):
+        with _autotune_lock:
+            return handler(*args, **kwargs)
+    return wrapped
 
 
 @app.before_request
@@ -149,8 +180,11 @@ def get_logs():
 
 @app.route('/api/autotune/status', methods=['GET'])
 def autotune_status():
+    workers = _live_workers()
     return jsonify({
-        "active": is_autotuning_active(),
+        "active": bool(workers) or is_autotuning_active(),
+        "workers": {device: "stopping" if worker.stop.is_set() else "running"
+                    for device, worker in workers.items()},
         "miners": get_hypertune_status(),
         "weather": get_weather_status(),
     })
@@ -211,9 +245,10 @@ def add_new_miner():
 
 
 @app.route('/api/miners/<string:miner_id>', methods=['DELETE'])
+@_serialize_with_start
 def delete_miner(miner_id):
     # Miner ID can be MAC (preferred) or legacy IP
-    if is_autotuning_active():
+    if _live_workers() or is_autotuning_active():
         return jsonify({"message": "Stop autotuning before removing miners."}), 409
     if not remove_miner(miner_id):
         return jsonify({"message": "Miner not found."}), 404
@@ -222,8 +257,9 @@ def delete_miner(miner_id):
 
 
 @app.route('/api/miners/save', methods=['POST'])
+@_serialize_with_start
 def save_miner_settings():
-    if is_autotuning_active():
+    if _live_workers() or is_autotuning_active():
         return jsonify({"message": "Stop autotuning before changing miner identities."}), 409
     try:
         payload = _json_object()
@@ -251,6 +287,8 @@ def save_miner_settings():
                 raise ValueError(
                     f"Miner {mac or ip} is not configured; add it before saving."
                 )
+            if mac and existing_miner.get("mac") and existing_miner["mac"] != mac:
+                raise ValueError("A different MAC cannot inherit another miner's settings.")
             object_id = id(existing_miner)
             if object_id in matched_miner_objects:
                 raise ValueError(
@@ -322,30 +360,86 @@ def get_settings():
 
 
 @app.route('/api/settings', methods=['POST'])
+@_serialize_with_start
 def update_settings():
     try:
         payload = _json_object()
-        if {WARNING, TRIP}.intersection(payload) and is_autotuning_active():
+        busy = bool(_live_workers()) or is_autotuning_active()
+        if {WARNING, TRIP}.intersection(payload) and busy:
             return jsonify({"message": "Use the running miner's live limits to change current guards."}), 409
-        if "miners" in payload and is_autotuning_active():
+        if "miners" in payload and busy:
             return jsonify({"message": "Stop autotuning before changing miner settings."}), 409
+        original = payload.pop("original_miners", None) if "miners" in payload else None
         miners = validate_miners(payload.pop("miners")) if "miners" in payload else None
         new_settings = validate_global_settings(payload)
     except ValueError as exc:
         return jsonify({"message": str(exc)}), 400
 
     def update(config):
+        if original is not None and original != config["miners"]:
+            raise LimitConflict("Miner settings changed. Reopen the form before saving.")
         config.update(new_settings)
         if miners is not None:
             config["miners"] = miners
 
     try:
         mutate_config(update)
+    except LimitConflict as exc:
+        return jsonify(message=str(exc)), 409
     except ValueError as exc:
         return jsonify({"message": str(exc)}), 400
     configure_weather(load_config())
     log_message("Global and Autotuner settings updated.", "success")
     return jsonify({"message": "Settings updated."})
+
+
+_MINER_FIELDS = {
+    "enabled", "mode", "policy_overrides", "min_freq", "max_freq", "start_freq",
+    "min_volt", "max_volt", "start_volt", "max_temp", "max_vr_temp", "max_watts",
+    "hard_max_watts", "max_error_pct", "target_hashrate", "recovery_freq", "recovery_volt",
+}
+
+
+@app.patch('/api/autotune/settings/<string:device_id>')
+@_serialize_with_start
+def save_stopped_miner(device_id):
+    """Compare and replace one stopped miner's tuning fields under the config lock."""
+    running = _live_workers()
+    if device_id in running or (is_autotuning_active() and not running):
+        return jsonify(message="This tuner is running or stopping. Use its live limits."), 409
+    if is_apply_best_active() or _apply_best_lock.locked():
+        return jsonify(message="Wait for the saved profile operation to finish."), 409
+
+    def update(cfg):
+        rows = cfg["miners"]
+        matches = [i for i, m in enumerate(rows) if canonical_device_id(m.get("mac")) == device_id]
+        if len(matches) != 1 or rows[matches[0]] != original:
+            raise LimitConflict("Miner settings changed. Reopen the form before saving.")
+        i = matches[0]
+        candidate = dict(rows[i], **changes)
+        if any(w.host == candidate["ip"] for w in running.values()):
+            raise LimitConflict("Another tuner is still using this address.")
+        rows[i] = candidate
+        rows[i] = validate_miners(rows)[i]
+        if rows[i].get("max_error_pct") in (None, ""):
+            rows[i]["max_error_pct"] = DEFAULT_MAX_ERROR_PCT
+        return rows[i]
+
+    try:
+        body = _json_object()
+        original, changes = body.get("original"), body.get("changes")
+        if (not isinstance(original, dict) or not isinstance(changes, dict) or not changes
+                or changes.keys() - _MINER_FIELDS):
+            raise ValueError("Submit the original row and only editable tuning fields.")
+        miner = mutate_config(update)
+    except LimitConflict as exc:
+        return jsonify(message=str(exc)), 409
+    except ValueError as exc:
+        return jsonify(message=str(exc)), 400
+    # A settings save alone should never activate a newly configured miner.
+    _manually_stopped.add(device_id)
+    log_message(f"Saved tuning settings for {device_id}.", "success")
+    return jsonify(message="Miner settings saved.", miner=miner)
 
 
 
@@ -709,7 +803,7 @@ def apply_pool_group():
 def apply_best_settings_api():
     """Apply best settings to all configured miners based on the current autotune goal and log files."""
     with _autotune_lock:
-        if is_autotuning_active() or any(t.is_alive() for t in autotune_threads):
+        if is_autotuning_active() or _live_workers():
             return jsonify({"message": "Stop autotuning before applying a saved profile."}), 409
         if is_apply_best_active() or not _apply_best_lock.acquire(blocking=False):
             return jsonify({"message": "A saved profile is already being applied."}), 409
@@ -737,36 +831,60 @@ def start_autotuning():
     return jsonify({"message": message}), status
 
 
-def _start_autotuning_workers():
-    """Start enabled miner workers without depending on a Flask request context."""
-    global autotune_threads, autotune_stop_event
+@app.post('/api/autotune/workers/<string:device_id>/start')
+def start_one_tuner(device_id):
+    message, status = _start_autotuning_workers(device_id)
+    return jsonify(message=message), status
 
-    config = load_config()
-    active_miners = [m for m in config.get("miners", []) if m.get("enabled")]
-    if not active_miners:
-        log_message("Start command received, but no miners are enabled for autotuning.", "warning")
-        return "No miners enabled for autotuning.", 404
 
-    try:
-        normalized_miners = [
-            miner for miner in validate_miners(config.get("miners", []))
-            if miner.get("enabled")
-        ]
-    except ValueError as exc:
-        return f"Invalid miner configuration: {exc}", 400
+@app.post('/api/autotune/workers/<string:device_id>/stop')
+def stop_one_tuner(device_id):
+    with _autotune_lock:
+        worker = _live_workers().get(device_id)
+        if worker is None:
+            return jsonify(message="This tuner is not running."), 409
+        _manually_stopped.add(device_id)
+        worker.stop.set()
+    log_message(f"Stopping the tuner for {device_id}.", "warning")
+    return jsonify(message="Stopping this tuner."), 202
 
+
+def _start_autotuning_workers(device_id=None, *, automatic=False):
+    """Start only missing workers. Retain ownership until each old thread exits."""
     with _autotune_lock:
         if is_apply_best_active() or _apply_best_lock.locked():
             return "Wait for the saved profile operation to finish.", 409
-        if is_autotuning_active() or any(t.is_alive() for t in autotune_threads):
+        try:
+            config = load_config(strict=True)
+            miners = validate_miners(config.get("miners", []))
+        except ValueError as exc:
+            return f"Invalid miner configuration: {exc}", 400
+        if device_id is not None:
+            miners = [m for m in miners if m["device_id"] == device_id]
+            if not miners:
+                return "Unknown miner. Select a configured device ID.", 404
+            if not miners[0]["enabled"]:
+                return "Enable and save this miner before starting its tuner.", 409
+        enabled = [m for m in miners if m["enabled"]]
+        if not enabled:
+            return "No miners enabled for autotuning.", 404
+        running = _live_workers()
+        if not running and is_autotuning_active():
+            return "Another autotuner is running.", 409
+        if device_id in running:
+            return "This tuner is already running or stopping.", 409
+        pending = [m for m in enabled if m["device_id"] not in running
+                   and not (automatic and m["device_id"] in _manually_stopped)]
+        if not pending:
             return "Autotuner is already running.", 400
-
-        log_message("Starting autotuning for enabled miners...", "success")
-        autotune_stop_event = threading.Event()
-        autotune_threads = []
-        for miner in normalized_miners:
+        if any(m["ip"] == w.host for m in pending for w in running.values()):
+            return "A tuner is already using this address. Verify the miner identities.", 409
+        for miner in pending:
+            identity = miner["device_id"]
+            stop = threading.Event()
             thread = threading.Thread(
                 target=monitor_and_adjust,
+                name=f"tuner-{identity}",
                 args=(
                     miner.get('ip'),
                     miner.get('type', 'Unknown'),
@@ -783,25 +901,32 @@ def _start_autotuning_workers():
                     miner.get("max_vr_temp"),
                     miner.get("mac"),
                     miner.get("nickname"),
-                    autotune_stop_event,
+                    stop,
                 ),
                 kwargs={"hard_max_watts": miner.get("hard_max_watts")},
                 daemon=True,
             )
             thread.start()
-            autotune_threads.append(thread)
+            _workers[identity] = _Worker(miner["ip"], thread, stop)
+            _manually_stopped.discard(identity)
+            log_message(f"Started tuner for {identity} in {miner['mode']} mode.", "success")
 
     return "Autotuning started.", 200
 
 
 @app.route('/api/autotune/stop', methods=['POST'])
 def stop_autotuning():
-    global autotune_stop_event
     log_message("Stopping autotuning...", "warning")
     with _autotune_lock:
-        if autotune_stop_event is not None:
-            autotune_stop_event.set()
+        for device, worker in _live_workers().items():
+            _manually_stopped.add(device)
+            worker.stop.set()
         stop_autotune_logic()
+        # Also cover a worker that exited just before the group stop. The
+        # autostart supervisor must not restart it behind the operator's back.
+        _manually_stopped.update(
+            canonical_device_id(m.get("mac")) for m in load_config().get("miners", ()) if m.get("enabled")
+        )
     return jsonify({"message": "Autotuning stopped."})
 
 
@@ -975,7 +1100,7 @@ def start_headless_autotune_once():
     if not cfg.get("headless_autostart_autotune", False):
         return False
 
-    message, status = _start_autotuning_workers()
+    message, status = _start_autotuning_workers(automatic=True)
     if status == 200:
         log_message("Headless autostart launched enabled miner workers.", "success")
         return True
@@ -1003,11 +1128,9 @@ def start_headless_autotune_supervisor():
             try:
                 cfg = load_config()
                 release_startup_recovery_lockouts_once(cfg)
-                if (
-                    cfg.get("headless_autostart_autotune", False)
-                    and not is_autotuning_active()
-                    and not any(t.is_alive() for t in autotune_threads)
-                ):
+                # A healthy neighbor must not hide a missing worker. Explicit
+                # per-device stops remain in force for this controller session.
+                if _needs_autostart(cfg):
                     start_headless_autotune_once()
             except Exception as exc:
                 log_message(f"Headless autostart supervisor error: {exc}", "error")
@@ -1018,6 +1141,15 @@ def start_headless_autotune_supervisor():
         name="headless-autotune-supervisor",
         daemon=True,
     ).start()
+
+
+def _needs_autostart(cfg):
+    if not cfg.get("headless_autostart_autotune", False):
+        return False
+    with _autotune_lock:
+        owned = _live_workers().keys() | _manually_stopped
+        return any(m.get("enabled") and canonical_device_id(m.get("mac")) not in owned
+                   for m in cfg.get("miners", ()))
 
 
 def start_daily_reset_watcher():

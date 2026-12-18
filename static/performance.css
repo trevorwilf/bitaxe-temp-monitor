@@ -54,6 +54,62 @@
 #perf .pf-bar i.pf-bad { background: #fb7185; }
 #perf details { border-top: 1px solid var(--pf-edge); padding-top: 10px; }
 #perf summary { cursor: pointer; color: #ffdc8b; width: fit-content; }
+#pf-fleet { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 282px), 1fr)); gap: 10px; margin: 16px 0; }
+#pf-fleet .pf-unit { padding: 10px; border-radius: 9px; background: #111b2a; border: 1px solid var(--pf-edge); min-width: 0; }
+#pf-fleet .pf-unit:has([aria-pressed=true]) { border-color: var(--pf-green); }
+#pf-fleet button { cursor: pointer; color: inherit; font: inherit; background: transparent; text-align: left; }
+#pf-fleet .pf-select { display: grid; gap: 3px; width: 100%; padding: 3px; border: 0; }
+#pf-fleet .pf-select strong { font-size: 16px; }
+#pf-fleet [aria-pressed=true] strong, #pf-chip-summary strong { color: var(--pf-green); }
+#pf-fleet .pf-select span:first-of-type, #pf-chip-count { color: var(--pf-quiet); font-size: 13px; }
+#pf-fleet .pf-unit-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; margin-top: 9px; }
+#pf-fleet .pf-unit-actions span { margin-right: auto; text-transform: capitalize; }
+#pf-fleet .pf-unit-actions button { border-radius: 5px; padding: 5px 8px; border: 1px solid #546782; }
+#pf-fleet button:disabled, #autotuner-settings-modal :disabled { opacity: .55; cursor: default; }
+#pf-fleet button:hover:enabled { color: #ffdc8b; }
+#pf-action-message { margin-bottom: 12px; color: var(--pf-quiet); }
+#pf-chip-summary { padding: 12px 0; }
+#perf #pf-chip-table { overflow: auto; max-height: 345px; font-size: 13px; }
+#pf-chip-table table { border-collapse: separate; border-spacing: 0; width: 100%; }
+#pf-chip-table :is(th,td) { padding: 9px; white-space: nowrap; text-align: right; }
+#pf-chip-table th { position: sticky; top: 0; background: #263449; color: var(--pf-quiet); }
+#pf-chip-table .pf-evidence { text-transform: capitalize; text-align: left; }
+#pf-chip-table .pf-confirmed { color: var(--pf-green); }
+#pf-chip-table .pf-recheck { color: var(--pf-accent); }
+@media(max-width: 760px) {
+    #perf #pf-chip-table { max-height: 450px; }
+    #pf-chip-table thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+    #pf-chip-table :is(table,tbody) { display: block; }
+    #pf-chip-table tr { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px;
+        background: #111b2a; padding: 12px; margin-bottom: 10px; border-radius: 7px; }
+    #pf-chip-table tr td { display: block; white-space: normal; text-align: left; padding: 0; border: 0; }
+    #pf-chip-table td::before { display: block; content: attr(data-label); font-size: 11px;
+        color: var(--pf-quiet); text-transform: none; }
+    #pf-chip-table td:last-child { grid-column: 1/-1; }
+}
+#autotuner-settings-modal .modal-content { max-width: 920px; margin: 4vh auto; }
+#autotuner-settings-form { overflow: auto; max-height: 68vh; font: 14px/1.5 system-ui, sans-serif; }
+#autotuner-settings-form * { box-sizing: border-box; }
+#autotuner-settings-form .at-unit { padding: 12px; background: #111b2a; border: 1px solid #3c4d66; border-radius: 9px; margin: 12px 0; }
+#autotuner-settings-form summary { cursor: pointer; color: #ffdc8b; }
+#autotuner-settings-form summary span { color: #a8b9cc; margin-left: 10px; font-size: 13px; }
+#autotuner-settings-form fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+#autotuner-settings-form h3 { font-size: 14px; font-weight: 600; margin: 0; }
+#autotuner-settings-form .at-fields { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 10px; margin: 8px 0 14px; }
+#autotuner-settings-form label { display: block; color: #a8b9cc; font-size: 13px; }
+#autotuner-settings-form :is(input,select,textarea) { display: block; margin-top: 5px; max-width: 100%; font-size: 15px; }
+#autotuner-settings-form :is(input[type=number],input[type=text],textarea) { width: 100%; }
+#autotuner-settings-form fieldset p { color: #ffdc8b; margin: 5px 0 10px; }
+#autotuner-settings-form textarea { background: #253249; color: #f3f4f6; padding: 7px; font: 13px/1.5 monospace; }
+#autotuner-settings-modal .at-footer { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+#at-result { margin-right: auto; color: #5eead4; font-size: 14px; }
+#at-result.pf-error { color: #fda4af; }
+@media(max-width: 620px) {
+    #autotuner-settings-form .at-fields { grid-template-columns: repeat(2, minmax(0,1fr)); }
+    #autotuner-settings-form .at-fields:first-child label:last-child { grid-column: 1 / -1; }
+    #autotuner-settings-form summary span { display: block; margin: 4px 0; }
+    #autotuner-settings-modal .modal-content { padding: 12px; box-sizing: border-box; }
+}
 #perf .pf-scroll { max-height: 220px; overflow: auto; padding-right: 4px; }
 #perf :focus-visible { outline: 2px solid #fcd34d; outline-offset: 2px; }
 #perf #pf-limits { margin-top: 12px; }
