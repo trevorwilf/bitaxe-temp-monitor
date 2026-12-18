@@ -95,6 +95,18 @@ def main():
         assert "1.988 TH/s" in panel.inner_text()
         assert "0.082 / 0.469°C/min" in panel.inner_text()
         assert "Estimate at 1005 MHz" in panel.inner_text()
+        timing = dict(domain_limits=dict(max_boost_mv=50, max_steps=10), phase="idle")
+        for stage, expected in (("", "domain recovery up to +50 mV in 10 steps"),
+                                ("candidate", "step 9 of 10"),
+                                ("qualifying", "1 of 2 healthy windows")):
+            if stage:
+                timing.update(phase="voltage_probe", active_trial=dict(
+                    kind="domain_recovery", stage=stage, confirmations=1,
+                    target=dict(frequency_mhz=830, voltage_mv=1225),
+                    domain_limits=timing["domain_limits"], attempted_voltages_mv=list(range(1185, 1226, 5)),
+                ))
+            page.evaluate("(data) => renderHypertuneStatus(data)", {"miners": {HOST: dict(STATE, timing_margin=timing)}})
+            assert expected in page.locator("#hypertune-table").text_content()
         for period in ("1h", "6h", "7d", "24h"):
             panel.locator('[data-period="' + period + '"]').click()
             panel.locator("svg").first.wait_for()

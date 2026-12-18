@@ -83,7 +83,7 @@ def observation(
     )
 
 
-def controller(policy=None, store_path="", device_context=None):
+def controller(policy=None, store_path="", device_context=None, output_current_policy=None):
     return TimingMarginController(
         policy or TimingMarginPolicy(),
         min_frequency=575,
@@ -98,6 +98,7 @@ def controller(policy=None, store_path="", device_context=None):
         initial_point=OperatingPoint(895, 1175),
         store_path=store_path,
         device_context=device_context,
+        output_current_policy=output_current_policy,
     )
 
 
@@ -541,6 +542,196 @@ class BoundedDomainEpisodeTests(unittest.TestCase):
             self.assertEqual(expired.point, OperatingPoint(890, 1175))
             self.assertFalse(restored.rejected_pairs)
             self.assertEqual(restored.episode_cooldowns["895:1175"]["failures"], 0)
+
+
+class ExtendedDomainRecoveryTests(unittest.TestCase):
+    """Replay a threshold response at real polling, settle and qualification intervals."""
+
+    def tuner(self, path="", monitored=True, **overrides):
+        config = get_default_config()
+        config.update(hypertune_timing_domain_max_boost_mv=50,
+                      hypertune_timing_max_episode_voltage_steps=10,
+                      hypertune_timing_max_episode_seconds=1800)
+        config.update(overrides)
+        return controller(TimingMarginPolicy.from_config(config), store_path=path,
+                          output_current_policy=OutputCurrentPolicy() if monitored else None)
+
+    def read(self, tuner, point, elapsed, healthy=False, **changes):
+        duration = tuner.requested_window_seconds()
+        domains = (420., 410., 420., 410.) if healthy else (420., 0., 428., 421.)
+        obs = observation(point.frequency_mhz, point.voltage_mv, hashrate=sum(domains),
+                          expected=point.frequency_mhz * 2.04, temp=36, vr_temp=35, power=26,
+                          error=.38 if healthy else 0, domain_ratio=.96 if healthy else 0,
+                          collapsed=() if healthy else (1,))
+        obs = replace(obs, output_current_a=17., output_current_max_a=17.5,
+                      window_kind=tuner.requested_window_kind(), window_duration_seconds=duration,
+                      domain_hashrates_ghs=domains, domain_p10_hashrates_ghs=domains,
+                      domain_near_zero_ratios=tuple(float(d == 0) for d in domains),
+                      sample_count=duration // 5)
+        result = tuner.observe(replace(obs, **changes), active_mode=True, can_adjust=True,
+                               now=BASE_TIME + elapsed, window_seconds=duration)
+        if result.point:
+            tuner.note_timing_action_applied(result.point)
+        return result
+
+    def climb(self, tuner, steps, origin=1180):
+        p = OperatingPoint(830, origin)
+        for i in range(steps):
+            result = self.read(tuner, p, 90 * i)
+            self.assertEqual(result.action, "voltage_probe")
+            self.assertEqual(result.point, OperatingPoint(830, origin + 5 * (i + 1)))
+            p = result.point
+        return p
+
+    def test_recovers_at_1225_from_live_and_stock_origins_without_shortening_qualification(self):
+        for start in (1175, 1180, 1185):
+            with self.subTest(start=start):
+                tuner = self.tuner()
+                steps = (1225 - start) // 5
+                p = self.climb(tuner, steps, start)
+                elapsed = steps * 90
+                self.assertEqual(p.voltage_mv, 1225)
+                self.assertEqual(self.read(tuner, p, elapsed, True).action, "hold")
+                self.assertEqual(tuner.active_trial["confirmations"], 0)
+                self.assertEqual(tuner.requested_window_seconds(), 180)
+                self.assertEqual(self.read(tuner, p, elapsed + 180, True).action, "hold")
+                self.assertFalse(tuner.learned_floors)
+                self.assertEqual(self.read(tuner, p, elapsed + 360, True).action, "qualified")
+                floor = tuner.learned_floors["830"]
+                self.assertEqual(floor["voltage_mv"], 1225)
+                self.assertEqual(floor["qualification_seconds"], 360)
+                self.assertTrue(floor["provisional"])
+
+    def test_early_recovery_stops_before_1225(self):
+        tuner = self.tuner()
+        p = self.climb(tuner, 6)
+        self.assertEqual(p.voltage_mv, 1210)
+        for t in (540, 720, 900):
+            self.assertIsNone(self.read(tuner, p, t, True).point)
+        self.assertEqual(tuner.minimum_voltage_for_frequency(830), 1210)
+
+    def test_no_response_returns_to_original_voltage_after_ten_steps(self):
+        tuner = self.tuner()
+        p = self.climb(tuner, 10)
+        result = self.read(tuner, p, 900)
+        self.assertEqual(result.action, "rollback_derate")
+        self.assertEqual(result.point, OperatingPoint(825, 1180))
+        self.assertIsNone(tuner.active_trial)
+        self.assertFalse(tuner.learned_floors)
+
+    def test_extended_steps_require_opt_in_and_a_current_policy(self):
+        for tuner in (self.tuner(monitored=False), self.tuner(hypertune_timing_domain_max_boost_mv=0)):
+            limits = tuner.status()["domain_limits"]
+            self.assertEqual(limits, dict(max_steps=5, max_boost_mv=25, max_seconds=1200))
+            point = self.climb(tuner, 5)
+            self.assertEqual(self.read(tuner, point, 450).action, "rollback_derate")
+
+    def test_hardware_and_operator_limits_remain_independent(self):
+        for cap, opts, steps in ((1215, {}, 7), (1340, {"hypertune_timing_domain_max_boost_mv": 34}, 6),
+                                 (1340, {"hypertune_timing_max_episode_voltage_steps": 8}, 8)):
+            with self.subTest(cap=cap, opts=opts):
+                tuner = self.tuner(**opts)
+                tuner.max_voltage = cap
+                p = self.climb(tuner, steps)
+                self.assertEqual(self.read(tuner, p, steps * 90).action, "rollback_derate")
+
+    def test_rung_nine_blocked_by_safety_cooldown_or_bad_readback(self):
+        cases = ({"output_current_max_a": 24.9}, {"output_current_max_a": 27},
+                 {"output_current_max_a": None}, {"actual_voltage_mv": 1207},
+                 {"asic_temp_c": 63}, {"vr_temp_c": 87}, {"power_w": 43},
+                 {"min_input_voltage_mv": 4600}, {"fault_active": True},
+                 {"mining_paused": True}, {"vr_temp_slope_c_per_min": 1.2},
+                 {"domain_hashrates_ghs": None}, {})
+        for changes in cases:
+            with self.subTest(changes=changes):
+                tuner = self.tuner()
+                p = self.climb(tuner, 8)
+                if not changes:
+                    tuner.rejected_pairs["830:1225"] = dict(rejected_at_epoch=BASE_TIME,
+                                                           cooldown_until_epoch=BASE_TIME + 3600, hard_fault=True)
+                result = self.read(tuner, p, 720, **changes)
+                self.assertIn(result.action, {"rollback_derate", "safety_abort", "inconclusive"})
+                self.assertTrue(result.point is None or result.point.voltage_mv <= 1180)
+                self.assertFalse(tuner.learned_floors)
+
+    def test_same_episode_retries_once_and_qualifies_in_time_including_settling(self):
+        for extended in (False, True):
+            with self.subTest(extended=extended):
+                tuner = self.tuner() if extended else controller(output_current_policy=OutputCurrentPolicy())
+                anchor = OperatingPoint(825, 1180)
+                for at in (-360, -180):
+                    self.read(tuner, anchor, at, True)
+                steps = 10 if extended else 5
+                p = self.climb(tuner, steps)
+                elapsed = steps * 90
+                deadline = tuner.active_trial["deadline_epoch"]
+                recovery = self.read(tuner, p, elapsed)
+                self.assertEqual(recovery.action, "recovery_reapproach")
+                self.assertEqual(recovery.point, OperatingPoint(825, p.voltage_mv))
+                self.assertEqual(tuner.requested_window_seconds(), 180)
+                retry = self.read(tuner, recovery.point, elapsed + 210, True)
+                self.assertEqual(retry.point, p)
+                self.assertEqual(tuner.active_trial["deadline_epoch"], deadline)
+                self.assertEqual(self.read(tuner, p, elapsed + 300, True).action, "hold")
+                self.assertEqual(self.read(tuner, p, elapsed + 480, True).action, "hold")
+                self.assertEqual(self.read(tuner, p, elapsed + 660, True).action, "qualified")
+                self.assertLess(BASE_TIME + elapsed + 660, deadline)
+
+    def test_short_budget_or_unhealthy_anchor_cannot_authorize_another_climb(self):
+        for budget in (1200, 1800):
+            tuner = self.tuner(hypertune_timing_max_episode_seconds=budget)
+            for at in (-360, -180):
+                self.read(tuner, OperatingPoint(825, 1180), at, True)
+            p = self.climb(tuner, 10)
+            result = self.read(tuner, p, 900)
+            if budget == 1800:
+                self.assertEqual(result.action, "recovery_reapproach")
+                result = self.read(tuner, result.point, 1110)
+            self.assertEqual(result.action, "rollback_derate")
+            self.assertIsNone(tuner.active_trial)
+
+    def test_longer_budget_never_authorizes_upward_voltage_after_twenty_minutes(self):
+        tuner = self.tuner()
+        p = self.climb(tuner, 7)
+        result = tuner.poll_deadline(now=BASE_TIME + 1200, point=p)
+        self.assertEqual(result.point, OperatingPoint(825, 1180))
+        self.assertTrue(result.details["budget_expired"])
+        self.assertFalse(tuner.rejected_pairs)
+
+    def test_qualification_timeout_still_absolute(self):
+        tuner = self.tuner()
+        p = self.climb(tuner, 10)
+        self.read(tuner, p, 900, True)
+        self.assertIsNone(tuner.poll_deadline(now=BASE_TIME + 1799, point=p))
+        self.assertEqual(tuner.poll_deadline(now=BASE_TIME + 1800, point=p).action, "rollback_derate")
+
+    def test_restart_retains_attempts_and_shrinking_limits_force_a_reduction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "timing.json")
+            tuner = self.tuner(path)
+            p = self.climb(tuner, 8)
+            restored = self.tuner(path)
+            self.assertEqual(restored.active_trial["attempted_voltages_mv"], list(range(1185, 1221, 5)))
+            self.assertEqual(restored.active_trial["deadline_epoch"], BASE_TIME + 1800)
+            self.assertEqual(self.read(restored, p, 720).point, OperatingPoint(830, 1225))
+            tightened = self.tuner(path, hypertune_timing_domain_max_boost_mv=25)
+            result = tightened.poll_deadline(now=BASE_TIME + 721, point=OperatingPoint(830, 1225))
+            self.assertEqual(result.point, OperatingPoint(825, 1180))
+
+    def test_restart_cannot_expand_a_smaller_inflight_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "timing.json")
+            old = self.tuner(path, hypertune_timing_domain_max_boost_mv=30)
+            p = self.climb(old, 6)
+            restored = self.tuner(path)
+            self.assertEqual(self.read(restored, p, 540).action, "rollback_derate")
+
+    def test_error_probe_retains_shorter_budget_and_original_boost(self):
+        tuner = self.tuner()
+        self.read(tuner, OperatingPoint(825, 1180), 0, True, error_pct=1.4)
+        self.assertEqual(tuner.active_trial["kind"], "error_recovery")
+        self.assertEqual(tuner.policy.max_probe_boost_mv, 25)
+        self.assertEqual(tuner.active_trial["deadline_epoch"], BASE_TIME + 1200)
 
 
 class TimingMarginDiagnosisTests(unittest.TestCase):

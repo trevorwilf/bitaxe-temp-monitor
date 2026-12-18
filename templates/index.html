@@ -469,13 +469,23 @@
                     : '-';
                 const timingTrial = timing.active_trial || {};
                 const timingTarget = timingTrial.target || {};
+                const domainLimits = timingTrial.domain_limits || timing.domain_limits || {};
+                const domainStatus = timingTrial.kind === 'domain_recovery' && domainLimits.max_steps
+                    ? ` / ${String(timingTrial.stage || 'candidate').replaceAll('_', ' ')}`
+                        + ` / step ${(timingTrial.attempted_voltages_mv || []).length} of ${domainLimits.max_steps}`
+                        + (timingTrial.stage === 'qualifying'
+                            ? ` / ${timingTrial.confirmations || 0} of ${Math.max(2, timingTrial.required_confirmations || 2)} healthy windows`
+                            : '')
+                    : domainLimits.max_boost_mv
+                        ? ` / domain recovery up to +${domainLimits.max_boost_mv} mV in ${domainLimits.max_steps} steps`
+                        : '';
                 const timingFrontier = timing.bridge_frontier || {};
                 const timingFrontierPoint = timingFrontier.point || {};
                 const timingText = timing.enabled === false
                     ? 'disabled'
                     : `${timing.phase || '-'}${timingTarget.frequency_mhz
                         ? ` → ${timingTarget.frequency_mhz} MHz / ${timingTarget.voltage_mv} mV`
-                        : ''} / ${(timing.learned_voltage_floors || []).length} floor(s) / ${(timing.rejected_pairs || []).length} cooldown(s)${timingFrontierPoint.frequency_mhz
+                        : ''}${domainStatus} / ${(timing.learned_voltage_floors || []).length} floor(s) / ${(timing.rejected_pairs || []).length} cooldown(s)${timingFrontierPoint.frequency_mhz
                         ? ` / frontier ${timingFrontierPoint.frequency_mhz} MHz`
                         : ''}`;
                 const weatherText = weather.valid

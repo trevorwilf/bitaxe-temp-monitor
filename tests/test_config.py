@@ -43,14 +43,30 @@ class HostValidationTests(unittest.TestCase):
         defaults = config.get_default_config()
         self.assertEqual(defaults["hypertune_timing_max_episode_seconds"], 1200)
         for settings in (
-            {"hypertune_timing_max_episode_seconds": 1201},
-            {"hypertune_timing_max_episode_voltage_steps": 6},
+            {"hypertune_timing_max_episode_seconds": 1801},
+            {"hypertune_timing_max_episode_voltage_steps": 11},
+            {"hypertune_timing_domain_max_boost_mv": 51},
+            {"hypertune_timing_domain_max_boost_mv": -1},
             {"hypertune_timing_qualification_window_seconds": 179},
             {"hypertune_timing_min_recovery_yield_ratio": .89},
             {"hypertune_timing_min_recovery_domain_ratio": .79},
         ):
             with self.subTest(settings=settings), self.assertRaises(ValueError):
                 config.validate_global_settings(settings)
+
+    def test_domain_recovery_override_is_local_to_selected_miner(self):
+        config_data = config.get_default_config()
+        overrides = {
+            "hypertune_timing_domain_max_boost_mv": 50,
+            "hypertune_timing_max_episode_seconds": 1800,
+            "hypertune_timing_max_episode_voltage_steps": 10,
+        }
+        selected = config.effective_config_for_miner(config_data, {"policy_overrides": overrides})
+        other = config.effective_config_for_miner(config_data, {})
+        self.assertEqual(selected["device_policy_overrides"], overrides)
+        self.assertEqual(selected["hypertune_timing_max_voltage_boost_mv"], 25)
+        self.assertEqual([other[k] for k in overrides], [0, 1200, 5])
+        self.assertEqual([config_data[k] for k in overrides], [0, 1200, 5])
 
     def test_accepts_ipv4_and_dns_hostname(self):
         self.assertEqual(config.normalize_miner_host("192.168.1.42"), "192.168.1.42")

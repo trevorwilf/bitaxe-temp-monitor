@@ -832,13 +832,29 @@ is qualified. A qualified result creates a persisted, expiring voltage floor for
 frequency and higher frequencies, preventing the optimizer from immediately returning
 to the known-low-margin pairing.
 
-Collapsed-domain diagnosis uses a persisted episode: at most five voltage rungs,
-at most +25 mV above its original baseline, and at most 20 minutes. Flat intermediate
-responses do not end this ladder early. For example, a domain recovering only at
-1225 mV can be discovered from a 1200 or 1215 mV origin if independent safety checks
-continue to pass. Temperature-trend settling is a temporary deferral, not evidence
-that the exact frequency/voltage pair deserves an hour-long rejection. Deferrals
-consume the same deadline; noise and process restarts cannot renew the budget.
+Domain recovery defaults to five steps, a total increase of at most 25 mV and
+a 20-minute deadline. Each step is at most 5 mV. The controller checks measured
+VCORE movement, temperatures, power, input reserve, output current when supported
+and pair cooldowns before continuing. A flat response can precede recovery at a
+higher voltage. A failed check can end the trial early.
+
+On a Gamma with verified regulator current sensing, the following per-device
+`policy_overrides` allow a wider search when a domain loses productivity.
+
+```json
+{
+  "hypertune_timing_domain_max_boost_mv": 50,
+  "hypertune_timing_max_episode_voltage_steps": 10,
+  "hypertune_timing_max_episode_seconds": 1800
+}
+```
+
+With 5 mV steps, a trial starting at 1180 mV can reach 1225 mV on step nine
+and 1230 mV on step ten. Recovery at an earlier step moves straight to
+confirmation. The miner's configured maximum voltage remains binding.
+Error or yield probes with balanced domains keep their existing voltage limit
+and 20-minute maximum. The dashboard shows the effective domain budget and
+progress for the active trial.
 
 Unhealthy diagnostic windows default to 60 seconds. They never count as optimizer,
 commissioning, hardened-profile, or saved-best evidence. A recovered candidate must
@@ -848,18 +864,23 @@ at least 0.90, acceptable errors, and complete measured readback/current evidenc
 This is provisional recovery—not a long-term stability claim. Normal healthy
 optimization windows retain their configured duration.
 
-If the safe ladder is exhausted, one voltage-first reapproach is allowed from a
-previously verified healthy lower-frequency anchor. The anchor requires at least
-360 seconds of consecutive healthy evidence. Without that evidence, no anchor is
-invented. There is no A-B-A return to an already collapsed baseline. Existing
-healthy-domain error/yield comparisons retain their bounded A-B-A verification.
+After an unsuccessful climb the controller may retry the clock once. It
+requires an earlier lower clock with at least 360 seconds of consecutive
+healthy evidence and enough remaining time to verify the result. If returning
+to the earlier voltage and repeating the steps would consume the remaining
+time, a board with verified current sensing can lower just the clock and keep
+the last measured voltage. The controller requires a fresh full healthy window
+there before increasing frequency. Any retry still needs both full confirmation
+windows. The controller never deliberately returns to a collapsed baseline.
 Hard faults always hand control to containment without another voltage increase.
 Episode deadlines are checked at sample cadence and produce a lower-load fallback.
 The first expiry defers a retry for five minutes. Repeated expiries back off
-up to six hours without counting them as electrical faults. Brief settling
-and thermal-trend reads leave the full confirmation windows inside the
-20-minute budget. If the API fails during a trial, a pending reduction is
-saved for reconciliation when communications return.
+up to six hours without counting them as electrical faults. The voltage
+climb ends within 20 minutes. An explicitly extended deadline can allow
+up to 10 more minutes for the lower-clock retry and verification. Deferrals
+and restarts use the original budget. A tighter limit on restart forces a
+reduction if the trial has already exceeded it. An interrupted trial saves a
+pending reduction for reconciliation when communications return.
 
 Real failed diagnostics use context-specific cooldowns; hard electrical faults use
 quarantine that cannot be released merely by a weather change. Firmware, cooling,
@@ -885,10 +906,11 @@ a dedicated control in the Global Settings dialog.
 |---|---:|---|
 | `hypertune_timing_margin_enabled` | `true` | Enables the Active-mode timing-margin controller |
 | `hypertune_timing_voltage_step_mv` | `5` | VCORE change for one same-frequency diagnostic step |
-| `hypertune_timing_max_voltage_boost_mv` | `25` | Maximum bounded boost above the failed baseline |
+| `hypertune_timing_max_voltage_boost_mv` | `25` | Ordinary probe budget and default domain budget in mV |
+| `hypertune_timing_domain_max_boost_mv` | `0` | Domain-only boost override up to 50 mV. Zero inherits the ordinary limit up to 25 mV |
 | `hypertune_timing_max_no_improvement_steps` | `2` | Legacy healthy-domain error/yield probes only; does not truncate a collapsed-domain ladder |
-| `hypertune_timing_max_episode_seconds` | `1200` | Absolute episode wall-clock cap, including deferrals and retry |
-| `hypertune_timing_max_episode_voltage_steps` | `5` | Maximum bounded voltage ladder rungs |
+| `hypertune_timing_max_episode_seconds` | `1200` | Total seconds including deferrals and retry. Up to 1800 for opt-in monitored domain recovery, otherwise at most 1200 |
+| `hypertune_timing_max_episode_voltage_steps` | `5` | Domain voltage steps, up to 10 for opt-in monitored recovery and 5 otherwise |
 | `hypertune_timing_diagnostic_window_seconds` | `60` | Failed-rung diagnostic duration (60–90 seconds) |
 | `hypertune_timing_qualification_window_seconds` | `180` | Minimum full recovered-candidate window duration |
 | `hypertune_timing_min_recovery_domain_ratio` | `0.80` | Recovery-specific weakest/strongest domain ratio |
