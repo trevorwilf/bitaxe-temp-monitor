@@ -19,6 +19,19 @@ def current_step_limit(amps, warning, fine):
     return max(fine, 10 if amps >= warning * 0.90 else 25)
 
 
+def projected_power_w(peak, frequency, voltage, next_frequency, next_voltage, slope=0):
+    """Extra veto only. Scale the whole peak by the positive clock and VCORE changes.
+
+    Leave at least 0.5 W plus one minute of positive drift. This estimate never
+    replaces a current reading, a power trip or the regulator's own protection.
+    """
+    if not all(_finite(x) and x > 0 for x in
+               (peak, frequency, voltage, next_frequency, next_voltage)):
+        return None
+    scaled = peak * max(1, next_frequency / frequency) * max(1, next_voltage / voltage) ** 2
+    return scaled + 0.5 + (max(0, slope) if _finite(slope) else 0)
+
+
 class CurrentForecast:
     """A veto based on measured output current. No inference from input watts.
 
@@ -232,10 +245,13 @@ class LoadGuard:
     impaired_windows: int = 0
     floor_alerted: bool = False
 
-    def sample(self, now, *, current, temp, vr_temp, max_temp, max_vr_temp):
+    def sample(self, now, *, current, temp, vr_temp, max_temp, max_vr_temp,
+               power=None, power_budget=None):
         reason = ""
         if current and current.pressure:
             reason = "regulator output current at the exploration limit"
+        elif _finite(power_budget) and _finite(power) and power >= power_budget:
+            reason = "board power at the exploration limit"
         elif temp >= max_temp - 1:
             reason = "ASIC within 1 C of the hard limit"
         elif vr_temp >= max_vr_temp - 1:

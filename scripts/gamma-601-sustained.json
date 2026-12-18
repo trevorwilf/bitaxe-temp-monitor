@@ -1,0 +1,13 @@
+{
+  "fan_telemetry_enabled": false,
+  "hypertune_cooling_profile": "shroud-120mm",
+  "hypertune_bridge_frequency_step_mhz": 25,
+  "hypertune_setting_verify_timeout_seconds": 15,
+  "recovery_min_input_voltage_mv": 5000,
+  "hypertune_maximum_soak_enabled": false,
+  "hardened_profile_auto_restart_tests_enabled": false,
+  "hypertune_timing_domain_max_boost_mv": 50,
+  "hypertune_timing_max_episode_voltage_steps": 10,
+  "hypertune_timing_max_episode_seconds": 1800,
+  "hypertune_sustained_search_enabled": true
+}

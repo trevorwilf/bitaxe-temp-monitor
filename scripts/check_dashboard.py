@@ -17,13 +17,13 @@ PAIR = dict(frequency_mhz=1000, voltage_mv=1185)
 STATE = dict(
     mode="active", current_point=PAIR, champion=PAIR, phase="maximum_soak", role="champion",
     adjustment="Holding the qualified point through its 24-hour soak.",
-    limits=dict(current_a=25, hard_current_a=27, asic_c=65, vr_c=89, power_w=40, hard_power_w=45,
+    limits=dict(current_a=25, hard_current_a=27, asic_c=65, vr_c=89, power_w=40, hard_power_w=42,
                 input_mv=4750, error_pct=1),
     telemetry=dict(at=NOW, asic_c=44.1, vr_c=49, watts=33, amps=24.14, ghs=2015,
                    actual_frequency_mhz=1000, actual_voltage_mv=1178, input_mv=5190,
                    required_samples=36, samples=18, window_kind="qualification"),
     window=dict(domains=[500, 502, 513, 501], p10_ghs=1951, error_pct=0.09, forecast_a=24.73, next_step_mhz=5,
-                forecast_mhz=1005, asic_slope_c_per_min=0.082, vr_slope_c_per_min=0.469),
+                peak_power_w=33.52, forecast_mhz=1005, asic_slope_c_per_min=0.082, vr_slope_c_per_min=0.469),
     performance=dict(verified_best=dict(**PAIR, ghs=2020), checkpoint_ready=True,
                      temperature_bands=[dict(**PAIR, band_c=40, ghs=2020)],
                      curve=[dict(**PAIR, peak_a=24.51, ghs=2020)]),
@@ -95,6 +95,18 @@ def main():
         assert "1.988 TH/s" in panel.inner_text()
         assert "0.082 / 0.469°C/min" in panel.inner_text()
         assert "Estimate at 1005 MHz" in panel.inner_text()
+        assert "33.52 W" in panel.inner_text()
+        for target, verifying, label in ((1025, False, "Comparison target"), (1025, True, "Verifying winner"),
+                                         (None, False, "Stable windows for recheck")):
+            search = dict(enabled=True, target_mhz=target, verifying_promotion=verifying,
+                          recheck_windows=4, required_windows=6)
+            staged = dict(STATE, sustained_search=search, pending_wins=1, pending_required_wins=2,
+                          phase="maximize" if target else "hold", role="challenger" if target else "champion")
+            page.evaluate("([m,s]) => BitaxePerformance.update([m], {[m.ip]:s})", [MINER, staged])
+            assert label in panel.inner_text()
+            assert ("Confirmed gains" in panel.inner_text()) == (bool(target) and not verifying)
+            if not target:
+                assert "4 / 6" in panel.inner_text()
         timing = dict(domain_limits=dict(max_boost_mv=50, max_steps=10), phase="idle")
         for stage, expected in (("", "domain recovery up to +50 mV in 10 steps"),
                                 ("candidate", "step 9 of 10"),

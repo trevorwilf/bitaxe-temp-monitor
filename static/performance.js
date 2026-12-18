@@ -67,6 +67,20 @@
             row(control, 'Resume checkpoint', p.checkpoint_ready ? 'Verified' : 'Collecting evidence');
         }
         if (g.reason) row(control, 'Recovery clearance', (g.clear_windows || 0) + ' / 2 windows');
+        const search = state.sustained_search;
+        if (search?.enabled) {
+            if (search.target_mhz != null) {
+                row(control, search.verifying_promotion ? 'Verifying winner' : 'Comparison target',
+                    number(search.target_mhz, 0, ' MHz'));
+                if (!search.verifying_promotion) {
+                    row(control, 'Confirmed gains', (state.pending_wins || 0) + ' / ' + state.pending_required_wins);
+                }
+            } else if (state.phase === 'hold' && state.role === 'champion') {
+                row(control, 'Stable windows for recheck', search.recheck_windows + ' / ' + search.required_windows);
+            } else {
+                row(control, 'Sustained search', 'Enabled');
+            }
+        }
         const explain = state.adjustment || state.last_reason;
         if (explain) add(control, 'p', explain.split(' -> ').pop());
         if (w.failed_gates?.length && !w.settled_vr_tick) {
@@ -92,6 +106,9 @@
                 row(power, 'Estimate at ' + target + ' MHz', number(w.forecast_a, 2, ' A'), w.forecast_a >= l.current_a);
             }
             row(power, 'Power budget / trip', number(l.power_w, 1, ' W') + ' / ' + number(l.hard_power_w, 1, ' W'));
+            if (w.peak_power_w != null) {
+                row(power, 'Last window peak', number(w.peak_power_w, 2, ' W'), w.peak_power_w >= l.power_w);
+            }
             row(power, 'ASIC / regulator limits', number(l.asic_c, 0, '°C') + ' / ' + number(l.vr_c, 0, '°C'));
             row(power, 'Input voltage', number(m.input_mv, 0, ' mV'), m.input_mv < l.input_mv);
             row(power, 'ASIC / regulator now', number(m.asic_c, 1, '°C') + ' / ' + number(m.vr_c, 1, '°C'));

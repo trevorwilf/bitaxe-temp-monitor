@@ -12,6 +12,7 @@
     "headless_clear_recovery_lockout_on_startup": false,
     "hypertune_mode": "observe",
     "hypertune_efficiency_enabled": true,
+    "hypertune_sustained_search_enabled": false,
     "hypertune_cooling_profile": "default",
     "hypertune_coarse_frequency_step_mhz": 25,
     "hypertune_voltage_step_mv": 5,

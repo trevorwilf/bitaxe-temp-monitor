@@ -776,6 +776,58 @@ divider result and still checks that a requested change moved in the right
 direction. Neither the PLL field nor an HTTP acknowledgement proves productive
 hashing. Qualifying windows check delivered work and individual domains.
 
+#### Optional sustained search for the Gamma 601
+
+Set `hypertune_sustained_search_enabled` to `true` in this miner's policy
+overrides and restart the worker. Use Active mode, verified regulator current,
+a 5 MHz fine step, voltage steps of at most 5 mV, and 180-second qualification
+windows with five-second samples. The search method and its step sizes are
+bound to a session. A policy change requires fresh qualification.
+
+- At or above `min_freq`, the optimizer can compare clocks up to 25 MHz apart.
+  It walks up in 5 MHz steps at fixed voltage. A full window at each step must
+  show accepted work, zero rejected shares, four balanced domains, at least
+  95% of expected yield, measured movement and electrical and thermal headroom.
+  A single small regulator temperature tick can trigger one extra window at
+  the same setting. No increase is authorized by that tick.
+- A comparison returns to the lower baseline to measure drift. An inconclusive
+  result can trigger one repeat without counting as a win. After the required
+  wins, the optimizer verifies the ascent again before adopting the higher
+  clock. Intermediate steps are ineligible for saved-profile reuse.
+- A reachable learned voltage floor or a rise in errors above half the
+  configured maximum can trigger a separate voltage trial at the lower
+  clock. Voltage gains remain provisional until a clock gain is confirmed.
+  Timing recovery, failed-pair cooldowns and hard protections retain priority.
+- Efficiency trials can reduce voltage at the winning frequency while
+  preserving at least 99.5% of the qualified hashrate. During hold, six
+  eligible windows with headroom can reopen the search at steady temperatures.
+  Misses extend the wait to 12 and then 24 windows. A configured longer
+  qualification period takes precedence.
+- Upward writes also check the peak power scaled by positive clock change
+  and the square of positive voltage change, plus 0.5 W and one minute of
+  positive power trend. Three consecutive readings at the exploration budget
+  trigger a reduction. A hard breach still triggers immediate recovery.
+  These are software checks. The prediction cannot bound actual transients.
+
+The [simulation settings](scripts/gamma-601-sustained.json) reproduce an
+externally cooled test configuration. They include machine-specific overrides.
+For the board that crashed repeatedly at 45 W, the separate miner settings
+are `max_watts=40` and `hard_max_watts=42`. The latter leaves 3 W below
+the reported crash reading. Neither figure overrides the current governor.
+The test fixture retains this board's 89 °C VR ceiling and 65 °C ASIC ceiling.
+These settings are specific to that board and are not temperature targets.
+
+Reproduce a synthetic comparison with network access blocked by the simulator.
+The `measured` scenario approximates two historical current readings and
+extrapolates beyond them. The `headroom` scenario assumes lower current.
+Use `power` and `power_stuck` for single and sustained hard power readings.
+
+```sh
+python scripts/simulate_tuning.py --scenario measured --hours 36 --seed 601 --firmware v2.15.4 --policy-file scripts/gamma-601-sustained.json --trip-w 42 --assert-guards
+```
+
+#### Cooling faults and recovery
+
 Fast temperature rises at comparable power trigger an early reduction.
 Two windows at least 5 °C warmer than a comparable historical point raise an
 airflow warning. A local ambient sensor is optional. With an external fan
@@ -1435,6 +1487,7 @@ Important optimizer settings are available in **Global Settings**:
 | `hypertune_enabled` | `true` | Enables the reversible optimizer beneath the recovery governor |
 | `hypertune_mode` | `observe` | Legacy migration default; each miner's explicit `mode` controls new sessions |
 | `hypertune_efficiency_enabled` | `true` | Runs efficiency descent after maximum-TH qualification |
+| `hypertune_sustained_search_enabled` | `false` | Enables staged Gamma clock comparisons and periodic rechecks at steady temperature |
 | `hypertune_cooling_profile` | `default` | Labels the installed cooling/environment context |
 | `hypertune_coarse_frequency_step_mhz` | `25` | Initial frequency search step |
 | `frequency_step` | `5` | Minimum fine-search and safety adjustment step |

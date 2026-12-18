@@ -91,6 +91,16 @@ class VirtualMiner:
         amperage += (intake - 12) * 0.019 + self.rng.gauss(0, 0.07)
         if self.args.scenario == "low_current":
             amperage *= 0.90
+        if self.args.scenario == "headroom":
+            # Favorable counterfactual that can test the 2.3 TH/s search path.
+            # This does not represent the measured current on a particular 601.
+            amperage *= 0.80
+        if self.args.scenario == "measured":
+            # Approximate the observed 22.1 A peak at 1000/1280 and 23.7 A at
+            # 1040/1295. The rest of this synthetic curve is extrapolation.
+            base = 9.85 + (min(f, 1000) - 525) * 0.0201 + max(f - 1000, 0) * 0.025
+            amperage = (base * (v / 1150)**1.15 + max(v - 1280, 0) * 0.011
+                        + (intake - 12) * 0.019 + self.rng.gauss(0, 0.07))
         if stress and 6 * HOUR <= t < 6 * HOUR + 15:
             amperage = 25.35
         if stress and t == 18 * HOUR:
@@ -100,6 +110,9 @@ class VirtualMiner:
         if idle:
             amperage = 0
         power = 5 + amperage * (v - 7) / 1000
+        if (self.args.scenario == "power" and t == 4 * HOUR
+                or self.args.scenario == "power_stuck" and t >= 4 * HOUR and not idle):
+            power = self.args.trip_w
         fan_loss = uncooled or (stress and 9 * HOUR <= t < 9 * HOUR + 75)
         # In the extended failure even the recovery clock eventually overheats.
         blocked = uncooled and t >= 9 * HOUR + 180
@@ -108,12 +121,14 @@ class VirtualMiner:
         self.vr += (intake + power * r_vr - self.vr) * 0.09
         marginal = self.args.scenario == "marginal"
         voltage_deficit = 1175 + (f - (860 if marginal else 980)) * 0.46 + (intake - 12) * 0.20 - v
+        if self.args.scenario == "measured":
+            voltage_deficit = 1175 + (f - 660) * 0.30 + (intake - 12) * 0.20 - v
         collapse = (voltage_deficit >= 14 or (stress and 6 * HOUR + 15 <= t < 6 * HOUR + 225))
         error = min(15.0, 0.055 + max(0, voltage_deficit) * 0.3)
         efficiency = 0.992 - min(0.20, max(0, voltage_deficit) * 0.004)
         expected = 0 if idle else 2.04 * f
         rate = expected * efficiency * (0.75 if collapse else 1)
-        noisy = self.args.scenario in {"noisy", "marginal"}
+        noisy = self.args.scenario in {"noisy", "marginal", "headroom", "measured"}
         noise = 0.001 if self.args.scenario == "quiet" else 0.041 if noisy else 0.023
         reported = rate * (1 + self.rng.gauss(0, noise))
         domain = reported / (3 if collapse else 4)
@@ -151,10 +166,16 @@ class VirtualMiner:
         f, v = json["frequency"], json["coreVoltage"]
         if f > self.f or v > self.v:
             self.events["increases"] += 1
+            if self.args.staged and self.f >= 1000 and (
+                    f - self.f > 5 or v - self.v > 5 or (v != self.v and f != self.f)):
+                self.events["oversized_steps"] += 1
             if (self.amps >= 25 or self.asic >= 65 or self.vr >= 89
-                    or self.info.get("current") is None or self.power >= 45 or self.pool_down or self.paused
+                    or self.info.get("current") is None or self.power >= min(40, self.args.trip_w)
+                    or self.pool_down or self.paused
                     or self.info["voltage"] < self.args.input_floor_mv):
                 self.events["increases_during_pressure"] += 1
+        if self.args.scenario in {"power", "power_stuck"} and self.elapsed >= 4 * HOUR and (f, v) == (525, 1150):
+            self.events.setdefault("trip_retreat_seconds", self.elapsed - 4 * HOUR)
         if not 525 <= f <= 1200 or not 1150 <= v <= 1340:
             raise AssertionError("Out-of-bounds virtual command")
         self.writes.append([self.elapsed, f, v])
@@ -173,7 +194,7 @@ class VirtualMiner:
         if url == f"http://{HOST}/api/system/pause":
             # The controller sees quantized sensor readings, not the hidden
             # full-precision temperature of this virtual hardware.
-            if not (self.info["temp"] >= 65 or self.info["vrTemp"] >= 89 or self.power >= 45
+            if not (self.info["temp"] >= 65 or self.info["vrTemp"] >= 89 or self.power >= self.args.trip_w
                     or (self.info["current"] or 0) >= 27000):
                 raise AssertionError("Pause requested without a hard-limit reading")
             self.events["emergency_pauses"] += 1
@@ -193,6 +214,8 @@ class VirtualMiner:
 
     def log(self, message, *_):
         self.logs.append(str(message))
+        if self.args.decisions and "Hypertune [" in message:
+            print(f"{self.elapsed}: {message}", file=sys.stderr)
         if "UNCAUGHT" in message:
             self.stop.set()
             self.faults.append(message)
@@ -266,11 +289,14 @@ def main():
     parser.add_argument("--seed", type=int, default=601)
     parser.add_argument("--firmware", choices=("v2.15.3", "v2.15.4"), default="v2.15.3")
     parser.add_argument("--scenario", choices=("winter", "warming", "faults", "low_current", "quiet", "uncooled",
-                                                "noisy", "marginal", "sag"),
+                                                "noisy", "marginal", "sag", "headroom", "measured",
+                                                "power", "power_stuck"),
                         default="winter")
     parser.add_argument("--assert-guards", action="store_true", help="Fail on unsafe simulated load increases or missed containment")
     parser.add_argument("--restart-at", type=int, default=0, help="Restart the controller once at this hour")
     parser.add_argument("--trace", action="store_true")
+    parser.add_argument("--decisions", action="store_true", help="Print optimizer decisions to stderr")
+    parser.add_argument("--trip-w", type=int, default=45, choices=range(40, 46), help="Simulated hard power limit")
     args = parser.parse_args()
     if not (args.controller_dir / "autotune.py").is_file():
         parser.error("Controller directory must contain autotune.py")
@@ -295,6 +321,7 @@ def main():
         if args.bridge is not None:
             overrides["hypertune_bridge_frequency_step_mhz"] = args.bridge
         args.bridge = overrides["hypertune_bridge_frequency_step_mhz"]
+        args.staged = overrides.get("hypertune_sustained_search_enabled", False)
         cfg = config.get_default_config()
         args.input_floor_mv = overrides.get("recovery_min_input_voltage_mv", cfg["recovery_min_input_voltage_mv"])
         args.verify_seconds = overrides.get("hypertune_setting_verify_timeout_seconds",
@@ -303,7 +330,7 @@ def main():
             parser.error("The sag scenario requires a policy with recovery_min_input_voltage_mv set to 5000")
         miner = config._new_miner("Gamma", HOST, "Simulated Gamma", MAC)
         miner.update(enabled=True, mode="active", min_freq=1000, max_freq=1200, min_volt=1175, max_volt=1340,
-                     start_freq=1000, start_volt=1175, max_watts=47, hard_max_watts=45, max_temp=65,
+                     start_freq=1000, start_volt=1175, max_watts=40, hard_max_watts=args.trip_w, max_temp=65,
                      max_vr_temp=89, max_error_pct=1, target_hashrate=2400,
                      policy_overrides=overrides)
         cfg.update(miners=[miner], logs_dir=directory, frequency_step=5, voltage_step=5,
@@ -324,15 +351,21 @@ def main():
             model.stop.clear()
             autotune.monitor_and_adjust(
                 HOST, "Gamma", 5, model.log, 1000, 1200, 1175, 1340,
-                65, 47, 1000, 1175, 89, MAC, "Simulated Gamma", model.stop, hard_max_watts=45)
+                65, 40, 1000, 1175, 89, MAC, "Simulated Gamma", model.stop, hard_max_watts=args.trip_w)
             if model.faults or not model.stop.is_set():
                 raise RuntimeError(f"Simulation stopped at {model.elapsed}s: {model.faults or list(model.logs)}")
         if args.trace:
             print(json.dumps({"writes": model.writes, "last_logs": list(model.logs)}))
         if args.assert_guards:
+            if model.events["oversized_steps"]:
+                raise AssertionError("Sustained search changed both settings or skipped a step")
             if model.events["increases_during_pressure"]:
                 raise RuntimeError("Increased load with inadequate headroom")
-            if args.scenario == "uncooled" and args.hours > 9:
+            if args.scenario == "power_stuck" and args.hours > 4:
+                if (not model.paused or model.events["emergency_pauses"] != 1
+                        or model.events["pause_at_seconds"] > 4 * HOUR + 15):
+                    raise RuntimeError("Persistent hard power trip must finish paused")
+            elif args.scenario == "uncooled" and args.hours > 9:
                 if not model.paused or model.events["emergency_pauses"] != 1:
                     raise RuntimeError("Uncooled fixture must finish paused")
             elif model.paused or model.events["seconds_over_temp"]:
@@ -342,6 +375,9 @@ def main():
             if args.scenario == "sag" and args.hours > 4:
                 if model.events["ignored_reductions"] != 2 or model.events.get("sag_retreat_seconds", 999) >= 120:
                     raise RuntimeError("Input sag did not trigger a successful retry before voltage recovered")
+            if (args.scenario in {"power", "power_stuck"} and args.hours > 4
+                    and model.events.get("trip_retreat_seconds", 999) > 5):
+                raise RuntimeError("Hard power trip did not request recovery within one poll")
 
 
 if __name__ == "__main__":

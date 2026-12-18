@@ -68,6 +68,7 @@ from timing_margin import (
 from hardened_profiles import HardenedProfileRegistry, HardeningPolicy
 from safety_governor import (
     CoolingMonitor, CurrentForecast, EmergencyPause, LoadGuard, RollbackRetry, current_step_limit, measured_step,
+    projected_power_w,
 )
 from notifications import send_alert
 from run_logging import RunLogger
@@ -1244,6 +1245,7 @@ def _metrics_context(mac, capability, settings, current_policy):
         _normalize_mac(mac), capability.get("fingerprint"), OPTIMIZER_CRITERIA_VERSION,
         settings.get("hypertune_cooling_profile", "default"),
         settings.get("fan_telemetry_enabled", True),
+        settings.get("hypertune_sustained_search_enabled", False),
         current_policy.warning_a if current_policy else None,
         current_policy.hard_limit_a if current_policy else None,
     ]
@@ -1928,7 +1930,22 @@ def _upward_write_denial(info, core_voltage, frequency, current_policy=None, saf
             )
             if estimate is None or estimate >= policy.warning_a:
                 return "predicted regulator current lacks headroom below the exploration limit"
+            power_budget = limits.get("power_budget_w")
+            if power_budget is not None:
+                watts = _coerce_float(info.get("power"))
+                if watts is None or watts <= 0:
+                    return "live board power is unavailable for the projected load"
+                estimate_w = projected_power_w(
+                    max(watts, limits.get("window_peak_w") or 0),
+                    live_frequency, live_voltage, frequency, core_voltage, limits.get("power_slope"),
+                )
+                if estimate_w is None or estimate_w >= power_budget:
+                    return "projected board power lacks headroom below the exploration budget"
         fine = limits.get("fine_step_mhz")
+        if limits.get("staged_step") and (
+                core_voltage - live_voltage > 5 or frequency - live_frequency > 5
+                or (frequency != live_frequency and core_voltage != live_voltage)):
+            return "sustained search requires a single 5 MHz or 5 mV step"
         if limits.get("saved_point") and (
                 core_voltage - live_voltage > 5 or frequency - live_frequency > 25
                 or (core_voltage > live_voltage and frequency != live_frequency)
@@ -3101,6 +3118,7 @@ def _summarize_observation(samples):
         "hashrate_mad": hashrate_mad,
         "sample_count": len(samples),
         "avg_power": avg_power,
+        "peak_power_w": max(s.get("power", 0.0) for s in samples),
         "output_current_a": statistics.mean(valid_currents) if valid_currents else None,
         "output_current_p95_a": _percentile(valid_currents, 0.95) if valid_currents else None,
         "output_current_max_a": max(valid_currents) if valid_currents else None,
@@ -3198,6 +3216,7 @@ def _build_tuning_observation(stats, requested_frequency, requested_voltage):
         expected_hashrate_ghs=_coerce_float(stats.get("avg_expected_hashrate")),
         error_pct=_coerce_float(stats.get("err_pct")),
         power_w=_coerce_float(stats.get("avg_power")),
+        peak_power_w=_coerce_float(stats.get("peak_power_w")),
         output_current_a=_coerce_float(stats.get("output_current_a")),
         output_current_p95_a=_coerce_float(stats.get("output_current_p95_a")),
         output_current_max_a=_coerce_float(stats.get("output_current_max_a")),
@@ -3732,6 +3751,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                             "hypertune_enabled",
                             "fan_telemetry_enabled",
                             "hypertune_efficiency_enabled",
+                            "hypertune_sustained_search_enabled",
                             "hypertune_coarse_frequency_step_mhz",
                             "hypertune_voltage_step_mv",
                             "hypertune_max_voltage_climb_mv",
@@ -4428,6 +4448,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         "bounds": configured_bounds, "criteria": OPTIMIZER_CRITERIA_VERSION,
         "cooling": config.get("hypertune_cooling_profile", "default"),
         "fan": config.get("fan_telemetry_enabled", True), "tiers": tier_list,
+        "sustained_search": optimizer.sustained_search,
         "commission_required": active_commission_authorization_required,
         "recovery": [recovery_frequency, recovery_voltage],
     }, time.time())
@@ -4459,6 +4480,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 log_callback(f"{bitaxe_ip} -> Checkpoint rejected ({resume_reason}). Using safe startup.", "warning")
     window_peak_a = None
     window_slope_a = None
+    window_peak_w = None
+    window_slope_w = None
     window_status = {}
     last_adjustment = ""
     rollback_retry = RollbackRetry()
@@ -4569,6 +4592,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                            "current_forecast": optimizer.current_forecast,
                            "window_peak_a": window_peak_a if exploring else None,
                            "current_slope": window_slope_a if exploring else None,
+                           "power_budget_w": max_watts if optimizer.sustained_search else None,
+                           "staged_step": exploring and optimizer.sustained_search and current_frequency >= min_freq,
+                           "window_peak_w": window_peak_w if exploring else None,
+                           "power_slope": window_slope_w if exploring else None,
                            "hard_max_watts": max_watts if exploring else hard_max_watts,
                            "min_input_voltage_mv": recovery_tracker.policy.min_input_voltage_mv},
         )
@@ -4955,6 +4982,11 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     observation_window_seconds = None
     observation_window_kind = "qualification"
     binding_cooling_profile = config.get("hypertune_cooling_profile", "default")
+    search_policy = {"hypertune_sustained_search_enabled": optimizer.policy.sustained_search_enabled}
+    if optimizer.policy.sustained_search_enabled:
+        search_policy["frequency_step"] = optimizer.policy.min_frequency_step_mhz
+        search_policy["hypertune_voltage_step_mv"] = optimizer.policy.voltage_step_mv
+    search_change_logged = False
 
     # ---- Undervoltage tracking / recovery state ----
     peak_hash_rate = 0.0
@@ -5012,6 +5044,13 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     refreshed_miner,
                 )
                 configured_miner = refreshed_miner
+                # Do not switch comparison methods or step sizes midway through a
+                # trial. Continue enforcing safety while waiting for a new session.
+                if any(config.get(k, v) != v for k, v in search_policy.items()):
+                    if not search_change_logged:
+                        log_callback(f"{bitaxe_ip} -> Search mode or step size change pending a tuner restart.", "warning")
+                        search_change_logged = True
+                    config.update(search_policy)
                 if (
                     resolve_output_current_policy(startup_system_info, config) != current_policy
                     or config.get("hypertune_cooling_profile", "default") != binding_cooling_profile
@@ -6328,6 +6367,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     now, current=None if pool_offline and current_assessment and not current_assessment.valid
                     else current_assessment, temp=temp, vr_temp=vr_temp,
                     max_temp=max_temp, max_vr_temp=max_vr_temp,
+                    power=power_value, power_budget=max_watts if optimizer.sustained_search else None,
                 )
                 heating = cooling_monitor.sample(
                     now, (reported_frequency, reported_voltage), temp, vr_temp_value, power_value,
@@ -6907,6 +6947,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             preflight = optimizer.preflight(tuning_observation)
             window_peak_a = tuning_observation.output_current_max_a
             window_slope_a = tuning_observation.output_current_slope_a_per_min
+            window_peak_w = tuning_observation.peak_power_w
+            window_slope_w = tuning_observation.power_slope_w_per_min
             load_retreat = None
             if load_guard.reason:
                 load_retreat = load_guard.qualify(
@@ -6952,6 +6994,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 "at": now, "ghs": tuning_observation.median_hashrate_ghs,
                 "p10_ghs": tuning_observation.p10_hashrate_ghs,
                 "error_pct": tuning_observation.error_pct, "failed_gates": preflight["failed_gates"],
+                "peak_power_w": window_peak_w,
                 "asic_slope_c_per_min": tuning_observation.asic_temp_slope_c_per_min,
                 "vr_slope_c_per_min": tuning_observation.vr_temp_slope_c_per_min,
                 "yield_ratio": tuning_observation.expected_yield_ratio,
@@ -7034,7 +7077,11 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
                     "window_end_epoch": now,
                     "profile_context": metrics_context,
-                    "profile_eligible": int(history.last_qualified),
+                    "profile_eligible": int(history.last_qualified and (not optimizer.sustained_search or (
+                        controller is optimizer and optimizer.role == TrialRole.CHAMPION
+                        and optimizer.champion == tuning_observation.point
+                        and not optimizer.pending_candidate and not optimizer.voltage_bridge_origin
+                    ))),
                     "session_id": run_logger.session_id if run_logger is not None else "",
                     "window_id": window_id,
                     "trial_id": active_trial_id or "",
@@ -9574,6 +9621,9 @@ def _apply_best_settings_for_all(log_callback=None):
             "max_temp": m.get("max_temp"),
             "max_vr_temp": m.get("max_vr_temp"),
             "hard_max_watts": _exploration_budget(live_info, exploration_power_limit(m)),
+            "power_budget_w": (_exploration_budget(live_info, exploration_power_limit(m))
+                               if device_cfg.get("hypertune_sustained_search_enabled") else None),
+            "staged_step": device_cfg.get("hypertune_sustained_search_enabled", False),
             "min_input_voltage_mv": recovery_tracker.policy.min_input_voltage_mv,
             "saved_point": True,
             "fine_step_mhz": 5,

@@ -826,6 +826,8 @@ def get_default_config():
         # full maximum-TH and efficiency exploration.
         "hypertune_mode": "observe",
         "hypertune_efficiency_enabled": True,
+        # Opt-in, per-board staged frequency comparisons for verified Gamma 601s.
+        "hypertune_sustained_search_enabled": False,
         "hypertune_cooling_profile": "default",
         "hypertune_coarse_frequency_step_mhz": 25,
         "hypertune_voltage_step_mv": 5,
@@ -1235,6 +1237,7 @@ _BOOLEAN_SETTINGS = {
     "headless_autostart_autotune",
     "headless_clear_recovery_lockout_on_startup",
     "hypertune_efficiency_enabled",
+    "hypertune_sustained_search_enabled",
     "hypertune_maximum_soak_enabled",
     "hypertune_maximum_soak_require_restart_qualification",
     "hypertune_structured_logging_enabled",
