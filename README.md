@@ -21,32 +21,6 @@ meaningful TH/s.
 > a VPN, or behind an authenticated reverse proxy. Never expose it directly to the
 > public internet.
 
-## Project lineage and credits
-
-This is a substantially extended fork of the original
-[Hurllz/bitaxe-temp-monitor](https://github.com/Hurllz/bitaxe-temp-monitor)
-project, created by **Hurllz** in 2025 and released under the MIT License. The
-original project established the temperature-monitoring and Bitaxe auto-tuning
-foundation on which this work is built.
-
-The repository history also contains important foundational contributions from:
-
-- **Kent (`Hurllz`)** — early tuning behavior, packaging, documentation, and project
-  maintenance.
-- **Dean Collier** — the refactored GUI, multi-miner provisioning, configuration
-  structure, and substantial early tuning work.
-- **Andrew Kuehne** — the web interface and original Docker deployment work.
-- **0x00-debug** and **mrv777** — upstream code and configuration contributions.
-- **Birdman332** — credited by the upstream project for GUI management features.
-- **Trevor** — the recovery, staged commissioning, reversible hypertuning,
-  environmental evidence, fleet identity, hardened-profile, and unattended-control
-  enhancements in this fork.
-
-The project also depends on the work of the
-[Bitaxe community](https://github.com/bitaxeorg), especially ESP-Miner firmware and
-its public device API. Copyright and license notices from the original project are
-preserved in [LICENSE](LICENSE).
-
 ## What this fork adds
 
 The original monitoring and auto-tuning foundation has been expanded into several
@@ -1731,6 +1705,34 @@ that reversal too.
 ## Disclaimer
 
 **WARNING:** This tool modifies hardware settings and may stress-test your Bitaxe. Although safeguards are in place, running the miner outside its standard operating parameters can pose risks. Use this script at your own risk. The authors are not responsible for any damage to your hardware.
+
+-----
+
+## Project lineage and credits
+
+This is a substantially extended fork of the original
+[Hurllz/bitaxe-temp-monitor](https://github.com/Hurllz/bitaxe-temp-monitor)
+project, created by **Hurllz** in 2025 and released under the MIT License. The
+original project established the temperature-monitoring and Bitaxe auto-tuning
+foundation on which this work is built.
+
+The repository history also contains important foundational contributions from:
+
+- **Kent (`Hurllz`)** — early tuning behavior, packaging, documentation, and project
+  maintenance.
+- **Dean Collier** — the refactored GUI, multi-miner provisioning, configuration
+  structure, and substantial early tuning work.
+- **Andrew Kuehne** — the web interface and original Docker deployment work.
+- **0x00-debug** and **mrv777** — upstream code and configuration contributions.
+- **Birdman332** — credited by the upstream project for GUI management features.
+- **Trevor** — the recovery, staged commissioning, reversible hypertuning,
+  environmental evidence, fleet identity, hardened-profile, and unattended-control
+  enhancements in this fork.
+
+The project also depends on the work of the
+[Bitaxe community](https://github.com/bitaxeorg), especially ESP-Miner firmware and
+its public device API. Copyright and license notices from the original project are
+preserved in [LICENSE](LICENSE).
 
 -----
 
