@@ -2,8 +2,12 @@
 
 import argparse
 import math
+import os
 from pathlib import Path
+import sys
+import tempfile
 import time
+from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlparse
 
 from playwright.sync_api import sync_playwright
@@ -77,6 +81,115 @@ def fixture(period, device=DEVICE):
                 events=[dict(at=NOW-900, kind="reattached", **PAIR)])
 
 
+def render_pages():
+    # Render the shipped templates in-process. No server or worker is started.
+    sys.path.insert(0, str(ROOT))
+    with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+        "BITAXE_CONFIG_FILE": str(Path(folder) / "config.json"), "BITAXE_LOGS_DIR": folder
+    }):
+        from headless import app
+        client = app.test_client()
+        pages = {}
+        for url in ("/", "/help"):
+            response = client.get(url)
+            assert response.status_code == 200
+            pages[url] = response.data
+        return pages
+
+
+def check_descriptions(page):
+    missing = page.locator("input, select, textarea").evaluate_all("""fields => fields.filter(field => {
+        const ids = (field.getAttribute('aria-describedby') || '').split(' ');
+        const hints = ids.filter(id => id.startsWith('hint-'));
+        return hints.length !== 1 || !document.getElementById(hints[0])?.textContent.trim() ||
+            (!field.labels.length && !field.hasAttribute('aria-label'));
+    }).map(field => field.id)""")
+    assert not missing, missing
+
+
+def check_help(page, args):
+    page.set_viewport_size(dict(width=390, height=840))
+    page.evaluate("openGlobalSettings()")
+    form = page.locator("#global-settings-form")
+    assert form.locator("button.setting-help").count() == 154
+    check_descriptions(page)
+    for width in (390, 1440):
+        page.set_viewport_size(dict(width=width, height=840))
+        assert form.evaluate("n => n.scrollWidth <= n.clientWidth + 1")
+        if args.screenshots:
+            page.screenshot(path=args.screenshots / f"global-{args.browser}-{width}.png")
+    field = form.locator("#gs-daily_reset_enabled")
+    assert not field.is_checked()
+    form.locator('[data-setting="daily_reset_enabled"]').click()
+    popup = page.locator("#setting-popup")
+    popup.wait_for()
+    assert "reboot" in popup.inner_text() and not field.is_checked()
+    page.keyboard.press("Escape")
+    form.locator("label:has(#gs-daily_reset_enabled)").click()
+    assert field.is_checked()
+    page.evaluate("openGlobalSettings()")
+    assert form.locator("button.setting-help").count() == 154
+    check_descriptions(page)
+    page.evaluate("closeModal('global-settings-modal')")
+    assert page.locator(".help-link").get_attribute("href") == "/help"
+    page.goto("http://monitor.test/help#" + TRIP)
+    assert page.locator("article:target").get_attribute("id") == TRIP
+    assert "30 A" in page.locator("article:target").inner_text()
+    assert page.locator("article").count() == 222
+    assert page.locator("article dd:first-of-type").evaluate_all("nodes => nodes.every(n => n.textContent.trim())")
+    page.locator("#query").fill("amperage")
+    assert page.locator("article:visible").count() == 2
+    page.locator("#query").fill("cooling")
+    assert page.locator("article:visible").count() > 1
+    page.locator("#query").fill("hypertune_timing_domain_max_boost_mv")
+    assert page.locator("article:visible").count() == 1
+    assert "50 mV" in page.locator("article:visible").inner_text()
+    page.locator("#query").fill("no such setting")
+    assert page.locator("#empty").is_visible()
+    page.locator("#clear").click()
+    page.locator("#read").click()
+    page.locator("#comparison").wait_for()
+    assert page.locator("tbody tr").count() == 10
+    assert "1–30" in page.locator("tbody").inner_text()
+    for width in (1440, 390):
+        page.set_viewport_size(dict(width=width, height=1000))
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        if args.screenshots:
+            page.screenshot(path=args.screenshots / f"guide-{args.browser}-{width}.png")
+    page.locator('tbody a[href="#max_watts"]').click()
+    assert page.locator("article:target").get_attribute("id") == "max_watts"
+    page.locator('#max_watts a[href="#electrical"]').click()
+    page.locator("#electrical[open]:target").wait_for()
+    page.locator('#max_temp a[href="#temperatures"]').click()
+    page.locator("#temperatures[open]:target").wait_for()
+    page.locator("#jump").select_option("fan-pressure")
+    assert page.locator("section:target").get_attribute("id") == "fan-pressure"
+    # Avoid showing a neighbor's limits implicitly, including across refreshes.
+    other = dict(STATE, device_id=OTHER, live_limits=dict(LIMITS, active=dict(ACTIVE, max_freq=900)))
+    status = dict(workers={DEVICE: "running", OTHER: "running"}, miners={HOST: STATE, SECOND["ip"]: other})
+    page.route("**/api/autotune/status", lambda route: route.fulfill(json=status))
+    page.locator("#read").click()
+    page.locator("#device option").nth(2).wait_for(state="attached")
+    assert page.locator("#comparison").is_hidden()
+    page.locator("#device").select_option(OTHER)
+    assert page.locator("tbody td").first.inner_text() == "900"
+    assert page.locator("td.different").inner_text() == "1200"
+    status["miners"][SECOND["ip"]]["live_limits"]["active"]["max_freq"] = 950
+    page.locator("#read").click()
+    page.locator("tbody").get_by_text("950", exact=True).wait_for()
+    assert page.locator("#device").input_value() == OTHER
+    status["workers"][OTHER] = "stopping"
+    page.locator("#read").click()
+    page.locator("#device option").nth(2).wait_for(state="detached")
+    assert page.locator("#comparison").is_hidden()
+    page.locator("#device").select_option(DEVICE)
+    assert page.locator("tbody td").first.inner_text() == "1200"
+    status["workers"].clear()
+    page.locator("#read").click()
+    page.get_by_text("No running tuner", exact=False).wait_for()
+    assert page.locator("#comparison").is_hidden()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--screenshots", type=Path)
@@ -91,15 +204,17 @@ def main():
     fleet = [MINER]
     running = {DEVICE: "running"}
     saves, actions = [], []
+    pages = render_pages()
 
     def respond(route):
         url = urlparse(route.request.url)
         if url.hostname != "monitor.test":
             route.fulfill(status=200, content_type="application/javascript", body="")
-        elif url.path == "/":
-            route.fulfill(path=ROOT / "templates/index.html")
+        elif url.path in pages:
+            route.fulfill(content_type="text/html; charset=utf-8", body=pages[url.path])
         elif url.path in {"/static/performance.js", "/static/performance.css", "/static/live-limits.js",
-                           "/static/miner-settings.js"}:
+                           "/static/miner-settings.js", "/static/setting-help.js", "/static/setting-help.css",
+                           "/static/help.js", "/static/help.css"}:
             route.fulfill(path=ROOT / url.path[1:])
         elif unquote(url.path) == "/api/autotune/limits/" + DEVICE and route.request.method == "PATCH":
             edits.append(route.request.post_data_json)
@@ -131,10 +246,10 @@ def main():
 
     with sync_playwright() as api:
         browser = getattr(api, args.browser).launch(headless=True, executable_path=args.executable_path)
-        page = browser.new_page(viewport=dict(width=1440, height=1100))
+        page = browser.new_page(viewport=dict(width=1440, height=1100), has_touch=True)
         page.set_default_timeout(6000)
         page.on("pageerror", lambda error: errors.append(str(error)))
-        page.route("**/*", respond)
+        page.context.route("**/*", respond)
         page.goto("http://monitor.test/")
         panel = page.locator("#perf")
         panel.locator("svg").first.wait_for()
@@ -181,6 +296,50 @@ def main():
         warning = panel.locator("#pf-field-" + WARNING)
         apply = panel.locator("#pf-apply")
         assert trip.input_value() == "27" and apply.is_disabled()
+        check_descriptions(page)
+        assert panel.locator("#pf-limits .setting-help").count() == 10
+        assert trip.get_attribute("aria-describedby") == "pf-hint-" + TRIP + " hint-" + TRIP
+        help_button = panel.locator('[data-setting="' + TRIP + '"]')
+        popup = page.locator("#setting-popup")
+        help_button.hover()
+        popup.wait_for()
+        assert "output current" in popup.inner_text()
+        assert popup.locator("a").get_attribute("href") == "/help#" + TRIP
+        page.keyboard.press("Escape")
+        assert not popup.is_visible()
+        trip.focus()
+        page.keyboard.press("Shift+Tab")
+        popup.wait_for()
+        page.keyboard.press("Tab")
+        assert popup.locator("a").evaluate("n => n === document.activeElement")
+        page.keyboard.press("Escape")
+        assert not popup.is_visible() and help_button.evaluate("n => n === document.activeElement")
+        for width in (1440, 390):
+            page.set_viewport_size(dict(width=width, height=910))
+            help_button.tap()
+            popup.wait_for()
+            assert popup.evaluate("""n => {
+                const r = n.getBoundingClientRect();
+                return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight;
+            }""")
+            if args.screenshots:
+                page.screenshot(path=args.screenshots / f"tooltip-{args.browser}-{width}.png")
+            help_button.tap()
+            assert not popup.is_visible()
+        page.set_viewport_size(dict(width=1440, height=1100))
+        assert not edits and apply.is_disabled() and trip.input_value() == "27"
+        trip.fill("28")
+        help_button.click()
+        with page.context.expect_page() as opened:
+            popup.locator("a").click()
+        guide = opened.value
+        guide.locator("article:target").wait_for(timeout=6000)
+        assert guide.url.endswith("/help#" + TRIP)
+        guide.close()
+        page.bring_to_front()
+        assert not edits and trip.input_value() == "28"
+        trip.fill("27")
+        assert not popup.is_visible()
         assert "1–30 A" in panel.inner_text() and "89 °C" in panel.inner_text()
         assert "GH/s · Blank for auto" in panel.inner_text()
         trip.fill("30.1")
@@ -299,6 +458,8 @@ def main():
         modal.wait_for()
         assert modal.locator("#at-save-all").is_disabled()
         assert modal.locator("#at-max_freq-0").is_disabled()
+        assert modal.locator("button.setting-help").count() == 41
+        check_descriptions(page)
         modal.locator("#at-max_freq-1").fill("975")
         modal.locator("#at-search-1").select_option("true")
         modal.locator("#at-fan-1").select_option("true")
@@ -317,6 +478,10 @@ def main():
                                                                hypertune_sustained_search_enabled=True,
                                                                fan_telemetry_enabled=True, hypertune_cooling_profile="stock")
         modal.locator(".at-unit summary").first.click()
+        modal.locator('[data-setting="max_freq"]').first.click()
+        popup.wait_for()
+        assert "highest clock" in popup.inner_text() and modal.locator("#at-max_freq-0").is_disabled()
+        page.keyboard.press("Escape")
         modal.get_by_text("Copy settings").first.click()
         modal.get_by_text("Paste as Observe").click()
         assert modal.locator("#at-mode-1").input_value() == "observe"
@@ -334,6 +499,7 @@ def main():
         assert list(running) == [DEVICE]
         page.evaluate("() => BitaxePerformance.update([], {})")
         assert panel.is_hidden()
+        check_help(page, args)
         browser.close()
     if errors:
         raise AssertionError(errors)

@@ -6,6 +6,8 @@
     <title>Bitaxe Multi Autotuner</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <link rel="stylesheet" href="/static/performance.css">
+    <link rel="stylesheet" href="/static/setting-help.css">
+    <script defer src="/static/setting-help.js"></script>
     <script defer src="/static/live-limits.js"></script>
     <script defer src="/static/performance.js"></script>
     <script defer src="/static/miner-settings.js"></script>
@@ -36,14 +38,18 @@
     </style>
 </head>
 <body class="p-4">
+    <div hidden>
+        {% for key, tip in setting_tips.items() %}<span id="hint-{{ key }}">{{ tip }}</span>{% endfor %}
+    </div>
 
     <h1 class="text-3xl font-bold text-center text-amber-400 mb-6">- Bitaxe Multi-AutoTuner -</h1>
 
     <!-- Tab Bar -->
-    <div class="flex justify-center gap-2 mb-4">
+    <div class="flex flex-wrap justify-center gap-2 mb-4">
         <button id="tab-btn-miners" class="btn" onclick="switchTab('miners')">Miners</button>
         <button id="tab-btn-pools" class="btn tab-inactive" onclick="switchTab('pools')">Pools</button>
         <button id="tab-btn-wallets" class="btn tab-inactive" onclick="switchTab('wallets')">Wallets</button>
+        <a class="help-link" href="/help" target="_blank" rel="noopener">Help <span aria-hidden="true">↗</span></a>
     </div>
 
     <div id="tab-miners">
@@ -52,8 +58,8 @@
         <table id="miners-table">
             <thead class="bg-gray-700 text-xs uppercase text-gray-300">
                 <tr>
-                    <th scope="col" class="px-6 py-3">Nickname</th>
-                    <th scope="col" class="px-6 py-3">Type</th>
+                    <th scope="col" class="px-6 py-3" data-help="add-nickname">Nickname</th>
+                    <th scope="col" class="px-6 py-3" data-help="miner-type">Type</th>
                     <th scope="col" class="px-6 py-3">MAC</th>
                     <th scope="col" class="px-6 py-3">IP</th>
                     <th scope="col" class="px-6 py-3">Freq</th>
@@ -93,7 +99,7 @@
                 <h2>Sustained performance</h2>
                 <p id="pf-subtitle">Waiting for the first sample</p>
             </div>
-            <select id="pf-miner" aria-label="Performance history for miner"></select>
+            <div class="help-caption"><select id="pf-miner" aria-label="Performance history for miner"></select></div>
         </header>
         <div id="pf-fleet" aria-label="Individual tuner controls" hidden></div>
         <p class="pf-note" id="pf-stop-note" hidden>Stopping a tuner leaves that miner hashing at its current settings without the tuner’s automatic protections.</p>
@@ -1206,8 +1212,8 @@
                     row = tableBody.insertRow();
                     row.setAttribute('data-id', id);
                     row.innerHTML = `
-                        <td class="px-6 py-4" contenteditable="false"></td>
-                        <td class="px-6 py-4" contenteditable="false"></td>
+                        <td class="px-6 py-4" contenteditable="false" aria-describedby="hint-add-nickname"></td>
+                        <td class="px-6 py-4" contenteditable="false" aria-describedby="hint-miner-type"></td>
                         <td class="px-6 py-4 mono"></td>
                         <td class="px-6 py-4 mono"></td>
                         <td class="px-6 py-4"></td>
@@ -1754,6 +1760,7 @@
                 </div>
             `;
 
+            window.BitaxeHelp?.attach(form);
             openModal('global-settings-modal');
         } catch (error) {
             /* already logged */

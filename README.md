@@ -216,6 +216,20 @@ dependency command completes. Configuration loading adds new defaults without
 discarding existing miners, and durable device state has conservative schema
 migrations.
 
+## Dashboard help
+
+Open **Help** in the web dashboard or visit `/help` on the controller. Hover,
+focus or tap the **?** beside a setting for a short explanation. The full guide
+link opens the matching entry in a new tab, keeping any edits in place. Press
+Escape or tap outside to close a hint. Help stays available on locked fields.
+
+Search the guide by label, unit or configuration key. Each entry covers the
+effect of the setting, accepted values and relevant constraints. Numeric global
+ranges come from the configuration validator. Defaults describe a new install.
+Use **Read current limits** to compare a running miner's active and saved
+values with its current edit bounds. Select a miner when several are running.
+This is a read-only snapshot. Refresh it after a change.
+
 ## First-time configuration
 
 Start the controller and open the web interface before enabling automatic tuning.

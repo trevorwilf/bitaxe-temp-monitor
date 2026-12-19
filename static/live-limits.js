@@ -42,10 +42,11 @@
             for (const [key, label, unit] of fields) {
                 const spec = live.bounds[key];
                 const row = add(group, 'div', null, 'pf-limit-row');
-                const name = add(row, 'label', label);
+                const cell = add(row, 'div');
+                const name = add(add(cell, 'div', null, 'help-caption'), 'label', label);
                 const range = spec.min ? spec.min + '–' + spec.max : 'Up to ' + spec.max;
                 const hint = key === 'target_hashrate' ? 'GH/s · Blank for auto' : range + ' ' + unit;
-                add(name, 'small', spec.locked || hint).id = 'pf-hint-' + key;
+                add(cell, 'small', spec.locked || hint).id = 'pf-hint-' + key;
                 const empty = key === 'target_hashrate' ? 'Auto' : '—';
                 add(row, 'span', live.active[key] ?? empty);
                 add(row, 'span', live.saved[key] ?? empty, live.saved[key] !== live.active[key] ? 'pf-different' : '');
@@ -64,6 +65,7 @@
                 view.fields[key] = input;
             }
         }
+        window.BitaxeHelp?.attach(box);
     }
 
     function update() {
@@ -111,6 +113,7 @@
         const live = state.live_limits;
         panel.hidden = !live || !state.device_id;
         if (panel.hidden) {
+            window.BitaxeHelp?.dismiss(panel);
             view = null;
             box.replaceChildren();
             panel.open = false;

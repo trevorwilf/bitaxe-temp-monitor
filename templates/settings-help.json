@@ -1,0 +1,1526 @@
+[
+  {
+    "id": "live",
+    "title": "Live tuning limits",
+    "scope": "Selected miner",
+    "intro": "Apply edits together. The worker checks a new sample, saves the whole change or rejects it, then gathers a fresh window at the same clock and voltage. A pending request expires after 90 seconds. These software ranges cannot establish a safe operating point for a particular chip or power supply.",
+    "source": "live_limits.py · LiveLimits / capabilities.py · OutputCurrentPolicy / autotune.py · _exploration_budget",
+    "entries": [
+      {
+        "key": "max_freq",
+        "keywords": "maximum frequency overclock clock speed MHz",
+        "title": "Frequency ceiling",
+        "tip": "Sets the highest clock the tuner may try. Raising it gives the tuner more room without forcing an immediate jump.",
+        "detail": "The lower bound covers the start, recovery and current clocks. The upper bound is the higher of the session’s original ceiling and the active ceiling plus 25 MHz. A commissioning receipt can lock it. The chip still has to qualify at each step.",
+        "values": "Positive whole MHz · also in Clock → Ceiling"
+      },
+      {
+        "key": "max_volt",
+        "keywords": "maximum voltage VCORE millivolts",
+        "title": "Voltage ceiling",
+        "tip": "Caps the core voltage the tuner may request. A weak domain can prompt a small voltage test if the other guards allow it.",
+        "detail": "The ceiling must cover the start, recovery and current settings. Live edits may restore the original ceiling or add up to 5 mV to the active ceiling, whichever is higher. A commissioning receipt can lock it. Supply voltage is separate.",
+        "values": "Positive whole mV · also in Core voltage → Ceiling"
+      },
+      {
+        "key": "target_hashrate",
+        "keywords": "hash cap hash rate goal TH/s GH/s",
+        "title": "Hashrate target",
+        "tip": "Stops the search for higher speed near a chosen sustained rate. Leave it blank to let the tuner search up to the other limits.",
+        "detail": "Enter 2300 for 2.3 TH/s. The tuner compares qualified hashrate with the target. Short peaks can cross it and the chip may settle below it. Power, current, heat and errors can all stop the climb earlier.",
+        "values": "Positive GH/s or blank for Auto · also called Hash cap"
+      },
+      {
+        "key": "max_error_pct",
+        "keywords": "maximum error percentage ASIC hardware errors",
+        "title": "Max error rate",
+        "tip": "Sets the highest error percentage the tuner accepts. Rising errors can block a climb before this limit.",
+        "detail": "The live maximum is the larger of the starting error limit and the 1.25% app default. The Gamma growth checks can require errors at or below half this limit. With 1% configured, that check allows 0.5%. Pool rejects are counted separately.",
+        "values": "Above 0% through 100% in a saved profile · blank defaults to 1.25%"
+      },
+      {
+        "key": "max_watts",
+        "keywords": "wattage watts exploration limit maxPower",
+        "title": "Power budget",
+        "tip": "Limits the power the tuner may use while exploring. A predicted step can be blocked before the measured power reaches the budget.",
+        "detail": "The verified 601 normally uses the lower of the reported maximum and 40 W. On an eligible 601 the live editor can approve up to 44 W for that one miner. An older high saved value alone cannot enable this. Lowering the budget to 40 W or less clears the approval.",
+        "values": "Positive W · budget ≤ power trip · subject to board and firmware checks"
+      },
+      {
+        "key": "hard_max_watts",
+        "keywords": "hard stop wattage watts power ceiling",
+        "title": "Power trip",
+        "tip": "Defines the measured power threshold for protective action. Keep the search budget at or below this value.",
+        "detail": "Live edits can lower this trip or restore it up to its value at worker startup. The saved profile uses the budget when the trip is blank. A sampled trip cannot prevent a short spike between readings or guarantee that a board will stay online.",
+        "values": "Positive W · limited by the initial trip during a live session"
+      },
+      {
+        "key": "max_temp",
+        "keywords": "chip heat overheat thermal temperature limit",
+        "title": "ASIC temperature",
+        "tip": "Sets the ASIC temperature that triggers protection. The tuner can hold a proposed increase earlier to leave room for further heating.",
+        "detail": "The miner profile sets the session ceiling. A live change can lower it or restore it, with a fresh reading below the proposed value. The 2025 Gamma guide suggests 65°C for long runs. This threshold is independent of the firmware’s overheat response.",
+        "values": "Positive °C · required for a saved tuning profile"
+      },
+      {
+        "key": "max_vr_temp",
+        "keywords": "VR VRM heat overheat thermal temperature limit",
+        "title": "Regulator temperature",
+        "tip": "Sets a separate heat limit for the voltage regulator. Either sensor can block the next step even when the other is cool.",
+        "detail": "Configure this before starting to make it editable live. The startup value sets the live maximum. The Gamma guide suggests 75°C for long runs and keeping the regulator below 80°C. A higher operator setting exceeds that guidance.",
+        "values": "Positive °C · live edits require a configured limit and a reading below it"
+      },
+      {
+        "key": "regulator_current_warning_a",
+        "keywords": "amperage amps amp warning IOUT exploration TPS546",
+        "title": "Current warning",
+        "tip": "Pauses higher-load exploration when regulator output current reaches the warning. This measures current delivered to the chip, separate from the 5 V supply.",
+        "detail": "The global warning is capped at the 25 A firmware reference. An eligible 601 permits a per-miner warning up to 27 A. The tuner also checks predicted current. Raising this value leaves the regulator’s own warning unchanged.",
+        "values": "1–25 A normally · up to 27 A on eligible 601s · warning ≤ trip"
+      },
+      {
+        "key": "regulator_current_hard_limit_a",
+        "keywords": "amperage amps amp trip hard ceiling IOUT overcurrent TPS546",
+        "title": "Current trip",
+        "tip": "Triggers protection when a sample reaches this regulator output current. It leaves the hardware fault setting unchanged.",
+        "detail": "Verified 601 telemetry on AxeOS 2.15.3 and 2.15.4 permits a software trip up to the 30 A firmware default fault value. Other supported versions cap it at 27 A. The app cannot verify the programmed regulator registers from a status sample.",
+        "values": "1–30 A where supported · at least the warning · app default 27 A"
+      }
+    ]
+  },
+  {
+    "id": "profiles",
+    "title": "Miner startup & policies",
+    "scope": "Stopped miner",
+    "intro": "Stop only the unit you want to edit. Saving its profile leaves it stopped. A change to one MAC address leaves the others alone. The ten settings above describe the live editor and the corresponding profile fields.",
+    "source": "config.py · validate_tuning_settings / effective_config_for_miner / autotune.py · monitor_and_adjust",
+    "entries": [
+      {
+        "key": "enabled",
+        "title": "Enabled",
+        "tip": "Includes this miner when you start enabled tuners. Saving the checkbox alone leaves it stopped.",
+        "detail": "The controller requires a valid MAC and complete tuning bounds to enable a board. Check its mode too. An enabled miner in Observe only gathers optimizer evidence.",
+        "values": "On or off · new miners start off"
+      },
+      {
+        "key": "mode",
+        "title": "Mode",
+        "tip": "Observe watches. Commission tests a reversible change. Active searches for better sustained performance.",
+        "detail": "This choice wins over the global fallback. Active may need a matching commissioning record. Firmware capability checks still apply. Recovery and manual commands have separate controls.",
+        "values": "Observe, Commission or Active · new miners start in Observe"
+      },
+      {
+        "key": "hypertune_sustained_search_enabled",
+        "title": "601 sustained search",
+        "tip": "Uses staged clock comparisons to find this 601’s best sustained hashrate. Inherit follows the global policy.",
+        "detail": "The worker checks board identity and telemetry. Use a 5 MHz fine step and a voltage step of 5 mV or less. Independent results matter even on two 601s with the same cooling.",
+        "values": "Inherit, On or Off"
+      },
+      {
+        "key": "fan",
+        "title": "Fan monitoring",
+        "tip": "Uses AxeOS fan speed and duty for this miner’s cooling checks. Choose External fan when the board cannot read that fan.",
+        "detail": "Turning off fan telemetry removes stall detection and fan-based restrictions for this miner. Verify external cooling separately. Both temperature limits, voltage and current checks still apply.",
+        "values": "Inherit, AxeOS fan or External fan · fan_telemetry_enabled"
+      },
+      {
+        "key": "cooling",
+        "title": "Cooling profile",
+        "tip": "Names this miner’s cooling setup so results can be kept separate when the hardware changes.",
+        "detail": "Use a distinct label after changing the heatsink or fan. The tuner uses the label to match evidence. This field has no fan control output. Clear it to use the global label.",
+        "values": "Blank or 1–80 letters, digits, spaces, periods, underscores or hyphens · hypertune_cooling_profile"
+      },
+      {
+        "key": "min_freq",
+        "title": "Minimum frequency",
+        "tip": "Sets the floor for the normal clock search and supplies a missing start clock.",
+        "detail": "Recovery can use a separate, lower clock. Check the start clock and ceiling together when changing the floor.",
+        "values": "Positive whole MHz · at or below start and ceiling"
+      },
+      {
+        "key": "start_freq",
+        "title": "Start frequency",
+        "tip": "Selects the intended starting clock for normal tuning. Blank uses the minimum.",
+        "detail": "Safe start, commissioning or recovery may begin at a lower point and approach this value in steps. This value also constrains how far a live edit can lower the ceiling.",
+        "values": "Whole MHz within the configured minimum and maximum, or blank"
+      },
+      {
+        "key": "recovery_freq",
+        "title": "Recovery frequency",
+        "tip": "Sets the fallback clock for startup checks and crash recovery. Blank requests the firmware default.",
+        "detail": "Use a clock the individual board can reach with its recovery voltage. A previous fault can further restrict the effective fallback. The worker needs a usable recovery pair before controlling the board.",
+        "values": "Positive whole MHz up to the ceiling, or blank"
+      },
+      {
+        "key": "min_volt",
+        "title": "Minimum core voltage",
+        "tip": "Sets the lowest core voltage for normal tuning. The start voltage defaults to this value.",
+        "detail": "An efficiency trial can step down toward this floor. The minimum is independent of the input supply voltage and the recovery pair.",
+        "values": "Positive whole mV · at or below start and ceiling"
+      },
+      {
+        "key": "start_volt",
+        "title": "Start core voltage",
+        "tip": "Pairs a core voltage with the normal start clock. Blank uses the configured minimum.",
+        "detail": "Safe start and crash recovery can use the recovery voltage first. The live voltage ceiling must still cover the start setting.",
+        "values": "Whole mV within the configured minimum and maximum, or blank"
+      },
+      {
+        "key": "recovery_volt",
+        "title": "Recovery core voltage",
+        "tip": "Pairs a fallback core voltage with the recovery clock. Blank requests the firmware default.",
+        "detail": "The controller checks voltage readback and productive hashing before resuming. A fault at this pair can invalidate otherwise successful startup evidence.",
+        "values": "Positive whole mV up to the ceiling, or blank"
+      },
+      {
+        "key": "policy_overrides",
+        "title": "Policy overrides",
+        "tip": "Sets exceptions for this board as a JSON object. Removing a key restores inheritance from Global Settings.",
+        "detail": "Use the exact keys marked per miner in this guide. For example, {\"fan_telemetry_enabled\": false} selects external cooling. The fan, search and cooling controls edit this same object. Preserve other entries when editing.",
+        "values": "A JSON object of allowed keys · empty object inherits all defaults"
+      },
+      {
+        "key": "autotune_goal",
+        "title": "Manual Apply Best goal",
+        "tip": "Chooses how Manual Apply Best ranks saved observations across eligible miners.",
+        "detail": "Best hashrate ranks speed first. Efficiency compares energy per hash among near-best rates. Sound ranks lower fan readings first and needs usable fan telemetry. This global choice is saved with Save all when tuning is stopped.",
+        "values": "Best hashrate, Sound or Efficiency"
+      }
+    ]
+  },
+  {
+    "id": "tuning",
+    "title": "Search & measurement",
+    "scope": "Global Settings",
+    "intro": "The worker samples every five seconds. A window combines samples at one operating point. A candidate must beat the current best by enough to distinguish a real gain from noise.",
+    "source": "autotune.py · monitor_and_adjust / hypertune.py · OptimizerPolicy / safety_governor.py · temperature_trend",
+    "entries": [
+      {
+        "key": "hypertune_enabled",
+        "title": "Enable Reversible Frontier Hypertuning",
+        "tip": "Enables reversible comparisons between a candidate and the best qualified clock and voltage.",
+        "detail": "This switch selects the optimizer. Turning it off can leave legacy tuning logic active. Select Observe on a miner to collect evidence without optimizer writes."
+      },
+      {
+        "key": "hypertune_mode",
+        "title": "Legacy Mode Default (per-miner Mode wins)",
+        "tip": "Supplies a mode for older miner records that lack their own selection.",
+        "detail": "A saved per-miner mode takes precedence, including Observe. Changing this fallback does not switch an existing Observe miner into Active.",
+        "values": "Observe, Commission or Active"
+      },
+      {
+        "key": "voltage_step",
+        "title": "Voltage Step (mV)",
+        "tip": "Sets the core voltage increment used by legacy adjustments and some protective reductions.",
+        "detail": "The reversible optimizer and timing diagnosis have separate step controls. The broad accepted range is an input check. It offers no electrical guarantee."
+      },
+      {
+        "key": "frequency_step",
+        "title": "Frequency Step (MHz)",
+        "tip": "Sets the smallest normal frequency adjustment in MHz.",
+        "detail": "A smaller step tests nearer points and needs more comparisons. Gamma 601 sustained search requires 5 MHz. Coarse steps, derates and recovery steps have their own rules."
+      },
+      {
+        "key": "monitor_interval",
+        "title": "Monitor Interval (sec)",
+        "tip": "Sets the desktop monitor’s refresh interval in seconds.",
+        "detail": "The headless tuning loop samples on its own five-second schedule. Use Evidence Window to change how much data contributes to a tuning decision."
+      },
+      {
+        "key": "default_target_temp",
+        "title": "Default Target Temp (°C)",
+        "tip": "Stores a legacy temperature target. The running web tuner uses each miner’s ASIC and regulator limits.",
+        "detail": "This compatibility field does not start fan control or change a thermal trip. Use Live tuning limits for a running miner or its profile for startup limits."
+      },
+      {
+        "key": "temp_tolerance",
+        "title": "Temp Tolerance (°C)",
+        "tip": "Reserves a temperature margin in legacy tuning decisions.",
+        "detail": "More margin makes those adjustments cautious sooner. This setting is measured in degrees. The rate of heating and the optimizer’s guardbands are separate controls."
+      },
+      {
+        "key": "refresh_interval",
+        "title": "Evidence Window (sec)",
+        "tip": "Sets how long the tuner gathers evidence at a settled operating point.",
+        "detail": "Longer windows smooth short hashrate swings and slow comparisons. At 180 seconds a normal window spans about 36 polls. Diagnostics may use a different duration and interrupted windows can restart."
+      },
+      {
+        "key": "autotune_settle_time",
+        "title": "Autotuner Settle Time (sec)",
+        "tip": "Sets the wait after changing frequency or voltage before normal measurements count.",
+        "detail": "A longer delay reduces the influence of brief transitions. It adds to the measurement window. A zero setting leaves independent readback and recovery checks in place."
+      },
+      {
+        "key": "hypertune_coarse_frequency_step_mhz",
+        "title": "Hypertune Coarse Frequency Step (MHz)",
+        "tip": "Sets the larger frequency step the optimizer can try when conditions are favorable.",
+        "detail": "Current forecasts, cooling demand, failed trials and the selected search mode can shrink the actual move. A 25 MHz setting can still yield a 5 MHz step."
+      },
+      {
+        "key": "hypertune_voltage_step_mv",
+        "title": "Hypertune Voltage Step (mV)",
+        "tip": "Sets the size of a normal optimizer voltage trial in mV.",
+        "detail": "Smaller increments cost more comparisons but make it easier to find the lowest productive voltage. The 601 sustained search checks for steps of 5 mV or less."
+      },
+      {
+        "key": "hypertune_max_voltage_climb_mv",
+        "title": "Max Voltage Climb (mV, 0 = up to Max Volt)",
+        "tip": "Limits the extra voltage the optimizer can spend on a climb before reassessing its benefit.",
+        "detail": "Zero allows the climb to use available room up to the per-miner voltage ceiling. A positive budget can stop it sooner. A domain diagnosis has its own smaller trial budget."
+      },
+      {
+        "key": "hypertune_cooling_profile",
+        "title": "Cooling Profile Label",
+        "tip": "Identifies the default cooling setup when matching saved evidence.",
+        "detail": "Use a different label after a meaningful change to the cooler. A miner’s own profile label takes precedence. The name does not control fan speed.",
+        "values": "1–80 letters, digits, spaces, periods, underscores or hyphens"
+      },
+      {
+        "key": "enforce_safe_pairing",
+        "title": "Enforce Safe Tiers",
+        "tip": "Checks frequency and voltage pairs against the project’s supported tier table.",
+        "detail": "The supplied CSV applies to the registered Gamma BM1370 pairing profile. It can constrain the voltage for a clock. A matching tier alone cannot establish stability for a given chip."
+      },
+      {
+        "key": "hypertune_challenger_confirmations",
+        "title": "Challenger Confirmations",
+        "tip": "Sets the number of successful comparisons a candidate needs to displace the current best.",
+        "detail": "More wins reduce the chance of promoting a lucky reading. Each win can require multiple windows. High cooling demand can add confirmations."
+      },
+      {
+        "key": "hypertune_qualification_windows",
+        "title": "Qualification Windows",
+        "tip": "Sets how many eligible windows establish evidence for a tuning point.",
+        "detail": "A window counts only after the required checks pass. Increasing this value extends qualification, especially when a new setting or an invalid sample interrupts evidence collection."
+      },
+      {
+        "key": "hypertune_noise_floor_pct",
+        "title": "Hashrate Noise Floor (%)",
+        "tip": "Sets the smallest percentage difference the optimizer treats as a credible hashrate change.",
+        "detail": "Observed scatter can widen the margin. A larger floor ignores more small gains and can keep the current best point longer."
+      },
+      {
+        "key": "hypertune_error_warning_pct",
+        "title": "Leading Error Warning (%)",
+        "tip": "Gives the optimizer an early warning when errors may be rising.",
+        "detail": "This percentage can slow exploration or prompt a comparison before the miner’s maximum error limit is reached. Lowering it makes small changes matter sooner."
+      },
+      {
+        "key": "hypertune_efficiency_enabled",
+        "title": "Optimize Efficiency After Maximum TH/s",
+        "tip": "Allows lower-power trials once the tuner has found a maximum.",
+        "detail": "The tuner compares sustained work and power before accepting a change. A required soak or restart qualification can delay these comparisons."
+      },
+      {
+        "key": "hypertune_efficiency_hashrate_tolerance_pct",
+        "title": "Efficiency Hash Tolerance (%)",
+        "tip": "Sets the percentage of peak hashrate that may be traded for efficiency.",
+        "detail": "Manual Apply Best uses this tolerance for efficiency ranking. Automatic comparisons also account for the non-inferiority margin. Zero alone need not make those comparisons exact."
+      },
+      {
+        "key": "hypertune_efficiency_noninferiority_margin_pct",
+        "title": "Efficiency Non-Inferiority Margin (%)",
+        "tip": "Allows a small drop in measured hashrate when testing a lower-power point.",
+        "detail": "The optimizer takes the larger of this percentage and Efficiency Hash Tolerance, subject to search-specific checks. It can accept a power saving even when ordinary measurement noise makes the reading slightly lower."
+      },
+      {
+        "key": "hypertune_maximum_soak_enabled",
+        "title": "Harden Maximum Before Efficiency Search",
+        "tip": "Holds the current maximum for extended validation before looking for lower power.",
+        "detail": "When enabled, hardening requirements can keep the tuner at the best clock for hours. Turning it off leaves individual trial and hardware checks in place."
+      },
+      {
+        "key": "hypertune_maximum_soak_require_restart_qualification",
+        "title": "Require Restart Qualification Before Efficiency Search",
+        "tip": "Requires a proven restart at the maximum before the efficiency phase can begin.",
+        "detail": "This adds a qualification requirement to maximum hardening. It does not schedule the restart. Planned restart tests have a separate opt-in switch."
+      },
+      {
+        "key": "hypertune_temperature_guardband_c",
+        "title": "ASIC Temperature Guardband (°C)",
+        "tip": "Keeps a buffer below the ASIC trip when testing higher load.",
+        "detail": "Subtract this margin from the ASIC ceiling to estimate the highest temperature for a new trial. Sustained search reserves at least 2°C. Cooling pressure can require a wider buffer."
+      },
+      {
+        "key": "hypertune_vr_temperature_guardband_c",
+        "title": "VR Temperature Guardband (°C)",
+        "tip": "Keeps a separate buffer below the regulator trip for a new trial.",
+        "detail": "Sustained search uses at least 2°C. A hot regulator can block increases even when the ASIC has ample room. High fan demand can widen the buffer further."
+      },
+      {
+        "key": "hypertune_max_temperature_slope_c_per_min",
+        "title": "Max ASIC Temperature Slope (°C/min)",
+        "tip": "Checks how fast the ASIC is warming before allowing more load.",
+        "detail": "For sustained search, up to 2°C of headroom uses 0.25°C/min and holds increases. Over 2°C through 5°C uses 1°C/min. Farther away, continued warming must still avoid a projected crossing. A value below 0.25 tightens all bands."
+      },
+      {
+        "key": "hypertune_max_vr_temperature_slope_c_per_min",
+        "title": "Max VR Temperature Slope (°C/min)",
+        "tip": "Checks regulator heating against its own temperature ceiling independently of the ASIC.",
+        "detail": "Sustained search uses the hotter of the measured temperature and window peak. The same 2°C and 5°C bands apply. High fan demand can tighten the check. Voltage transitions use a separate settling limit."
+      }
+    ]
+  },
+  {
+    "id": "commission",
+    "title": "Commissioning & readback",
+    "scope": "Global Settings",
+    "intro": "Commissioning checks that a board follows a small change and can return to its baseline. A passed test gives this device a time-limited record called a receipt.",
+    "source": "autotune.py · commissioning checks / hypertune.py · commissioning policy",
+    "entries": [
+      {
+        "key": "hypertune_setting_verify_timeout_seconds",
+        "title": "Setting Verify Timeout (sec)",
+        "tip": "Limits how long the tuner waits to see the requested clock and voltage in miner telemetry.",
+        "detail": "If the setting cannot be verified, the tuner cannot treat the new point as measured. This timer covers readback, separate from the settling delay and the live edit queue."
+      },
+      {
+        "key": "hypertune_require_commission_for_active",
+        "title": "Require Passed Commission Receipt for Active",
+        "tip": "Requires a current commissioning receipt before Active can search.",
+        "detail": "The record must match the board and operating context. It also binds the clock and voltage ceilings during live editing. Turning off this requirement leaves other capability and safety checks in force."
+      },
+      {
+        "key": "hypertune_commission_baseline_windows",
+        "title": "Commission Baseline Windows",
+        "tip": "Sets how many windows establish the initial reference before the reversible test.",
+        "detail": "More baseline samples make a temporary performance swing less influential. They also consume part of the commissioning time budget."
+      },
+      {
+        "key": "hypertune_commission_frequency_step_mhz",
+        "title": "Commission Reversible Step (MHz)",
+        "tip": "Sets the clock change used to prove a small move can be undone.",
+        "detail": "The test needs room within the allowed clock range. It can move up from a recovery floor when stepping down is unavailable. It never grants a higher permanent ceiling."
+      },
+      {
+        "key": "hypertune_commission_confirmations",
+        "title": "Commission Confirmations",
+        "tip": "Sets the number of successful checks needed to pass commissioning.",
+        "detail": "Repeated evidence reduces reliance on a single good window. Allow time for each step, readback, settling and the return to baseline."
+      },
+      {
+        "key": "hypertune_commission_max_duration_seconds",
+        "title": "Commission Max Duration (sec)",
+        "tip": "Limits how long a commissioning attempt can run.",
+        "detail": "Choose enough time for baseline and confirmation windows. Timing out leaves the attempt without a new passing receipt."
+      },
+      {
+        "key": "hypertune_commission_receipt_max_age_hours",
+        "title": "Commission Receipt Max Age (hours)",
+        "tip": "Sets how long a successful commissioning receipt remains eligible for Active.",
+        "detail": "A real crash or a change in the operating context can invalidate a younger receipt. Expiry can require another manual commission."
+      },
+      {
+        "key": "hypertune_bridge_frequency_step_mhz",
+        "title": "Active Bridge Step (MHz)",
+        "tip": "Sets the size of intermediate clock steps from a proven recovery point toward normal tuning.",
+        "detail": "Smaller steps take more windows to cross the gap. Thermal, electrical and stability checks can stop the bridge before it reaches the requested start."
+      },
+      {
+        "key": "hypertune_auto_recommission_after_crash",
+        "title": "Automatically Requalify Active After a Verified Crash",
+        "tip": "Lets Active repeat a bounded commission after a verified crash has invalidated its receipt.",
+        "detail": "The miner must first recover and clear its cooldown. A missing first receipt or an unrelated expired record can still require manual action."
+      },
+      {
+        "key": "hypertune_auto_recommission_retry_seconds",
+        "title": "Auto Recommission Retry (sec)",
+        "tip": "Sets the initial wait before retrying an unsuccessful automatic recommission.",
+        "detail": "A longer wait reduces repeated testing after a crash. This timer is separate from the cooldown on a particular failed clock and voltage pair."
+      },
+      {
+        "key": "hypertune_auto_recommission_max_retry_seconds",
+        "title": "Auto Recommission Max Retry (sec)",
+        "tip": "Caps how long automatic recommission waits between repeated attempts.",
+        "detail": "The wait increases after unsuccessful retries. The cap limits that delay and leaves restart budgets and manual holds in force."
+      },
+      {
+        "key": "hypertune_bridge_frontier_handoff_failures",
+        "title": "Frontier Handoff Failures",
+        "tip": "Sets how many repeated failures make the bridge hand its reachable clock range to the optimizer.",
+        "detail": "When a higher point repeatedly fails, the tuner can evaluate the best reachable point below it. This keeps one failed step from consuming every future comparison."
+      }
+    ]
+  },
+  {
+    "id": "fan-pressure",
+    "title": "Fan feedback & cooling pressure",
+    "scope": "Global Settings",
+    "intro": "These controls assume the miner can measure fan demand and speed. A fan on a separate supply may give AxeOS no usable feedback. Temperature limits continue to apply with fan monitoring off.",
+    "source": "hypertune.py · cooling pressure / safety_governor.py · temperature_guardbands",
+    "entries": [
+      {
+        "key": "fan_telemetry_enabled",
+        "title": "Use AxeOS fan telemetry",
+        "tip": "Uses reported fan demand and RPM for stall detection, cooling pressure and fan-based comparisons.",
+        "detail": "Choose Off when AxeOS cannot measure the external fan. A per-miner selection overrides this default. Check the physical fan independently because the tuner cannot detect a disconnected external fan."
+      },
+      {
+        "key": "hypertune_cooling_pressure_enabled",
+        "title": "Use Adaptive Cooling-Pressure Steps",
+        "tip": "Switches to smaller, more closely checked trials when fan demand is high.",
+        "detail": "High demand means the cooling system may have less capacity left. This mode requires usable fan telemetry and can restrict trials below either temperature trip."
+      },
+      {
+        "key": "hypertune_cooling_pressure_fan_pct",
+        "title": "Cooling-Pressure Threshold (% fan)",
+        "tip": "Sets the fan duty percentage that activates cooling pressure.",
+        "detail": "This uses commanded fan duty. The tachometer separately measures actual rotation in RPM. A lower threshold engages the stricter rules sooner."
+      },
+      {
+        "key": "hypertune_cooling_pressure_frequency_step_mhz",
+        "title": "Pressure Frequency Step (MHz)",
+        "tip": "Caps the clock step while fan demand is high.",
+        "detail": "This can reduce a normally larger step. The tuner still honors tighter clock, current and stability constraints."
+      },
+      {
+        "key": "hypertune_cooling_pressure_voltage_step_mv",
+        "title": "Pressure VCORE Step (mV)",
+        "tip": "Limits the size of a core voltage change under cooling pressure.",
+        "detail": "Smaller trials leave more time to see a thermal response. The normal voltage ceiling and any smaller trial step still apply."
+      },
+      {
+        "key": "hypertune_cooling_pressure_extra_confirmations",
+        "title": "Extra Pressure Confirmations",
+        "tip": "Adds successful comparisons before a high-demand candidate can win.",
+        "detail": "Zero keeps the usual confirmation count. More comparisons take longer but reduce reliance on a short period of good cooling."
+      },
+      {
+        "key": "hypertune_cooling_pressure_temperature_guardband_c",
+        "title": "Pressure ASIC Guardband (°C)",
+        "tip": "Reserves extra ASIC temperature headroom at high fan duty.",
+        "detail": "The larger of this buffer and the normal ASIC guardband applies. With a 65°C trip, a 6°C buffer leaves a 59°C boundary for exploration."
+      },
+      {
+        "key": "hypertune_cooling_pressure_vr_temperature_guardband_c",
+        "title": "Pressure VR Guardband (°C)",
+        "tip": "Reserves extra regulator headroom when the fan is already working hard.",
+        "detail": "This can exceed the normal regulator guardband. It limits new trials even if the chip temperature is flat."
+      },
+      {
+        "key": "hypertune_cooling_pressure_max_temperature_slope_c_per_min",
+        "title": "Pressure Max ASIC Slope (°C/min)",
+        "tip": "Caps ASIC warming in degrees per minute under cooling pressure.",
+        "detail": "The stricter applicable rate wins. A low value can delay a new trial during a small rise that would otherwise pass in the cool band."
+      },
+      {
+        "key": "hypertune_cooling_pressure_max_vr_temperature_slope_c_per_min",
+        "title": "Pressure Max VR Slope (°C/min)",
+        "tip": "Caps regulator warming per minute when fan demand is high.",
+        "detail": "The regulator can continue warming after the ASIC has settled. The controller checks its slope separately and retains the stricter applicable limit."
+      },
+      {
+        "key": "hypertune_cooling_pressure_max_power_fraction",
+        "title": "Pressure Max Power Fraction",
+        "tip": "Limits how much of the power budget a high-demand trial can use.",
+        "detail": "Use a fraction of one. A value of 0.95 reserves 5% of the budget for headroom. A value of 1 leaves the ordinary budget and trip in effect."
+      },
+      {
+        "key": "hypertune_cooling_pressure_min_fan_rpm",
+        "title": "Pressure Minimum Fan Tach (RPM)",
+        "tip": "Sets the minimum measured fan RPM for trials under high cooling demand.",
+        "detail": "A low tachometer reading despite high commanded duty can block a trial. Setting this threshold does not make an unmonitored external fan observable."
+      }
+    ]
+  },
+  {
+    "id": "timing",
+    "title": "Voltage tests & weak domains",
+    "scope": "Global Settings",
+    "intro": "A domain is one part of the ASIC. A weak domain may recover with more core voltage, but heat, poor input power and hardware faults can look similar. The tuner checks telemetry, limits, elapsed time and failed attempts before another test.",
+    "source": "timing_margin.py · TimingMarginController / safety_governor.py · temperature_trend",
+    "entries": [
+      {
+        "key": "hypertune_timing_margin_enabled",
+        "title": "Enable Domain-Aware Timing-Margin Recovery",
+        "tip": "Allows bounded voltage tests when errors, a weak domain or poor yield suggest a timing problem.",
+        "detail": "The tuner can hold the clock and test a small voltage increase. A healthy reading after one bump still needs verification. When headroom or evidence runs out the tuner can retreat."
+      },
+      {
+        "key": "hypertune_timing_voltage_step_mv",
+        "title": "Timing VCORE Step (mV)",
+        "tip": "Sets the core voltage increment for a diagnostic test at a fixed clock.",
+        "detail": "For example, a 5 mV step moves 1220 to 1225 mV only when the proposed setting passes current, power, temperature and voltage checks. The next step requires new evidence."
+      },
+      {
+        "key": "hypertune_timing_max_voltage_boost_mv",
+        "title": "Maximum Probe Boost (mV)",
+        "tip": "Limits the total rise above the starting voltage during a normal probe.",
+        "detail": "This is the total extra mV, separate from the size of one step. The per-miner ceiling still wins. A domain recovery normally caps this allowance at 25 mV unless a separate monitored-domain policy applies."
+      },
+      {
+        "key": "hypertune_timing_confirmation_windows",
+        "title": "Probe Confirmation Windows",
+        "tip": "Requires repeated healthy measurement windows before accepting a probe result.",
+        "detail": "Longer confirmation makes a brief recovery less likely to count as a fix. A short diagnostic window can be followed by longer qualification."
+      },
+      {
+        "key": "hypertune_timing_max_no_improvement_steps",
+        "title": "No-Improvement Steps Allowed",
+        "tip": "Limits how many voltage steps may show no meaningful gain before the trial retreats.",
+        "detail": "A qualifying gain can come from fewer errors, better domain balance or improved useful hashrate. Setting zero removes tolerance for unproductive extra steps."
+      },
+      {
+        "key": "hypertune_timing_retry_cooldown_seconds",
+        "title": "Failed-Pair Cooldown (sec)",
+        "tip": "Sets the initial delay before retrying a rejected clock and voltage pair.",
+        "detail": "This avoids repeating the same failure immediately. Separate episode, recovery and thermal restrictions may last longer. The maximum cooldown must be at least this value."
+      },
+      {
+        "key": "hypertune_timing_retry_max_cooldown_seconds",
+        "title": "Maximum Failed-Pair Cooldown (sec)",
+        "tip": "Caps the retry delay after repeated failures of the same pair.",
+        "detail": "The cap applies to the growing timing delay. It does not clear an outstanding recovery hold. Set it at least as high as the initial cooldown."
+      },
+      {
+        "key": "hypertune_timing_retry_backoff_multiplier",
+        "title": "Failed-Pair Backoff Multiplier",
+        "tip": "Multiplies the retry wait after another failure at the same pair.",
+        "detail": "A multiplier of 4 turns a one-hour base wait into four hours for the next backoff, up to the configured maximum. A multiplier of 1 keeps a fixed delay."
+      },
+      {
+        "key": "hypertune_timing_settling_windows",
+        "title": "VCORE Thermal Settling Windows",
+        "tip": "Gives a voltage change a limited number of windows to settle thermally.",
+        "detail": "Some warming can be expected just after a change. Settling rate checks and absolute trips still apply. Zero removes the extra settling allowance."
+      },
+      {
+        "key": "hypertune_timing_settling_max_temperature_slope_c_per_min",
+        "title": "Settling Max ASIC Slope (°C/min)",
+        "tip": "Limits how quickly the ASIC may warm during the voltage settling period.",
+        "detail": "This temporary rate check helps catch continued heating while the voltage changes. A higher value leaves the ASIC trip and forecast checks unchanged."
+      },
+      {
+        "key": "hypertune_timing_settling_max_vr_temperature_slope_c_per_min",
+        "title": "Settling Max VR Slope (°C/min)",
+        "tip": "Limits how quickly the regulator may warm just after a voltage change.",
+        "detail": "The regulator can warm at a different rate from the chip. An excessive rise can end the probe before a normal comparison window finishes."
+      },
+      {
+        "key": "hypertune_timing_thermal_regression_windows",
+        "title": "Thermal Regression Windows",
+        "tip": "Sets the number of recent windows used to estimate the longer heating trend.",
+        "detail": "At least two observations are needed to measure a trend. A longer history smooths noisy readings. The controller also checks current readings for a fresh surge."
+      },
+      {
+        "key": "hypertune_timing_min_domain_ratio",
+        "title": "Minimum domain ratio for a voltage test",
+        "tip": "Flags a weak domain by comparing the weakest rate with the strongest.",
+        "detail": "The ratio runs from zero to one. A setting of 0.5 flags a domain below half the strongest domain’s rate. This is a diagnostic trigger, separate from profile qualification."
+      },
+      {
+        "key": "hypertune_timing_collapse_domain_ratio",
+        "title": "Collapsed Domain Ratio",
+        "tip": "Marks severe imbalance as a domain collapse instead of ordinary weakness.",
+        "detail": "A ratio below this threshold or repeated near-zero samples can trigger the collapse path. A higher value classifies less severe imbalance as a collapse."
+      },
+      {
+        "key": "hypertune_timing_max_power_fraction",
+        "title": "Maximum Probe Power Fraction",
+        "tip": "Reserves power headroom for a voltage probe.",
+        "detail": "This is a fraction of the budget. At 0.95 and 40 W the probe boundary is 38 W. Current, temperature and the hard power trip can restrict it further."
+      },
+      {
+        "key": "hypertune_timing_temperature_guardband_c",
+        "title": "Timing ASIC Guardband (°C)",
+        "tip": "Reserves degrees below the ASIC limit before testing higher voltage.",
+        "detail": "This margin is specific to timing tests. More reserved headroom reduces opportunities to diagnose a weak domain on a warm chip."
+      },
+      {
+        "key": "hypertune_timing_vr_temperature_guardband_c",
+        "title": "Timing VR Guardband (°C)",
+        "tip": "Reserves degrees below the regulator limit for a voltage probe.",
+        "detail": "The probe must satisfy both temperature margins. More headroom here can stop a test even if the ASIC is still cool."
+      },
+      {
+        "key": "hypertune_timing_min_actual_voltage_delta_mv",
+        "title": "Minimum Actual VCORE Delta (mV)",
+        "tip": "Sets the smallest measured change in core voltage that counts as a real response.",
+        "detail": "The requested setpoint may change without the measured voltage moving enough to distinguish the trial. This check keeps such readings from proving a voltage benefit."
+      },
+      {
+        "key": "hypertune_timing_aba_verification_enabled",
+        "title": "Require A-B-A Voltage Verification",
+        "tip": "Checks whether the apparent improvement follows the voltage change by revisiting the original setting.",
+        "detail": "A is the baseline and B is the trial. Returning to A helps separate a voltage effect from ordinary variation, at the cost of additional windows and transitions."
+      }
+    ]
+  },
+  {
+    "id": "advanced",
+    "title": "Advanced timing policies",
+    "scope": "Per-miner JSON",
+    "intro": "These additional controls are available by key in Policy overrides. Each inherits the controller’s policy when omitted. Enter numbers without units and use true or false for switches. Changing a limit cannot grant an in-progress trial extra time or voltage.",
+    "source": "timing_margin.py · TimingMarginPolicy / _domain_limits / _recovery_healthy",
+    "entries": [
+      {
+        "key": "hypertune_timing_error_trigger_windows",
+        "title": "Error trigger windows",
+        "tip": "Counts high-error windows required before timing diagnosis.",
+        "detail": "Each qualifying window must exceed the miner’s error ceiling. Increasing the count filters isolated errors and delays a corrective comparison."
+      },
+      {
+        "key": "hypertune_timing_domain_trigger_windows",
+        "title": "Weak domain trigger windows",
+        "tip": "Counts weak-domain windows before a timing investigation.",
+        "detail": "Weakness compares the least and most productive domains. A complete collapse and a hard guard can lead to different protective action."
+      },
+      {
+        "key": "hypertune_timing_yield_trigger_windows",
+        "title": "Low yield trigger windows",
+        "tip": "Counts windows that deliver too little hashrate for the clock.",
+        "detail": "Use this alongside the expected yield threshold. Requiring more windows helps separate a persistent shortfall from temporary noise."
+      },
+      {
+        "key": "hypertune_timing_collapse_window_fraction",
+        "title": "Near-zero share of a window",
+        "tip": "Sets the fraction of near-zero readings that identifies a collapsed domain.",
+        "detail": "A value of 0.5 means half the samples in the window. The weakest-to-strongest ratio can also identify a collapse."
+      },
+      {
+        "key": "hypertune_timing_min_expected_yield_ratio",
+        "title": "Minimum diagnostic yield ratio",
+        "tip": "Flags measured hashrate that falls too far below expected output.",
+        "detail": "A ratio of 0.8 means 80% of expected output for the operating point. This helps detect a problem even when all domains still report some work."
+      },
+      {
+        "key": "hypertune_timing_material_error_improvement_pct",
+        "title": "Meaningful error improvement (%)",
+        "tip": "Sets the relative error reduction that counts as meaningful improvement.",
+        "detail": "At 25%, a baseline of 2% must fall to 1.5% or less for this improvement check. Acceptance still requires verification."
+      },
+      {
+        "key": "hypertune_timing_material_domain_improvement",
+        "title": "Meaningful domain improvement",
+        "tip": "Sets the gain in domain balance needed to count as progress.",
+        "detail": "This is an absolute change in the weakest-to-strongest ratio. A move from 0.50 to 0.60 adds 0.10."
+      },
+      {
+        "key": "hypertune_timing_material_hashrate_improvement_pct",
+        "title": "Meaningful hashrate improvement (%)",
+        "tip": "Sets how much more useful hashrate counts as a real gain during timing diagnosis.",
+        "detail": "The same margin helps assess whether a different improvement cost too much hashrate. Larger settings require stronger speed evidence."
+      },
+      {
+        "key": "hypertune_timing_max_fan_pct",
+        "title": "Probe fan demand (%)",
+        "tip": "Sets the diagnostic fan-demand threshold when fan telemetry is in use.",
+        "detail": "High fan demand can constrain a voltage test. It is a reading from the cooling system and does not command a new fan speed."
+      },
+      {
+        "key": "hypertune_timing_environment_retry_delta_c",
+        "title": "Cooler board retry margin (°C)",
+        "tip": "Sets the cooling needed for a failed point to qualify as materially different.",
+        "detail": "Both ASIC and regulator readings must fall by the required amount, with a minimum change of 1°C. Outdoor weather alone cannot release the failed pair or bypass an episode cooldown."
+      },
+      {
+        "key": "hypertune_timing_evidence_ttl_seconds",
+        "title": "Timing evidence lifetime (sec)",
+        "tip": "Limits how long old timing observations can influence a new decision.",
+        "detail": "Stale signals fall out of the comparison. A controlled return to a problem clock also needs recent verification."
+      },
+      {
+        "key": "hypertune_timing_learned_floor_ttl_seconds",
+        "title": "Learned voltage floor lifetime (sec)",
+        "tip": "Limits how long the tuner remembers a voltage floor it learned at a clock.",
+        "detail": "While current, this evidence helps avoid repeatedly testing an inadequate voltage. Expiration allows reassessment subject to other constraints."
+      },
+      {
+        "key": "hypertune_timing_max_records",
+        "title": "Timing record limit",
+        "tip": "Caps stored timing records for distinct clock and voltage pairs.",
+        "detail": "When the limit is exceeded the tuner discards older records. Larger values preserve more history and consume more storage."
+      },
+      {
+        "key": "hypertune_timing_domain_max_boost_mv",
+        "title": "Monitored domain boost (mV)",
+        "tip": "Sets an explicit extra voltage allowance for recovery of a failed domain.",
+        "detail": "Zero uses the standard domain allowance of up to 25 mV. A separate monitored policy with verified output current can allow up to 50 mV total. The configured voltage ceiling still applies."
+      },
+      {
+        "key": "hypertune_timing_max_episode_seconds",
+        "title": "Episode duration (sec)",
+        "tip": "Sets the time budget for a timing diagnosis including checks and settling.",
+        "detail": "Standard episodes have a 1200-second ceiling. Recovery of a domain with the explicit monitored policy can use up to 1800 seconds. A shorter configured duration wins."
+      },
+      {
+        "key": "hypertune_timing_max_episode_voltage_steps",
+        "title": "Episode voltage steps",
+        "tip": "Limits voltage moves in one diagnostic episode.",
+        "detail": "Standard domain recovery permits at most five steps. An explicitly enabled, current-monitored recovery can permit up to ten. The voltage and time budgets can run out first."
+      },
+      {
+        "key": "hypertune_timing_diagnostic_window_seconds",
+        "title": "Domain diagnostic window (sec)",
+        "tip": "Sets the short window used to inspect domain recovery.",
+        "detail": "The controller constrains these checks to 60–90 seconds. A short healthy window can justify further testing but cannot replace full qualification."
+      },
+      {
+        "key": "hypertune_timing_qualification_window_seconds",
+        "title": "Domain qualification window (sec)",
+        "tip": "Sets the full evidence window needed to verify the recovered point.",
+        "detail": "Full domain qualification takes at least 180 seconds per window. Shorter diagnostic checks cannot qualify the point by themselves."
+      },
+      {
+        "key": "hypertune_timing_min_recovery_domain_ratio",
+        "title": "Recovered domain ratio",
+        "tip": "Defines how balanced the domains must be to declare recovery.",
+        "detail": "The recovery check requires a ratio of at least 0.80 even if the configured value is lower. All expected domains must produce work without near-zero samples."
+      },
+      {
+        "key": "hypertune_timing_min_recovery_yield_ratio",
+        "title": "Recovered yield ratio",
+        "tip": "Defines the minimum fraction of expected hashrate after a domain returns.",
+        "detail": "The check requires at least 0.90. A higher setting is stricter. A healthy domain ratio alone is insufficient when total output is poor."
+      },
+      {
+        "key": "hypertune_timing_domain_reapproach_enabled",
+        "title": "Controlled domain retry",
+        "tip": "Permits one controlled return to a problem clock after verification.",
+        "detail": "The controller checks for fresh evidence and remaining time before retrying. If these are missing it stays on the fallback path."
+      }
+    ]
+  },
+  {
+    "id": "hardening",
+    "title": "Qualifying & restoring profiles",
+    "scope": "Global Settings",
+    "intro": "A saved profile describes one miner, clock, voltage and operating context. Healthy windows, passing time, restarts and recovery are separate kinds of evidence. A single high reading cannot certify a profile.",
+    "source": "hardened_profiles.py · profile qualification and restore gates",
+    "entries": [
+      {
+        "key": "hardened_profiles_enabled",
+        "title": "Accredit Known-Good Profiles",
+        "tip": "Keeps a per-miner record of operating points that have proven stable over time.",
+        "detail": "A winning comparison starts a candidate. The checks below decide whether it can advance to a higher level of trust and later be used for restoration."
+      },
+      {
+        "key": "hardened_profile_min_eligible_windows",
+        "title": "Minimum Eligible Windows",
+        "tip": "Sets the total number of healthy windows needed to qualify a profile.",
+        "detail": "Only eligible observations count. A profile also needs the specified continuous run, separate days and any required restart evidence. A shorter soak leaves this count in force."
+      },
+      {
+        "key": "hardened_profile_min_recent_eligible_windows",
+        "title": "Recent Healthy Windows",
+        "tip": "Requires consecutive recent healthy windows before trusting a profile again.",
+        "detail": "Older successes alone cannot satisfy this check. New bad evidence can break the streak even when the total healthy count is high."
+      },
+      {
+        "key": "hardened_profile_soak_hours",
+        "title": "Continuous Soak (hours)",
+        "tip": "Sets the uninterrupted operating time needed at the profile.",
+        "detail": "Zero removes this time requirement. Minimum windows, distinct days and restart tests remain independent. An unexplained gap or reset can break continuity."
+      },
+      {
+        "key": "hardened_profile_required_distinct_days",
+        "title": "Distinct UTC Days",
+        "tip": "Requires healthy evidence on a minimum number of different UTC dates.",
+        "detail": "Crossing UTC midnight can add a date. It does not add 24 hours to the continuous run. Both conditions must be met."
+      },
+      {
+        "key": "hardened_profile_required_restart_tests",
+        "title": "Required Planned Restarts",
+        "tip": "Sets the number of successful planned restart tests needed for restart qualification.",
+        "detail": "A test needs a verified reboot, reconnection and a healthy period afterward. An accidental crash does not qualify. Zero removes the count requirement."
+      },
+      {
+        "key": "hardened_profile_auto_restart_tests_enabled",
+        "title": "Automatically Run Planned Restart Tests",
+        "tip": "Allows the controller to reboot a qualifying miner deliberately to test its profile.",
+        "detail": "This is an opt-in interruption to mining. Enabling it permits actual restart commands when the other checks pass. The test interval limits how often they occur."
+      },
+      {
+        "key": "hardened_profile_post_restart_soak_seconds",
+        "title": "Post-Restart Soak (sec)",
+        "tip": "Sets the healthy operating time needed after a planned restart.",
+        "detail": "Reconnecting alone does not prove a successful test. The returned profile must produce healthy evidence for this period."
+      },
+      {
+        "key": "hardened_profile_restart_reconnect_timeout_seconds",
+        "title": "Restart Reconnect Timeout (sec)",
+        "tip": "Limits how long the controller waits for the miner to return during a restart test.",
+        "detail": "An expired attempt cannot supply passing restart evidence. The separate post-restart soak begins after a verified return."
+      },
+      {
+        "key": "hardened_profile_restart_test_interval_seconds",
+        "title": "Restart-Test Interval (sec)",
+        "tip": "Sets the minimum interval between planned restart tests.",
+        "detail": "A larger interval spreads interruptions out. This control does not enable testing by itself. Zero removes this spacing requirement."
+      },
+      {
+        "key": "hardened_profile_max_network_gap_seconds",
+        "title": "Maximum Router/API Gap (sec)",
+        "tip": "Sets the longest network interruption the controller may reconcile without breaking continuity.",
+        "detail": "The controller checks uptime and the operating point after reconnecting. A real reboot or a changed point can still invalidate the run. Missing time supplies no new samples."
+      },
+      {
+        "key": "hardened_profile_failure_probation_seconds",
+        "title": "Failure Probation (sec)",
+        "tip": "Sets how long a failed profile must remain on probation before regaining trust.",
+        "detail": "The delay begins with the recorded failure. Fresh healthy windows are also required. A new failure can restart probation."
+      },
+      {
+        "key": "hardened_profile_recovery_soak_seconds",
+        "title": "Post-Recovery Soak (sec)",
+        "tip": "Requires healthy operation after an actual recovery to earn recovery certification.",
+        "detail": "This proves a profile after a failure. A routine planned restart uses a separate soak and supplies different evidence."
+      },
+      {
+        "key": "hardened_profile_weather_guardband_c",
+        "title": "Weather Guardband (°C)",
+        "tip": "Keeps automatic restore inside the proven outdoor temperature range by this margin at each end.",
+        "detail": "With evidence from 0°C to 12°C and a 2°C margin, the guarded interval runs from 2°C to 10°C. A narrow span can leave no qualifying interval."
+      },
+      {
+        "key": "hardened_profile_min_weather_span_c",
+        "title": "Environment-Hardened Span (°C)",
+        "tip": "Sets the outdoor temperature range needed for environmental qualification.",
+        "detail": "The controller compares the coldest and warmest valid weather observations at the profile. Evidence at a single outdoor temperature says little about another season."
+      },
+      {
+        "key": "hardened_profile_max_age_days",
+        "title": "Maximum Evidence Age (days)",
+        "tip": "Sets the maximum age of the most recent eligible profile evidence for restoration.",
+        "detail": "Age runs from the last qualifying observation. Zero leaves virtually no time for automatic reuse. Stale evidence requires fresh qualification."
+      },
+      {
+        "key": "hardened_profile_min_expected_yield_ratio",
+        "title": "Minimum Expected Yield Ratio",
+        "tip": "Sets the smallest fraction of expected hashrate a profile must deliver to earn credit.",
+        "detail": "For example, 0.85 requires 85% of estimated output at that clock. This filters points that run at high frequency but return little useful work."
+      },
+      {
+        "key": "hardened_profile_min_domain_ratio",
+        "title": "Minimum domain ratio for profile evidence",
+        "tip": "Requires balanced domains before a profile earns healthy-window credit.",
+        "detail": "This compares the slowest domain with the fastest. Raising the threshold demands more uniform output. The timing diagnostic has its own trigger."
+      },
+      {
+        "key": "hardened_profile_restore_enabled",
+        "title": "Restore Hardened Profiles After Crashes",
+        "tip": "Allows a qualified profile to guide the climb after crash recovery.",
+        "detail": "A board must first recover. The controller checks identity, age, recent health, limits and any required weather match before using the saved point. It approaches in steps."
+      },
+      {
+        "key": "hardened_profile_restore_min_level",
+        "title": "Minimum Restore Level",
+        "tip": "Selects the least amount of proof acceptable for an automatic restore.",
+        "detail": "Restart qualified requires restart evidence. Recovery certified adds verified recovery. Environment hardened also requires enough evidence across outdoor conditions. The selected level can exclude a faster but less proven point.",
+        "values": "Restart qualified, recovery certified or environment hardened"
+      },
+      {
+        "key": "hardened_profile_require_weather_match",
+        "title": "Require Guarded Weather Match for Restore",
+        "tip": "Requires fresh outdoor weather inside the guarded evidence range for automatic restoration.",
+        "detail": "A missing, stale or out-of-range observation can prevent restoration. Disabling this condition leaves the other qualification and sensor checks in place."
+      },
+      {
+        "key": "hardened_profile_restore_step_mhz",
+        "title": "Restore Clock Step (MHz)",
+        "tip": "Limits the frequency increase when approaching a qualified profile after recovery.",
+        "detail": "A smaller step means more checks on the way back. The target and any active crash restrictions still bound the climb."
+      },
+      {
+        "key": "hardened_profile_restore_voltage_step_mv",
+        "title": "Restore VCORE Step (mV)",
+        "tip": "Limits each voltage adjustment toward the selected restore point.",
+        "detail": "This controls how quickly the controller approaches the known voltage. The board’s voltage ceiling, readback and recovery constraints still apply."
+      }
+    ]
+  },
+  {
+    "id": "weather",
+    "title": "Outdoor conditions",
+    "scope": "Global Settings",
+    "intro": "Outdoor readings provide context for evidence and restoration. They cannot measure inlet air, the room, the ASIC or the regulator. An exact location takes precedence over the postal lookup.",
+    "source": "environment.py · location resolution and weather freshness / config.py · validate_global_settings",
+    "entries": [
+      {
+        "key": "weather_tracking_enabled",
+        "title": "Track Outdoor Weather Context",
+        "tip": "Fetches outdoor conditions to annotate operating evidence and compare past runs.",
+        "detail": "Open-Meteo receives the configured location. The only supported weather_provider is open_meteo. The tuner still uses board telemetry for thermal decisions. Restores requiring current weather can be blocked if tracking is off."
+      },
+      {
+        "key": "weather_postal_code",
+        "title": "Postal / ZIP Code",
+        "tip": "Locates the outdoor forecast by postal or ZIP code.",
+        "detail": "Include the country code to disambiguate postal regions. If both coordinates are set they take priority. Clear both coordinates to resume postal lookup.",
+        "values": "Blank or up to 20 letters, digits, spaces or hyphens · start with a letter or digit"
+      },
+      {
+        "key": "weather_country_code",
+        "title": "Country Code",
+        "tip": "Chooses the country for the postal lookup.",
+        "detail": "Use a two-letter country code such as US or CA. This identifies the postal system and has no effect on the controller clock.",
+        "values": "Two letters"
+      },
+      {
+        "key": "weather_latitude",
+        "title": "Exact Latitude (optional)",
+        "tip": "Sets north or south position for the weather lookup in decimal degrees.",
+        "detail": "Positive is north and negative is south. Provide longitude as well or leave both blank. The limits follow the geographic poles."
+      },
+      {
+        "key": "weather_longitude",
+        "title": "Exact Longitude (optional)",
+        "tip": "Sets east or west position for the weather lookup in decimal degrees.",
+        "detail": "Negative is west and positive is east. Set both coordinates together. The accepted range spans the world around the prime meridian."
+      },
+      {
+        "key": "weather_poll_seconds",
+        "title": "Weather Poll Interval (sec)",
+        "tip": "Sets the time between weather requests.",
+        "detail": "A shorter interval makes more requests to the provider. Choose a maximum age longer than this interval if occasional missed readings should remain usable."
+      },
+      {
+        "key": "weather_max_age_seconds",
+        "title": "Weather Maximum Age (sec)",
+        "tip": "Sets how old a weather observation can be before it is considered stale.",
+        "detail": "Stale readings cannot establish a fresh weather match. A long interval tolerates outages but can describe outdoor conditions that have already changed."
+      }
+    ]
+  },
+  {
+    "id": "recovery",
+    "title": "Fault detection & recovery",
+    "scope": "Global Settings",
+    "intro": "A connection loss is different from an ASIC fault. The controller checks uptime and telemetry after reconnecting. Recovery places temporary constraints on a failed operating point. A healthy streak may gradually release them.",
+    "source": "recovery.py · RecoveryPolicy and RecoveryTracker / autotune.py · recovery and legacy checks",
+    "entries": [
+      {
+        "key": "crash_recovery_enabled",
+        "title": "Enable Fault-Aware Crash Recovery",
+        "tip": "Enables fault detection, controlled recovery and restart budgets.",
+        "detail": "The controller distinguishes faults such as zero hashrate, unexpected resets, regulator errors and connection loss. Turning this off removes fault-aware recovery, even though other tuner and firmware protections may still act."
+      },
+      {
+        "key": "recovery_safe_start_enabled",
+        "title": "Start at Recovery Profile, Then Ramp",
+        "tip": "Starts at the miner’s recovery clock and voltage, then verifies health before climbing.",
+        "detail": "This can explain why a restart begins below the normal start setting. The controller looks for healthy hashing at the fallback pair before resuming normal work."
+      },
+      {
+        "key": "recovery_startup_soak_seconds",
+        "title": "Safe Startup Soak (sec)",
+        "tip": "Sets the time the fallback point must run at startup before normal tuning.",
+        "detail": "Use enough time for meaningful readings after boot. Zero removes the additional startup wait. Other required verification and restart checks still apply."
+      },
+      {
+        "key": "recovery_zero_hash_seconds",
+        "title": "Zero-Hash Detection (sec)",
+        "tip": "Sets how long zero hashrate must persist before it counts as a failure.",
+        "detail": "A brief interruption can clear without a restart. Confirmed hardware faults can still require earlier action."
+      },
+      {
+        "key": "recovery_api_failure_threshold",
+        "title": "API Failures Before Outage",
+        "tip": "Counts consecutive failed API polls before declaring an outage.",
+        "detail": "A higher count tolerates more transient network loss. A reconnect with unchanged uptime can be reconciled separately from a reboot."
+      },
+      {
+        "key": "recovery_verify_seconds",
+        "title": "Healthy Verification Soak (sec)",
+        "tip": "Sets the continuous healthy period required to verify a restart.",
+        "detail": "The miner must return and pass checks for productive hashing, readback and telemetry. This is separate from the cooldown that follows success."
+      },
+      {
+        "key": "recovery_boot_timeout_seconds",
+        "title": "Recovery Boot Timeout (sec)",
+        "tip": "Limits the time allowed to confirm one restart attempt.",
+        "detail": "A slow boot or unreliable network can use this allowance before health is verified. An expired attempt can consume the restart budget."
+      },
+      {
+        "key": "recovery_cooldown_seconds",
+        "title": "Post-Crash Cooldown (sec)",
+        "tip": "Holds a recovered miner at reduced load before the tuner can climb again.",
+        "detail": "The wait limits repeated stress after a crash. Clearing this timer alone does not clear failed-point restrictions or a manual lockout."
+      },
+      {
+        "key": "recovery_max_restarts",
+        "title": "Max Restarts / Window",
+        "tip": "Caps automatic restart attempts within the rolling restart window.",
+        "detail": "Reaching the budget puts the miner on hold instead of repeatedly rebooting it. This count covers attempts and is separate from the crash count."
+      },
+      {
+        "key": "recovery_restart_window_seconds",
+        "title": "Restart Window (sec)",
+        "tip": "Sets how far back the controller counts automatic restart attempts.",
+        "detail": "A longer lookback makes a given restart budget more restrictive. Expiring an old attempt does not automatically clear every persistent hold."
+      },
+      {
+        "key": "recovery_max_crashes",
+        "title": "Crashes Before Safe Hold",
+        "tip": "Sets the crash count that forces a persistent recovery hold.",
+        "detail": "This budget is tracked separately from attempts in the rolling restart window. Review the fault history before clearing a hold."
+      },
+      {
+        "key": "recovery_derate_step_mhz",
+        "title": "Failed-Profile Derate (MHz)",
+        "tip": "Lowers the temporary frequency ceiling after a failed operating point.",
+        "detail": "A larger reduction leaves more clock headroom at the cost of throughput. A crash cap can sit below the ordinary tuning floor."
+      },
+      {
+        "key": "recovery_quarantine_seconds",
+        "title": "Failed-Profile Quarantine (sec)",
+        "tip": "Sets how long a failed profile remains restricted by the general recovery rule.",
+        "detail": "Adaptive recovery also has separate durations for zero hash, unexpected resets and repeated failures. Expiration does not qualify the failed point."
+      },
+      {
+        "key": "recovery_poll_seconds",
+        "title": "Recovery Poll Interval (sec)",
+        "tip": "Sets the delay between checks while waiting for recovery.",
+        "detail": "A shorter delay checks the miner more often during recovery. The normal tuning sampler and observation window use their own schedules."
+      },
+      {
+        "key": "recovery_min_input_voltage_mv",
+        "title": "Minimum Input Voltage (mV)",
+        "tip": "Sets the lowest acceptable board input voltage under load.",
+        "detail": "This monitors the supply side. For example, 4750 mV means 4.75 V at the input. Core voltage is a different reading. Low input can block a trial even when temperatures are cool."
+      },
+      {
+        "key": "recovery_min_hashrate_ratio",
+        "title": "Minimum Hashrate Ratio",
+        "tip": "Sets how much of the expected recovery hashrate counts as productive.",
+        "detail": "A ratio of 0.5 requires half the expected hashrate at the recovery point. A high ratio makes a slow or partially functioning return harder to qualify."
+      },
+      {
+        "key": "recovery_policy_mode",
+        "title": "Recovery Policy",
+        "tip": "Chooses how the controller restricts a miner after a fault.",
+        "detail": "Legacy keeps a fixed reduced ceiling. Shadow logs the adaptive decision while enforcing the legacy ceiling. Adaptive applies restrictions based on the failure and can release them as healthy evidence returns.",
+        "values": "Legacy, Shadow or Adaptive"
+      },
+      {
+        "key": "recovery_probation_healthy_windows",
+        "title": "Probation Healthy Windows",
+        "tip": "Counts clean windows needed before an adaptive recovery constraint can relax.",
+        "detail": "These windows must pass the usual checks at the current boundary. A colder environment than the original failure can require extra evidence."
+      },
+      {
+        "key": "recovery_probation_release_step_mhz",
+        "title": "Probation Release Step (MHz)",
+        "tip": "Sets how much clock headroom a successful probation step gives back.",
+        "detail": "Each release lifts the temporary cap. The optimizer still decides whether to use the extra room and may need further qualifying windows."
+      },
+      {
+        "key": "recovery_regulator_alternate_voltage_delta_mv",
+        "title": "Regulator Alternate Voltage Delta (mV)",
+        "tip": "Stores a legacy alternate voltage value for compatibility.",
+        "detail": "Adaptive recovery does not automatically add voltage after a regulator or overcurrent fault. Use the separate timing controls to understand bounded tests for a weak domain."
+      },
+      {
+        "key": "recovery_zero_hash_quarantine_seconds",
+        "title": "Zero-Hash Constraint Duration (sec)",
+        "tip": "Sets how long a confirmed zero-hash failure restricts the affected operating region.",
+        "detail": "This adaptive restriction begins after a confirmed event. Zero-Hash Detection controls how long the controller waits to classify the problem in the first place."
+      },
+      {
+        "key": "recovery_unexpected_reset_quarantine_seconds",
+        "title": "Unexpected-Reset Constraint Duration (sec)",
+        "tip": "Sets how long an unexpected reboot restricts the affected operating point.",
+        "detail": "This also covers a reset recognized after an API outage. Network loss alone does not establish that a reboot occurred."
+      },
+      {
+        "key": "recovery_recurrence_window_seconds",
+        "title": "Recurrence Window (sec)",
+        "tip": "Sets how far back the controller looks for a similar failure.",
+        "detail": "A related failure within this period can trigger stronger containment. A longer interval links incidents farther apart in time."
+      },
+      {
+        "key": "recovery_escalation_containment_seconds",
+        "title": "Repeat-Failure Containment (sec)",
+        "tip": "Sets how long stronger restrictions remain after a recurring failure.",
+        "detail": "The duration applies when the recurrence rule recognizes a related fault. It is separate from the first post-crash cooldown."
+      },
+      {
+        "key": "recovery_environment_cooler_margin_c",
+        "title": "Cooler-Weather Qualification Margin (°C)",
+        "tip": "Sets how much cooler outdoor conditions must be before probation demands more evidence.",
+        "detail": "A board may appear healthy simply because the weather is cooler than at failure. The adaptive policy can double the required healthy windows when that difference exceeds this margin."
+      },
+      {
+        "key": "hashrate_drop_threshold_pct",
+        "title": "Hash rate Drop Threshold (%)",
+        "tip": "Flags a drop below the previous peak after a run of clock increases in legacy tuning.",
+        "detail": "The legacy loop compares the current average against the peak minus this percentage. With reversible hypertuning enabled, its own comparison and timing logic governs."
+      },
+      {
+        "key": "hashrate_drop_consecutive_sample_sets",
+        "title": "Hash rate Drop consecutive sample sets",
+        "tip": "Sets how many consecutive frequency-increase windows precede the legacy drop check.",
+        "detail": "The counter tracks increases. The final window supplies the drop measurement. A severely imbalanced domain can trigger the legacy voltage check independently."
+      },
+      {
+        "key": "flatline_detection_enabled",
+        "title": "Enable Flatline Detection",
+        "tip": "Checks for identical hashrate readings when fault-aware recovery is off.",
+        "detail": "This secondary legacy detector looks for a frozen reading. A genuine zero-hash failure has its own faster check in the fault-aware path."
+      },
+      {
+        "key": "flatline_hashrate_repeat_count",
+        "title": "Flatline Repeat Count",
+        "tip": "Sets how many repeated hashrate readings qualify as a flatline.",
+        "detail": "Higher values tolerate more repeated readings before action. The setting matters only when the legacy flatline detector is active."
+      }
+    ]
+  },
+  {
+    "id": "operations",
+    "title": "Schedules, pool health & alerts",
+    "scope": "Global Settings",
+    "intro": "Starting a tuner, restarting a miner and switching pools have different effects. A restart or a pool switch interrupts mining. The headless controller evaluates schedules in its own local time.",
+    "source": "headless.py · maintenance and health checks / recovery.py · share tracking / notifications.py · send_alert",
+    "entries": [
+      {
+        "key": "headless_autostart_autotune",
+        "title": "Start Enabled Miners When Headless Controller Starts",
+        "tip": "Starts enabled tuners when the headless controller process starts.",
+        "detail": "This applies after a controller restart or deployment. It respects each miner’s mode. Simply opening the dashboard does not start a worker."
+      },
+      {
+        "key": "headless_clear_recovery_lockout_on_startup",
+        "title": "On Headless Startup, Retry Automatic Recovery Lockouts",
+        "tip": "Lets controller startup retry miners held after exhausting automatic restart or crash budgets.",
+        "detail": "Explicit manual and hardware holds still require review. Cooldowns and failed-profile restrictions continue to apply even if an automatic lockout is released."
+      },
+      {
+        "key": "daily_reset_enabled",
+        "title": "Enable Daily Reset",
+        "tip": "Permits a scheduled reboot of all configured miners once a day.",
+        "detail": "The headless controller skips the scheduled event when autotuning or Apply Best is active. When idle it can reboot even miners that are disabled for tuning."
+      },
+      {
+        "key": "daily_reset_time",
+        "title": "Daily Reset Time (HH:MM)",
+        "tip": "Sets the controller-local time for the optional daily restart.",
+        "detail": "Use the controller or container clock, which may differ from your browser’s time zone. A skipped busy minute is not a request for an immediate retry.",
+        "values": "24-hour HH:MM, from 00:00 through 23:59"
+      },
+      {
+        "key": "recovery_share_stall_enabled",
+        "title": "Restart Miner When Pool Stops Accepting Shares",
+        "tip": "Watches for a hashing miner whose pool stops accepting shares and can trigger recovery.",
+        "detail": "A share stall can indicate a stuck connection even when the local hashrate looks healthy. Recovery can interrupt mining. A long wait for a rare block alone is not a share stall."
+      },
+      {
+        "key": "recovery_share_stall_seconds",
+        "title": "Share Stall Detection (sec)",
+        "tip": "Sets the base wait without an accepted share before treating the connection as stalled.",
+        "detail": "When difficulty and hashrate are available, the controller waits at least 20 expected share intervals. A rejection storm can qualify earlier."
+      },
+      {
+        "key": "recovery_share_reject_storm_count",
+        "title": "Reject Storm Share Count",
+        "tip": "Counts rejected shares without an intervening acceptance to detect a reject storm.",
+        "detail": "The storm check requires at least 120 seconds without progress. Accepted shares reset the baseline. This counts pool responses separately from ASIC errors."
+      },
+      {
+        "key": "recovery_share_stall_failover_enabled",
+        "title": "Fail Over To Another Pool When Stalls Persist",
+        "tip": "Allows switching to another healthy pool for the same coin after repeated stalls.",
+        "detail": "The controller looks for an eligible alternative. Applying a different pool changes Stratum settings and can reboot the miner. A new accepted share breaks the stall streak."
+      },
+      {
+        "key": "recovery_share_stall_failover_after",
+        "title": "Pool Failover After N Stalls",
+        "tip": "Sets the stall streak required before trying an alternative pool.",
+        "detail": "One permits failover on the first qualifying stall. Higher counts give the current pool further chances to recover before a switch."
+      },
+      {
+        "key": "pool_health_check_enabled",
+        "title": "Hourly Pool Group Health Checks",
+        "tip": "Periodically checks saved pool groups and records whether they are reachable.",
+        "detail": "The default is hourly. The interval setting controls the actual schedule. A background health check alone does not switch the miner."
+      },
+      {
+        "key": "pool_health_check_interval_seconds",
+        "title": "Pool Health Check Interval (sec)",
+        "tip": "Sets the time between scheduled pool health checks.",
+        "detail": "A shorter interval updates availability more frequently and contacts the configured pools more often. Manual tests and checks during selection can run independently."
+      },
+      {
+        "key": "alerts_enabled",
+        "title": "Send Webhook Alerts",
+        "tip": "Enables outbound event notifications when a webhook is configured.",
+        "detail": "Events can include a miner outage, pool transition, recovery problem or block-level share. Delivery is best effort. A block-level share alert still needs confirmation from the pool or network."
+      },
+      {
+        "key": "alert_webhook_url",
+        "title": "Alert Webhook URL",
+        "tip": "Specifies where the controller sends alerts. Leave it blank to disable delivery.",
+        "detail": "Use the destination supplied by the receiving service. Treat the full URL as a secret because it may authorize messages. This reference never displays its saved value.",
+        "values": "Blank or HTTP(S) URL up to 500 characters without whitespace"
+      },
+      {
+        "key": "alert_webhook_format",
+        "title": "Alert Webhook Format",
+        "tip": "Selects the message format the receiving service expects.",
+        "detail": "Use the corresponding service preset or generic JSON for a custom receiver. Matching the format does not test connectivity or guarantee delivery.",
+        "values": "JSON, Discord, Slack or ntfy"
+      }
+    ]
+  },
+  {
+    "id": "logging",
+    "title": "Logs & incident history",
+    "scope": "Global Settings",
+    "intro": "A poll is one sensor reading. A window summarizes many polls. Keeping every poll produces more data than recording decisions and incidents. Logging has its own storage and timing rules.",
+    "source": "run_logging.py · RunLogger / autotune.py · session logging",
+    "entries": [
+      {
+        "key": "hypertune_structured_logging_enabled",
+        "title": "Enable Structured Session Logging",
+        "tip": "Writes machine-readable session events for review and replay.",
+        "detail": "The tuner can record decisions, observations and incident context to the controller’s log directory. The dashboard’s short activity log is separate."
+      },
+      {
+        "key": "hypertune_capture_active_samples",
+        "title": "Persist Every Poll in Active Mode",
+        "tip": "Stores individual polling samples during Active tuning.",
+        "detail": "Turn this on when you need the detail behind a short-lived event. It increases disk use. Window summaries contain less detail and use less space."
+      },
+      {
+        "key": "hypertune_event_queue_size",
+        "title": "Structured Log Queue",
+        "tip": "Sets how many pending log events can wait in memory for the writer.",
+        "detail": "A bigger queue absorbs longer bursts at the cost of memory. A full queue can lose log events. It does not change the sampling interval."
+      },
+      {
+        "key": "hypertune_log_rotate_mb",
+        "title": "Structured Log Rotation (MB)",
+        "tip": "Sets the approximate file size at which the structured log starts a new part.",
+        "detail": "Smaller parts make individual files easier to inspect but increase file count. Retention controls how long old logs remain."
+      },
+      {
+        "key": "hypertune_log_retention_days",
+        "title": "Structured Log Retention (days)",
+        "tip": "Sets how many days of old structured logs the cleanup process retains.",
+        "detail": "Longer retention preserves evidence for investigation and consumes more disk. Shortening it may remove old records during cleanup."
+      },
+      {
+        "key": "hypertune_incident_buffer_seconds",
+        "title": "Incident Buffer (sec)",
+        "tip": "Sets how far back the incident recorder keeps recent observations in memory.",
+        "detail": "Longer lookback provides more context before a fault at a higher memory cost. This is separate from disk retention in days."
+      },
+      {
+        "key": "hypertune_incident_coalescing_enabled",
+        "title": "Coalesce Repeated Diagnostic Incidents",
+        "tip": "Groups recurring incidents with the same signature to reduce repeated snapshots.",
+        "detail": "The logger can retain repeat counts and periodic full snapshots. This affects what is saved, leaving detection and protective actions unchanged."
+      },
+      {
+        "key": "hypertune_incident_coalesce_seconds",
+        "title": "Incident Coalesce Window (sec)",
+        "tip": "Sets the time window for grouping matching incidents.",
+        "detail": "A longer period groups more repeats. Zero prevents time-based grouping. A different incident signature can still produce a new report."
+      },
+      {
+        "key": "hypertune_incident_repeat_snapshot_every",
+        "title": "Repeated Incident Snapshot Every",
+        "tip": "Chooses how often repeated incidents receive a full diagnostic snapshot.",
+        "detail": "This is an occurrence count. For example, 12 preserves detail at every twelfth matching occurrence while grouping is enabled."
+      },
+      {
+        "key": "hypertune_daily_summary_enabled",
+        "title": "Write Compact Daily Evidence Summaries",
+        "tip": "Builds compact daily summaries from recorded evidence.",
+        "detail": "These summaries support historical review without inspecting every raw sample. They are stored locally and do not send a daily notification."
+      },
+      {
+        "key": "hypertune_daily_summary_interval_seconds",
+        "title": "Daily Summary Flush Interval (sec)",
+        "tip": "Sets how frequently the in-memory daily summary is written to disk.",
+        "detail": "A shorter interval reduces the amount of recent summary data at risk on an abrupt stop. The reporting period remains one day."
+      }
+    ]
+  },
+  {
+    "id": "devices",
+    "title": "Miner selection & setup",
+    "scope": "Dashboard",
+    "intro": "Use the performance selector to review a board. A nickname helps identify it in the dashboard. Settings and histories follow the verified device identity.",
+    "source": "config.py · validate_scan_range / normalize_miner_host / validate_miners",
+    "entries": [
+      {
+        "key": "pf-miner",
+        "title": "Performance history for miner",
+        "tip": "Selects the miner for performance history, chip observations and Live tuning limits.",
+        "detail": "Changing the view sends no clock or voltage command. Check the selected name before editing limits. Unsaved live edits belong to the current view.",
+        "values": "Choose a listed miner"
+      },
+      {
+        "key": "start-ip",
+        "title": "Start IP",
+        "tip": "Sets the first local IPv4 address to check for miners. The scan includes both endpoints.",
+        "detail": "Choose a range on your own network. Discovered boards are added for review. Scanning does not automatically enable tuning on a new unit.",
+        "values": "IPv4 · no greater than the end address"
+      },
+      {
+        "key": "end-ip",
+        "title": "End IP",
+        "tip": "Sets the last address included in the miner scan.",
+        "detail": "The app limits a scan to 256 addresses including both endpoints to bound the amount of work. The ending address can equal the start for a single address.",
+        "values": "IPv4 · at most 256 addresses per scan"
+      },
+      {
+        "key": "add-nickname",
+        "title": "Nickname",
+        "tip": "Names a board in the dashboard so similar units are easy to tell apart.",
+        "detail": "Pick a name that identifies the physical board or its location. This display name is independent of the pool’s worker name and the miner’s hardware identity.",
+        "values": "Up to 200 characters · no control characters"
+      },
+      {
+        "key": "miner-type",
+        "title": "Type",
+        "tip": "Labels the miner type in the table. Use Edit Miner on the row to change it.",
+        "detail": "The controller checks board and ASIC telemetry to decide which capabilities are available. Editing a display label cannot unlock another board’s limits.",
+        "values": "Up to 200 characters · no control characters"
+      },
+      {
+        "key": "add-ip",
+        "title": "IP or hostname",
+        "tip": "Specifies the local IPv4 address or hostname used to contact the miner.",
+        "detail": "Use a bare host such as bitaxe.local. Omit the protocol, port, username and path. The controller checks the miner identity separately before tuning.",
+        "values": "IPv4 address or DNS hostname up to 253 characters"
+      }
+    ]
+  },
+  {
+    "id": "pools",
+    "title": "Pools, wallets & switching",
+    "scope": "Pools and Wallets",
+    "intro": "Saving a wallet or pool definition changes the controller’s configuration. Applying a pool replaces the destination on the selected miner and can reboot it. Check the coin, address and target device before confirming.",
+    "source": "config.py · validate_wallets / validate_pool_groups / resolve_pool_group_user / autotune.py · apply_pool_settings",
+    "entries": [
+      {
+        "key": "bitcoin-solo-address",
+        "title": "BTC payout address",
+        "tip": "Sets the Bitcoin mainnet payout address used by the managed solo pool presets.",
+        "detail": "The controller checks address format and checksum. Verify that you control the complete address. Saving updates the BTC wallet and the two managed presets. Switching is a separate action.",
+        "values": "Checksummed Bitcoin mainnet address starting with 1, 3 or bc1"
+      },
+      {
+        "key": "bitcoin-solo-miner",
+        "title": "Bitcoin Solo miner",
+        "tip": "Chooses the miner that Save & Switch will move to Bitcoin solo mining.",
+        "detail": "Saving the setup alone updates the stored presets. Switching changes both pool slots and immediately reboots the selected unit.",
+        "values": "Select one configured miner to switch"
+      },
+      {
+        "key": "mine-coin",
+        "title": "Coin to mine",
+        "tip": "Selects the coin whose healthy pool groups should be considered for a switch.",
+        "detail": "The controller checks eligible groups in fee order. A usable payout identity must be available. Use Apply on a named group to choose a specific provider instead.",
+        "values": "Coin linked to a saved pool group"
+      },
+      {
+        "key": "mine-coin-miner",
+        "title": "Miner for coin switch",
+        "tip": "Chooses which miner switches to the selected coin.",
+        "detail": "The switch applies the chosen pool settings and restarts that unit. Changing the selection alone leaves mining unchanged.",
+        "values": "One listed miner"
+      },
+      {
+        "key": "apply-pool-miner",
+        "title": "Miner for named pool",
+        "tip": "Selects the miner that will receive this named pool group.",
+        "detail": "Confirm the destination address and worker before applying. Applying the group updates both Stratum slots and can interrupt mining on the selected unit.",
+        "values": "One listed miner"
+      },
+      {
+        "key": "pg-name",
+        "title": "Pool group name",
+        "tip": "Names a set of primary and fallback Stratum settings.",
+        "detail": "The controller uses this name to distinguish groups and track health. Names must be unique ignoring case. Up to 20 groups are supported.",
+        "values": "Required · 1–200 characters"
+      },
+      {
+        "key": "pg-fee",
+        "title": "Pool fee",
+        "tip": "Ranks pool groups by the percentage charged by their operator.",
+        "detail": "Lower known fees are considered first when selecting a healthy group. A blank fee sorts after known fees. Editing the number cannot change what the pool charges.",
+        "values": "0–100% or blank for unknown"
+      },
+      {
+        "key": "pg-coin",
+        "title": "Pool coin",
+        "tip": "Links this pool to the coin used for wallet lookup and automatic selection.",
+        "detail": "A matching saved wallet is needed to resolve {wallet} in either login. Unlinked groups cannot use that placeholder.",
+        "values": "Saved coin label up to 50 characters, or blank"
+      },
+      {
+        "key": "pg-url",
+        "title": "Primary Stratum host",
+        "tip": "Sets the primary Stratum server the miner connects to for work.",
+        "detail": "Use the host from the pool’s instructions. Put its port in the next field. URL schemes and paths are rejected.",
+        "values": "Required IPv4 or DNS hostname · up to 253 characters"
+      },
+      {
+        "key": "pg-port",
+        "title": "Primary port",
+        "tip": "Selects the service port on the primary server.",
+        "detail": "Use the port published for the chosen coin and mining service. A valid number alone cannot verify the service. Use the pool test before switching.",
+        "values": "Whole number from 1 to 65535 · TCP port range"
+      },
+      {
+        "key": "pg-user",
+        "title": "Primary Stratum user",
+        "tip": "Sets the primary Stratum login, often a payout address with an optional worker name.",
+        "detail": "The token {wallet} is replaced with the saved address for the group’s coin when testing or applying it. For example, {wallet}.rig1 adds a worker suffix where supported.",
+        "values": "Required · 1–200 characters"
+      },
+      {
+        "key": "pg-pass",
+        "title": "Primary Stratum password",
+        "tip": "Supplies the primary server’s optional Stratum password.",
+        "detail": "Follow the provider’s login format. Some use a placeholder such as x. A pool password field never needs your wallet’s private key or recovery phrase.",
+        "values": "Optional · up to 200 characters"
+      },
+      {
+        "key": "pg-furl",
+        "title": "Fallback Stratum host",
+        "tip": "Sets an alternate server to use when the primary connection fails.",
+        "detail": "A fallback host needs a port. Leave the whole fallback section empty to mirror the primary in the second slot. This is separate from controller-driven pool failover.",
+        "values": "Optional IPv4 or DNS hostname · up to 253 characters"
+      },
+      {
+        "key": "pg-fport",
+        "title": "Fallback port",
+        "tip": "Selects the fallback server’s service port.",
+        "detail": "This port belongs to the fallback provider and can differ from the primary. It is required when you enter a fallback host.",
+        "values": "Whole number from 1 to 65535 with a fallback host"
+      },
+      {
+        "key": "pg-fuser",
+        "title": "Fallback Stratum user",
+        "tip": "Sets the alternate server’s login if it differs from the primary user.",
+        "detail": "A blank login reuses the primary login when applying the pool. The same {wallet} substitution works here. A separate login requires a fallback host.",
+        "values": "Optional · up to 200 characters"
+      },
+      {
+        "key": "pg-fpass",
+        "title": "Fallback Stratum password",
+        "tip": "Supplies the optional password for the alternate Stratum server.",
+        "detail": "A blank value reuses the primary password on application. Only enter a separate value if a fallback host is configured.",
+        "values": "Optional · up to 200 characters"
+      },
+      {
+        "key": "w-coin",
+        "title": "Wallet coin",
+        "tip": "Names the coin whose payout address will replace {wallet} in linked pools.",
+        "detail": "The controller allows one wallet per coin, ignoring letter case, and up to 50 wallets. Use the same coin label as the pool group.",
+        "values": "Required · 1–50 characters"
+      },
+      {
+        "key": "w-address",
+        "title": "Wallet address",
+        "tip": "Stores the public receiving address for this coin.",
+        "detail": "Bitcoin addresses get mainnet checksum validation. For other coins, verify the network and address yourself. Apply the pool again to update a miner already using an older address.",
+        "values": "Required · up to 200 characters without whitespace"
+      }
+    ]
+  }
+]

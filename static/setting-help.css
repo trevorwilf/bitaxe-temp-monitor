@@ -1,0 +1,48 @@
+/* Reusable help controls. Scope these rules to avoid changing action buttons. */
+.help-link { display: inline-flex; align-items: center; gap: 5px; padding: 6px 10px; color: #5eead4; font-weight: 600; text-decoration: none; }
+.help-link:hover, #setting-popup a:hover { text-decoration: underline; }
+.help-caption { display: inline-flex; max-width: 100%; align-items: center; gap: 4px; vertical-align: middle; }
+.help-caption > label, .help-caption > select { min-width: 0; overflow-wrap: anywhere; }
+#pf-limits .help-caption { display: flex; }
+#pf-limits button.setting-help, button.setting-help {
+    display: inline-grid; place-items: center; vertical-align: middle; width: 26px; height: 26px;
+    flex: 0 0 26px; margin: 0; padding: 0; background: transparent; border: 0;
+    border-radius: 50%; color: #80d6d0; cursor: help; font: 600 12px/1 system-ui, sans-serif;
+    touch-action: manipulation;
+}
+button.setting-help::before {
+    content: '?'; display: grid; place-items: center; height: 17px; width: 17px;
+    border: 1px solid currentColor; border-radius: 50%; box-sizing: border-box;
+}
+button.setting-help:is(:hover, [aria-expanded=true])::before { color: #091c26; background: #5eead4; border-color: #5eead4; }
+button.setting-help:focus-visible, .help-link:focus-visible, #setting-popup a:focus-visible {
+    outline: 2px solid #ffdc8b; outline-offset: 1px;
+}
+#setting-popup {
+    position: fixed; z-index: 2000; display: block; width: min(318px, calc(100vw - 32px));
+    box-sizing: border-box; max-height: calc(100vh - 20px); overflow: auto; padding: 13px 15px;
+    background: #081421; color: #f3f7fb; border: 1px solid #508a91; border-radius: 10px;
+    white-space: normal; overflow-wrap: anywhere; text-transform: none; letter-spacing: normal;
+    box-shadow: 0 8px 25px #03091180; font: 14px/1.48 system-ui, sans-serif; text-align: left;
+}
+#pf-limits #setting-popup { text-align: left; }
+#setting-popup a { display: block; margin-top: 7px; color: #5eead4; font-weight: 600; }
+.modal .modal-content { box-sizing: border-box; }
+.modal-content :is(input, select) { box-sizing: border-box; max-width: 100%; }
+#global-settings-form .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 24px; }
+#global-settings-form .grid > * { min-width: 0; margin: 0; }
+#global-settings-form .col-span-2 { grid-column: 1 / -1; padding-top: 14px; border-top: 1px solid #44566c; color: #ffdc8b; }
+#global-settings-form p:has(.help-caption) { display: flex; flex-direction: column; justify-content: end; gap: 4px; }
+#global-settings-form .help-caption { width: fit-content; }
+#global-settings-form label { font: 14px/1.4 system-ui, sans-serif; }
+#global-settings-form label.flex { display: flex; align-items: center; gap: 7px; }
+#global-settings-form input[type=checkbox] { flex: none; }
+#global-settings-form select { width: 100%; }
+@media (max-width: 700px) {
+    #global-settings-form .grid { grid-template-columns: minmax(0, 1fr); }
+    #global-settings-modal .modal-content { margin: 12px auto; padding: 14px; }
+}
+@media (pointer: coarse) {
+    #pf-limits button.setting-help, button.setting-help { height: 32px; width: 30px; flex-basis: 30px; }
+    #setting-popup a { padding: 6px 0; }
+}

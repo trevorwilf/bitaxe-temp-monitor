@@ -106,7 +106,7 @@
 #at-result.pf-error { color: #fda4af; }
 @media(max-width: 620px) {
     #autotuner-settings-form .at-fields { grid-template-columns: repeat(2, minmax(0,1fr)); }
-    #autotuner-settings-form .at-fields:first-child label:last-child { grid-column: 1 / -1; }
+    #autotuner-settings-form .at-fields:first-child > :last-child { grid-column: 1 / -1; }
     #autotuner-settings-form summary span { display: block; margin: 4px 0; }
     #autotuner-settings-modal .modal-content { padding: 12px; box-sizing: border-box; }
 }

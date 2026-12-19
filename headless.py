@@ -1,8 +1,9 @@
+import json
 import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from functools import wraps
+from functools import lru_cache, wraps
 
 from flask import Flask, jsonify, render_template, request
 from urllib.parse import urlsplit
@@ -32,12 +33,15 @@ from config import (
     BITCOIN_COIN,
     BITCOIN_SOLO_POOL_GROUP_NAMES,
     DEFAULT_MAX_ERROR_PCT,
+    PER_DEVICE_POLICY_KEYS,
     add_miner,
     build_bitcoin_solo_setup,
     canonical_device_id,
     resolve_pool_group_user,
     detect_miners,
+    get_default_config,
     get_miners,
+    global_setting_constraints,
     load_config,
     mutate_config,
     remove_miner,
@@ -167,9 +171,25 @@ def log_message(message, level="info"):
 
 
 # --- Routes ---
+@lru_cache(maxsize=1)
+def _settings_reference():
+    # Both the short hints and the reference come from the same packaged text.
+    with app.open_resource('templates/settings-help.json') as source:
+        return json.load(source)
+
+
 @app.route('/')
 def index():
-    return render_template('index.html')
+    tips = {item["key"]: item["tip"] for group in _settings_reference() for item in group["entries"]}
+    return render_template('index.html', setting_tips=tips)
+
+
+@app.get('/help')
+def settings_help():
+    return render_template(
+        'help.html', sections=_settings_reference(), defaults=get_default_config(),
+        constraints=global_setting_constraints(), per_device=PER_DEVICE_POLICY_KEYS,
+    )
 
 
 @app.route('/api/logs', methods=['GET'])

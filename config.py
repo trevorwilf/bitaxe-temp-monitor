@@ -1327,6 +1327,16 @@ PER_DEVICE_POLICY_KEYS = frozenset(
 )
 
 
+def global_setting_constraints():
+    """Expose the same bounds as the validator without reading any user's configuration."""
+    numeric = {
+        key: {"minimum": low, "maximum": high, "kind": kind}
+        for kind, settings in (("integer", _INTEGER_SETTINGS), ("number", _FLOAT_SETTINGS))
+        for key, (low, high) in settings.items()
+    }
+    return {**numeric, **{key: {"kind": "boolean"} for key in _BOOLEAN_SETTINGS}}
+
+
 def validate_global_settings(settings, *, per_device=False):
     """Validate a partial set of writable global settings."""
     if not isinstance(settings, dict):

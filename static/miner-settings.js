@@ -135,7 +135,10 @@
             }
             return data;
         }
-        body.disabled = Boolean(worker);
+        // Keep help buttons available even when the worker owns these controls.
+        if (worker) {
+            for (const field of body.querySelectorAll('input, select, textarea')) field.disabled = true;
+        }
         if (worker) add(box, 'p', 'Use Live tuning limits while this tuner runs. Stop just this tuner to edit its startup settings.');
         const buttons = add(box, 'div', '', 'at-footer');
         const copy = add(buttons, 'button', 'Copy settings', 'btn btn-small');
@@ -192,7 +195,9 @@
         if (editors.length) editors[first].box.open = true;
         const goal = select(root, 'Manual Apply Best goal', [['best_hashrate','Best hashrate'],
             ['sound','Sound'], ['efficiency','Efficiency']], config.autotune_goal || 'best_hashrate');
+        goal.id = 'at-autotune_goal';
         goal.disabled = saveAll.disabled = !!status.active;
+        window.BitaxeHelp?.attach(root);
         saveAll.onclick = () => save();
         async function save(index) {
             if (saving || id !== serial) return;
