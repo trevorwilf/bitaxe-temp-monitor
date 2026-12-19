@@ -23,7 +23,7 @@ from typing import Dict, Optional
 
 from capabilities import clock_matches
 from hypertune import OperatingPoint, TuningObservation
-from safety_governor import CurrentForecast
+from safety_governor import CurrentForecast, temperature_guardbands, temperature_trend
 
 
 DOMAIN_MAX_STEPS = 10
@@ -359,6 +359,7 @@ class TimingMarginController:
         store_path: str = "",
         device_context: Optional[dict] = None,
         output_current_policy=None,
+        sustained_search: bool = False,
     ):
         self.policy = policy
         self.min_frequency = int(min_frequency)
@@ -379,6 +380,7 @@ class TimingMarginController:
         self.store_path = store_path
         self.device_context = dict(device_context or {})
         self.output_current_policy = output_current_policy
+        self.sustained_search = sustained_search
         self.current_forecast = CurrentForecast()
         self.phase = TimingMarginPhase.IDLE
         self.records: Dict[str, dict] = {}
@@ -592,51 +594,23 @@ class TimingMarginController:
             else observation.point.voltage_mv
             + int(cooling_pressure["voltage_step_mv"])
         )
-        asic_temp = self._finite(observation.asic_temp_c)
-        vr_temp = self._finite(observation.vr_temp_c)
         power = self._finite(observation.power_w)
         input_mv = self._finite(observation.min_input_voltage_mv)
-        asic_slope = self._finite(
-            asic_slope_override
-            if asic_slope_override is not None
-            else observation.asic_temp_slope_c_per_min
+        adaptive = self.sustained_search and self.output_current_policy is not None
+        asic = temperature_trend(
+            observation, "asic", self.max_temperature_c, self.policy,
+            adaptive=adaptive, pressure=pressure_active, settling=settling,
+            slope_override=asic_slope_override,
         )
-        vr_slope = self._finite(
-            vr_slope_override
-            if vr_slope_override is not None
-            else observation.vr_temp_slope_c_per_min
+        vr = temperature_trend(
+            observation, "vr", self.max_vr_temperature_c, self.policy,
+            adaptive=adaptive, pressure=pressure_active, settling=settling,
+            slope_override=vr_slope_override,
         )
-        asic_guardband = (
-            max(
-                self.policy.temperature_guardband_c,
-                self.policy.cooling_pressure_temperature_guardband_c,
-            )
-            if pressure_active
-            else self.policy.temperature_guardband_c
-        )
-        vr_guardband = (
-            max(
-                self.policy.vr_temperature_guardband_c,
-                self.policy.cooling_pressure_vr_temperature_guardband_c,
-            )
-            if pressure_active
-            else self.policy.vr_temperature_guardband_c
-        )
-        max_asic_slope = (
-            min(
-                self.policy.max_temperature_slope_c_per_min,
-                self.policy.cooling_pressure_max_temperature_slope_c_per_min,
-            )
-            if pressure_active
-            else self.policy.max_temperature_slope_c_per_min
-        )
-        max_vr_slope = (
-            min(
-                self.policy.max_vr_temperature_slope_c_per_min,
-                self.policy.cooling_pressure_max_vr_temperature_slope_c_per_min,
-            )
-            if pressure_active
-            else self.policy.max_vr_temperature_slope_c_per_min
+        asic_temp = self._finite(asic.temperature_c)
+        vr_temp = self._finite(vr.temperature_c)
+        asic_guardband, vr_guardband = temperature_guardbands(
+            self.policy, adaptive=adaptive, pressure=pressure_active,
         )
         max_power_fraction = (
             self.policy.cooling_pressure_max_power_fraction
@@ -663,62 +637,23 @@ class TimingMarginController:
         gate(
             "asic_temperature_headroom",
             asic_temp is not None
-            and asic_temp
-            <= self.max_temperature_c - asic_guardband,
+            and asic_temp <= self.max_temperature_c - asic_guardband
+            and asic.band != "near",
             f"ASIC requires {asic_guardband:.1f}C headroom",
         )
-        effective_asic_slope_limit = (
-            self.policy.settling_max_temperature_slope_c_per_min
-            if settling
-            else max_asic_slope
-        )
-        gate(
-            (
-                "asic_temperature_runaway"
-                if settling
-                else "asic_temperature_trend"
-            ),
-            asic_slope is not None
-            and asic_slope <= effective_asic_slope_limit,
-            (
-                "ASIC settling trend must remain below the runaway limit "
-                f"{effective_asic_slope_limit:.3f}C/min"
-                if settling
-                else
-                "ASIC temperature trend must be at or below "
-                f"{effective_asic_slope_limit:.3f}C/min"
-            ),
-        )
-        if self.max_vr_temperature_c is not None:
+        gate("asic_temperature_runaway" if settling else "asic_temperature_trend",
+             asic.passed, asic.detail)
+        if self.max_vr_temperature_c is not None or adaptive:
             gate(
                 "vr_temperature_headroom",
                 vr_temp is not None
-                and vr_temp
-                <= self.max_vr_temperature_c - vr_guardband,
+                and self.max_vr_temperature_c is not None
+                and vr_temp <= self.max_vr_temperature_c - vr_guardband
+                and vr.band != "near",
                 f"VR requires {vr_guardband:.1f}C headroom",
             )
-            effective_vr_slope_limit = (
-                self.policy.settling_max_vr_temperature_slope_c_per_min
-                if settling
-                else max_vr_slope
-            )
-            gate(
-                (
-                    "vr_temperature_runaway"
-                    if settling
-                    else "vr_temperature_trend"
-                ),
-                vr_slope is not None
-                and vr_slope <= effective_vr_slope_limit,
-                (
-                    "VR settling trend must remain below the runaway limit "
-                    f"{effective_vr_slope_limit:.3f}C/min"
-                    if settling
-                    else
-                    "VR temperature trend must be at or below "
-                    f"{effective_vr_slope_limit:.3f}C/min"
-                ),
-            )
+            gate("vr_temperature_runaway" if settling else "vr_temperature_trend",
+                 vr.passed, vr.detail)
         gate(
             "power_headroom",
             power is not None
@@ -768,20 +703,14 @@ class TimingMarginController:
             "effective_limits": {
                 "asic_guardband_c": asic_guardband,
                 "vr_guardband_c": vr_guardband,
-                "max_asic_slope_c_per_min": max_asic_slope,
-                "max_vr_slope_c_per_min": max_vr_slope,
+                "asic_temperature_band": asic.band,
+                "vr_temperature_band": vr.band,
+                "max_asic_slope_c_per_min": asic.limit,
+                "max_vr_slope_c_per_min": vr.limit,
                 "settling": bool(settling),
-                "effective_asic_slope_limit_c_per_min": (
-                    effective_asic_slope_limit
-                ),
+                "effective_asic_slope_limit_c_per_min": asic.effective_limit,
                 "effective_vr_slope_limit_c_per_min": (
-                    (
-                        self.policy.settling_max_vr_temperature_slope_c_per_min
-                        if settling
-                        else max_vr_slope
-                    )
-                    if self.max_vr_temperature_c is not None
-                    else None
+                    vr.effective_limit if self.max_vr_temperature_c is not None else None
                 ),
                 "max_power_fraction": max_power_fraction,
             },

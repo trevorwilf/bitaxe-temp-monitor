@@ -264,6 +264,18 @@ class WorkerTests(unittest.TestCase):
         self.run_polls(36, on_poll=trend)
         return self.writes[1:]
 
+    def test_sustained_search_uses_bands_on_the_initial_ramp(self):
+        self.miner["policy_overrides"]["hypertune_sustained_search_enabled"] = True
+        self.assertEqual(self.thermal_window(asic=46, vr=55, rise=0.42, tick=18),
+                         [(825, 1175)], self.messages[-6:])
+
+    def test_sustained_search_cannot_accelerate_through_a_fresh_hot_peak(self):
+        self.miner["policy_overrides"]["hypertune_sustained_search_enabled"] = True
+        def peak(i):
+            if i == 18:
+                self.info["temp"] = 66
+        self.assertEqual(self.thermal_window(asic=64, vr=55, extra=peak), [])
+
     def test_cool_gentle_asic_rise_uses_full_step(self):
         self.assertEqual(self.thermal_window(rise=0.204), [(825, 1175)], self.messages[-5:])
 

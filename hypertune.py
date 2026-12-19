@@ -38,14 +38,16 @@ from enum import Enum
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from capabilities import OutputCurrentPolicy, clock_matches
-from safety_governor import CurrentForecast, measured_step, projected_power_w
+from safety_governor import (
+    CurrentForecast, measured_step, projected_power_w, temperature_guardbands, temperature_trend,
+)
 
 
 # Bump whenever the win/qualification criteria change materially.  Durable
 # "maximum" qualifications stamped with an older version are still valid soak
 # evidence, but the optimizer must not park on them after a restart: it re-runs
 # the frontier search under the current criteria instead.
-OPTIMIZER_CRITERIA_VERSION = "2026-12-18.staged-frequency"
+OPTIMIZER_CRITERIA_VERSION = "2026-12-19.thermal-headroom"
 
 
 class TunePhase(str, Enum):
@@ -138,6 +140,11 @@ class TuningObservation:
     window_duration_seconds: Optional[float] = None
     window_kind: str = "qualification"
     peak_power_w: Optional[float] = None
+    peak_asic_temp_c: Optional[float] = None
+    peak_vr_temp_c: Optional[float] = None
+    asic_tail_slope_c_per_min: Optional[float] = None
+    vr_tail_slope_c_per_min: Optional[float] = None
+    thermal_horizon_seconds: Optional[float] = None
 
     @property
     def hash_yield_per_mhz(self) -> Optional[float]:
@@ -177,6 +184,11 @@ class TuningObservation:
             "joules_per_th": self.joules_per_th,
             "asic_temp_c": self.asic_temp_c,
             "vr_temp_c": self.vr_temp_c,
+            "peak_asic_temp_c": self.peak_asic_temp_c,
+            "peak_vr_temp_c": self.peak_vr_temp_c,
+            "asic_tail_slope_c_per_min": self.asic_tail_slope_c_per_min,
+            "vr_tail_slope_c_per_min": self.vr_tail_slope_c_per_min,
+            "thermal_horizon_seconds": self.thermal_horizon_seconds,
             "asic_temp_slope_c_per_min": self.asic_temp_slope_c_per_min,
             "vr_temp_slope_c_per_min": self.vr_temp_slope_c_per_min,
             "power_slope_w_per_min": self.power_slope_w_per_min,
@@ -1257,6 +1269,7 @@ class HypertuneController:
                 coarse=frequency_step, current_policy=self.output_current_policy,
                 max_temp=self.max_temperature, max_vr_temp=self.max_vr_temperature,
                 max_power=self.max_power, max_error_pct=self.max_error_pct,
+                adaptive_thermal=self.sustained_search and not active,
             )
         voltage_step = self.policy.voltage_step_mv
         confirmations = self.policy.challenger_confirmations
@@ -1354,38 +1367,14 @@ class HypertuneController:
         cooling_pressure = self._cooling_pressure(observation)
         self.last_cooling_pressure = cooling_pressure
         pressure_active = bool(cooling_pressure["active"])
-        asic_guardband = (
-            max(
-                self.policy.temperature_guardband_c,
-                self.policy.cooling_pressure_temperature_guardband_c,
-            )
-            if pressure_active
-            else self.policy.temperature_guardband_c
+        adaptive = self.sustained_search
+        asic_guardband, vr_guardband = temperature_guardbands(
+            self.policy, adaptive=adaptive, pressure=pressure_active,
         )
-        vr_guardband = (
-            max(
-                self.policy.vr_temperature_guardband_c,
-                self.policy.cooling_pressure_vr_temperature_guardband_c,
-            )
-            if pressure_active
-            else self.policy.vr_temperature_guardband_c
-        )
-        max_asic_slope = (
-            min(
-                self.policy.max_temperature_slope_c_per_min,
-                self.policy.cooling_pressure_max_temperature_slope_c_per_min,
-            )
-            if pressure_active
-            else self.policy.max_temperature_slope_c_per_min
-        )
-        max_vr_slope = (
-            min(
-                self.policy.max_vr_temperature_slope_c_per_min,
-                self.policy.cooling_pressure_max_vr_temperature_slope_c_per_min,
-            )
-            if pressure_active
-            else self.policy.max_vr_temperature_slope_c_per_min
-        )
+        asic = temperature_trend(observation, "asic", self.max_temperature, self.policy,
+                                 adaptive=adaptive, pressure=pressure_active, allow_missing=True)
+        vr = temperature_trend(observation, "vr", self.max_vr_temperature, self.policy,
+                               adaptive=adaptive, pressure=pressure_active, allow_missing=True)
         max_power_fraction = (
             self.policy.cooling_pressure_max_power_fraction
             if pressure_active
@@ -1473,18 +1462,16 @@ class HypertuneController:
         )
         gate(
             "asic_temperature_guardband",
-            observation.asic_temp_c is not None
-            and observation.asic_temp_c
-            < self.max_temperature - asic_guardband,
+            asic.temperature_c is not None
+            and asic.temperature_c < self.max_temperature - asic_guardband,
             f"ASIC temperature requires {asic_guardband:.1f}C exploration headroom",
         )
         gate(
             "vr_temperature_guardband",
             self.max_vr_temperature is None
             or (
-                observation.vr_temp_c is not None
-                and observation.vr_temp_c
-                < self.max_vr_temperature - vr_guardband
+                vr.temperature_c is not None
+                and vr.temperature_c < self.max_vr_temperature - vr_guardband
             ),
             f"VR temperature requires {vr_guardband:.1f}C exploration headroom",
         )
@@ -1500,32 +1487,8 @@ class HypertuneController:
             and observation.min_input_voltage_mv >= self.policy.min_input_voltage_mv,
             f"input voltage must remain at or above {self.policy.min_input_voltage_mv:.0f}mV",
         )
-        gate(
-            "asic_temperature_trend",
-            (
-                observation.asic_temp_slope_c_per_min is not None
-                and observation.asic_temp_slope_c_per_min <= max_asic_slope
-            )
-            if pressure_active
-            else (
-                observation.asic_temp_slope_c_per_min is None
-                or observation.asic_temp_slope_c_per_min <= max_asic_slope
-            ),
-            f"ASIC temperature trend must remain at or below {max_asic_slope:.3f}C/min",
-        )
-        gate(
-            "vr_temperature_trend",
-            (
-                observation.vr_temp_slope_c_per_min is not None
-                and observation.vr_temp_slope_c_per_min <= max_vr_slope
-            )
-            if pressure_active
-            else (
-                observation.vr_temp_slope_c_per_min is None
-                or observation.vr_temp_slope_c_per_min <= max_vr_slope
-            ),
-            f"VR temperature trend must remain at or below {max_vr_slope:.3f}C/min",
-        )
+        gate("asic_temperature_trend", asic.passed, asic.detail)
+        gate("vr_temperature_trend", vr.passed, vr.detail)
         gate(
             "domain_balance",
             for_voltage
@@ -1563,8 +1526,10 @@ class HypertuneController:
                 ),
                 "asic_guardband_c": asic_guardband,
                 "vr_guardband_c": vr_guardband,
-                "max_asic_slope_c_per_min": max_asic_slope,
-                "max_vr_slope_c_per_min": max_vr_slope,
+                "asic_temperature_band": asic.band,
+                "vr_temperature_band": vr.band,
+                "max_asic_slope_c_per_min": asic.limit,
+                "max_vr_slope_c_per_min": vr.limit,
                 "max_power_fraction": max_power_fraction,
             },
         }

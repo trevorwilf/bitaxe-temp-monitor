@@ -240,6 +240,13 @@ def main():
             status = "Emergency pause verified" if verified else "Emergency pause unverified"
             assert status in panel.locator("#pf-warnings").inner_text()
         assert panel.locator("img").count() == 0
+        for band, cap, text in (("cool", None, "Cool"), ("warm", 1, "1°C/min"), ("near", 0.25, "0.25°C/min")):
+            thermal = dict(asic_temperature_band="cool", max_asic_slope_c_per_min=None,
+                           vr_temperature_band=band, max_vr_slope_c_per_min=cap)
+            trial = dict(STATE, window=dict(STATE["window"], temperature_limits=thermal))
+            page.evaluate(render, [MINER, trial])
+            assert "Cool / " + text in panel.inner_text()
+            assert "Rapid heating still triggers protection" in panel.inner_text()
         for settled in (False, True):
             trial = dict(STATE, window=dict(STATE["window"], settled_vr_tick=settled,
                                             failed_gates=["vr_temperature_trend"]))

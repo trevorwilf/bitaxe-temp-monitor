@@ -12,6 +12,96 @@ def _finite(value):
     return isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def temperature_guardbands(policy, *, adaptive, pressure=False):
+    """Always reserve the last two degrees in sustained search, including at write time."""
+    minimum = 2.0 if adaptive else 0.0
+    asic = max(minimum, policy.temperature_guardband_c)
+    vr = max(minimum, policy.vr_temperature_guardband_c)
+    if pressure:
+        asic = max(asic, policy.cooling_pressure_temperature_guardband_c)
+        vr = max(vr, policy.cooling_pressure_vr_temperature_guardband_c)
+    return asic, vr
+
+
+@dataclass(frozen=True)
+class TemperatureTrend:
+    temperature_c: float | None
+    band: str
+    limit: float | None
+    effective_limit: float | None
+    passed: bool
+    detail: str
+
+
+def temperature_trend(o, sensor, ceiling, policy, *, adaptive, pressure,
+                      settling=False, slope_override=None, allow_missing=False):
+    """Check one sensor against its own live ceiling. Rates are in C/min.
+
+    Keep the raw regression for logs and comparisons. A settled step can make
+    that regression steep without indicating continued heating. Only the
+    projection in the cool band uses the last minute to distinguish the two.
+    """
+    if sensor == "asic":
+        label, temp, peak = "ASIC", o.asic_temp_c, o.peak_asic_temp_c
+        measured, recent = o.asic_temp_slope_c_per_min, o.asic_tail_slope_c_per_min
+        configured = policy.max_temperature_slope_c_per_min
+        pressure_limit = policy.cooling_pressure_max_temperature_slope_c_per_min
+    else:
+        label, temp, peak = "VR", o.vr_temp_c, o.peak_vr_temp_c
+        measured, recent = o.vr_temp_slope_c_per_min, o.vr_tail_slope_c_per_min
+        configured = policy.max_vr_temperature_slope_c_per_min
+        pressure_limit = policy.cooling_pressure_max_vr_temperature_slope_c_per_min
+    slope = measured if slope_override is None else slope_override
+    band, limit = "fixed", configured
+    if adaptive:
+        if (not _finite(temp) or temp < 0 or not _finite(ceiling)
+                or (peak is not None and (not _finite(peak) or peak < 0))):
+            return TemperatureTrend(None, "unknown", None, None, False,
+                                    f"{label} temperature and ceiling are required")
+        if peak is not None:
+            temp = max(temp, peak)
+        room = ceiling - temp
+        if room <= 2:
+            band, limit = "near", 0.25
+        elif room <= 5:
+            band, limit = "warm", 1.0
+        else:
+            band, limit = "cool", None
+        # Preserve deliberately tighter per-device limits.
+        if configured < 0.25:
+            limit = configured
+    if pressure:
+        limit = min(pressure_limit, configured if limit is None else min(configured, limit))
+    effective = limit
+    if settling:
+        # This is a separate runaway check during a voltage transition.
+        effective = (policy.settling_max_temperature_slope_c_per_min if sensor == "asic"
+                     else policy.settling_max_vr_temperature_slope_c_per_min)
+    passed = _finite(slope) and (effective is None or slope <= effective)
+    detail = (f"{label} temperature trend has no fixed cap with more than 5C headroom"
+              if effective is None else f"{label} temperature trend must be at or below {effective:.3f}C/min")
+    if not _finite(slope) or (adaptive and not _finite(measured)):
+        passed = allow_missing and slope is None and not adaptive and not pressure
+        detail = f"{label} temperature trend is unavailable"
+    elif adaptive:
+        # A multi-window regression must not hide a fresh surge. Treat a
+        # plateau as settled only away from the last five degrees.
+        if effective is not None and measured > effective:
+            passed = False
+        rising = max(0.0, measured, slope)
+        if band == "cool" and _finite(recent):
+            rising = min(rising, max(0.0, recent))
+        horizon = o.thermal_horizon_seconds
+        if horizon is None:
+            horizon = o.window_duration_seconds if o.window_duration_seconds is not None else 180
+        if not _finite(horizon) or horizon <= 0:
+            passed, detail = False, f"{label} temperature forecast interval is invalid"
+        elif rising > 0 and rising * horizon / 60 >= room:
+            passed = False
+            detail = f"{label} temperature trend could reach {ceiling:g}C within {horizon:g}s"
+    return TemperatureTrend(temp, band, limit, effective, passed, detail)
+
+
 def current_step_limit(amps, warning, fine):
     """Clock step ceiling shared by window planning and fresh write checks."""
     if amps >= warning * 0.96:
@@ -193,7 +283,8 @@ def _settled_cool_bridge(o, samples, forecast, step, current_policy, max_temp, m
 
 
 def measured_step(observation, *, fine, coarse, current_policy, max_temp,
-                  max_vr_temp, max_power, max_error_pct, bridge_samples=(), forecast=None):
+                  max_vr_temp, max_power, max_error_pct, bridge_samples=(), forecast=None,
+                  adaptive_thermal=False):
     """Allow a larger fixed-voltage probe only on stable, low-load hardware.
 
     Callers still own preflight, tier, recovery, and exact candidate checks.
@@ -223,7 +314,14 @@ def measured_step(observation, *, fine, coarse, current_policy, max_temp,
             or not clock_matches(o.point.frequency_mhz, o.actual_frequency_mhz, gamma601=True)
             or abs(o.actual_voltage_mv - o.point.voltage_mv) > 30):
         return fine
-    if (max(o.asic_temp_slope_c_per_min, o.vr_temp_slope_c_per_min) > 0.15
+    if adaptive_thermal and (
+            (o.peak_asic_temp_c is not None and o.peak_asic_temp_c >= max_temp - 6)
+            or (o.peak_vr_temp_c is not None and o.peak_vr_temp_c >= max_vr_temp - 10)):
+        return fine
+    # Sustained search already checks each sensor's band in preflight. Do not
+    # impose the legacy 0.15 C/min accelerator limit on a cool, eligible board.
+    if (not adaptive_thermal
+            and max(o.asic_temp_slope_c_per_min, o.vr_temp_slope_c_per_min) > 0.15
             and not _settled_cool_bridge(o, bridge_samples, forecast, coarse, current_policy,
                                          max_temp, max_vr_temp, max_power)):
         return fine

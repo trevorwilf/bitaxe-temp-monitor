@@ -865,7 +865,8 @@ agreement, and errors no higher than half the configured maximum. Tier pairing,
 cooling pressure and recent failed probes keep the bridge on smaller steps.
 Learned voltage floors are approached one voltage step at a time.
 
-The usual fast-step temperature limit is 0.15 °C/min. During the fixed-voltage
+Without sustained search, the usual fast-step temperature limit is 0.15 °C/min.
+During the fixed-voltage
 climb below `min_freq`, the controller can accept an ASIC trend up to 0.25 °C/min
 when the regulator stays flat. It can also recognize a single whole-degree
 regulator rise followed by at least 60 seconds of flat readings if the ASIC
@@ -911,12 +912,37 @@ a 5 MHz fine step, voltage steps of at most 5 mV, and 180-second qualification
 windows with five-second samples. The search method and its step sizes are
 bound to a session. A policy change requires fresh qualification.
 
+The startup ramp, frequency comparisons, recheck countdown and voltage
+qualification use the same temperature bands. The controller subtracts each
+sensor's **peak** in the window from that miner's live ceiling. It evaluates
+the ASIC and regulator separately. The rates below are rising trends in °C
+per minute over the measurement window.
+
+| Room below the sensor's limit | Normal trend limit | Action |
+|---|---|---|
+| More than 5 °C | No fixed rate | Ordinary warming and settled jumps can count toward a climb. |
+| More than 2 °C through 5 °C | 1 °C/min | Hold if continued warming could reach the limit before the next full check. |
+| 2 °C or less | 0.25 °C/min | Check for settling while holding further increases. |
+
+The controller projects continued warming across the window and post-write
+settling delay. In the cool band it uses the smaller positive rise from the
+full window and the last minute, so a plateau after a regulator step does not
+look like continued heating. With insufficient recent evidence it uses the
+full trend. The dashboard shows the last trend limits beside the measured
+rates. **Cool** means no fixed slope cap for that sensor.
+
+Configured rates below 0.25 °C/min remain stricter in every band. Rapid
+heating at comparable power, hard trips, cooling pressure and the separate
+runaway checks while a voltage change settles still apply. Voltage trials
+keep their additional temperature reserves. A cool window cannot excuse a
+rejected share or override an electrical limit.
+
 - At or above `min_freq`, the optimizer can compare clocks up to 25 MHz apart.
   It walks up in 5 MHz steps at fixed voltage. A full window at each step must
   show accepted work, zero rejected shares, four balanced domains, at least
   95% of expected yield, measured movement and electrical and thermal headroom.
-  A single small regulator temperature tick can trigger one extra window at
-  the same setting. No increase is authorized by that tick.
+  A stricter configured limit can still require a one-window retry after a
+  small regulator tick. A failed window cannot authorize an increase.
 - A comparison returns to the lower baseline to measure drift. An inconclusive
   result can trigger one repeat without counting as a win. After the required
   wins, the optimizer verifies the ascent again before adopting the higher
@@ -1629,8 +1655,8 @@ Important optimizer settings are available in **Global Settings**:
 | `hypertune_error_warning_pct` | `0.05` | Leading error-rate increase used in trial diagnosis |
 | `hypertune_temperature_guardband_c` | `2.0` | ASIC headroom reserved before exploration |
 | `hypertune_vr_temperature_guardband_c` | `2.0` | Regulator headroom reserved before exploration |
-| `hypertune_max_temperature_slope_c_per_min` | `0.25` | Maximum rising ASIC-temperature trend allowed |
-| `hypertune_max_vr_temperature_slope_c_per_min` | `0.25` | Maximum rising VR-temperature trend allowed |
+| `hypertune_max_temperature_slope_c_per_min` | `0.25` | Fixed ASIC trend limit outside sustained search. Values below 0.25 tighten all search bands. |
+| `hypertune_max_vr_temperature_slope_c_per_min` | `0.25` | Fixed VR trend limit outside sustained search. Values below 0.25 tighten all search bands. |
 | `hypertune_structured_logging_enabled` | `true` | Enables session/event/sample/incident evidence |
 | `headless_autostart_autotune` | `false` | Starts enabled miner workers when the headless controller launches; intended for explicitly configured unattended deployments |
 | `hypertune_capture_active_samples` | `false` | Persist every 5-second poll in active mode; the incident ring is always maintained |

@@ -217,6 +217,18 @@
                 row(power, 'Last trend · ASIC / regulator',
                     number(w.asic_slope_c_per_min, 3) + ' / ' + number(w.vr_slope_c_per_min, 3, '°C/min'));
             }
+            const thermal = w.temperature_limits;
+            if (thermal && thermal.asic_temperature_band !== 'fixed') {
+                const rule = (sensor) => {
+                    const cap = thermal['max_' + sensor + '_slope_c_per_min'];
+                    if (Number.isFinite(cap)) return limit(cap, '°C/min');
+                    return thermal[sensor + '_temperature_band'] === 'cool' ? 'Cool' : '—';
+                };
+                row(power, 'Trend limits · ASIC / regulator', rule('asic') + ' / ' + rule('vr'));
+                if (rule('asic') === 'Cool' || rule('vr') === 'Cool') {
+                    add(power, 'p', 'Cool means more than 5°C below the limit. Rapid heating still triggers protection.');
+                }
+            }
             const d = cooling.baseline_delta;
             if (d) add(power, 'p', 'Change at similar load of ' + number(d.watts, 1, ' W') +
                 '   ·   ASIC ' + number(d.asic_c, 1, '°C') + '   ·   VR ' + number(d.vr_c, 1, '°C'));

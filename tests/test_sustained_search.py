@@ -183,13 +183,40 @@ class SustainedSearchTests(unittest.TestCase):
         self.assertIsNone(c.sweep)
         self.assertEqual(c.pending_wins, 0)
 
-    def test_settling_tick_is_not_permission_to_climb(self):
-        c = tuner()
+    def test_tighter_regulator_limit_still_requires_a_settled_retry(self):
+        c = tuner(max_vr_temperature_slope_c_per_min=0.1)
         tick(c, 1000)
         self.assertFalse(tick(c, 1005, vr_temp_slope_c_per_min=0.5).changed)
         self.assertEqual(tick(c, 1005).point.frequency_mhz, 1010)
         self.assertFalse(tick(c, 1010, vr_temp_slope_c_per_min=0.5).changed)
         self.assertEqual(tick(c, 1010, vr_temp_slope_c_per_min=0.5).point, c.champion)
+
+    def test_cool_regulator_ticks_do_not_delay_sweep_but_rejects_still_stop_it(self):
+        c = tuner()
+        c.max_temperature, c.max_vr_temperature = 65, 89
+        tick(c, 1000)
+        for f in (1005, 1010):
+            self.assertEqual(tick(c, f, vr_temp_slope_c_per_min=0.5).point.frequency_mhz, f + 5)
+        self.assertEqual(tick(c, 1015, vr_temp_c=46.6111, vr_temp_slope_c_per_min=0.311664,
+                              rejected_delta=1).point, c.champion)
+        self.assertIsNone(c.sweep)
+
+    def test_replay_winter_hold_preserves_clean_windows(self):
+        c = tuner()
+        c.max_temperature, c.max_vr_temperature = 65, 89
+        c.phase, c.maximum_champion = TunePhase.HOLD, c.champion
+        c.recheck_misses = 2
+        for _ in range(5):
+            tick(c, 1000)
+        # These consecutive three-minute windows used to reset the recheck at 5/24.
+        for a, v, da, dv in [(42.09722, 44.61111, 0.422407, 0.470943),
+                             (42.85764, 45.80556, 0.102169, 0.307150)]:
+            tick(c, 1000, asic_temp_c=a, vr_temp_c=v, asic_temp_slope_c_per_min=da,
+                 vr_temp_slope_c_per_min=dv)
+        self.assertEqual((c.recheck_windows, c.recheck_required), (7, 24))
+        for _ in range(16):
+            self.assertFalse(tick(c, 1000).changed)
+        self.assertEqual(tick(c, 1000, vr_temp_slope_c_per_min=0.294).point.frequency_mhz, 1005)
 
     def test_challenger_error_returns_to_baseline_before_voltage_probe(self):
         c = tuner()

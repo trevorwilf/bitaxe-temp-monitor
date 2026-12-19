@@ -68,7 +68,7 @@ from timing_margin import (
 from hardened_profiles import HardenedProfileRegistry, HardeningPolicy
 from safety_governor import (
     CoolingMonitor, CurrentForecast, EmergencyPause, LoadGuard, RollbackRetry, current_step_limit, measured_step,
-    projected_power_w,
+    projected_power_w, temperature_guardbands,
 )
 from live_limits import LIMIT_KEYS, LimitConflict, LiveLimits
 from notifications import send_alert
@@ -2907,6 +2907,13 @@ def _summarize_observation(samples):
     complete_current = all(v is not None and v > 0 for v in current_values)
     valid_currents = current_values if complete_current else []
 
+    # Retain the raw window and the final minute separately. A whole-degree
+    # regulator tick can steepen a three-minute fit after it has levelled off.
+    last_ts = _coerce_float(samples[-1].get("ts"))
+    tail = [s for s in samples if last_ts is not None
+            and (ts := _coerce_float(s.get("ts"))) is not None and 0 <= last_ts - ts <= 60]
+    if len(tail) < 10 or last_ts - float(tail[0]["ts"]) < 45:
+        tail = []
     avg_asic_temp = (sum(asic_vals) / len(asic_vals)) if asic_vals else avg_temp
     avg_board_temp = (sum(board_vals) / len(board_vals)) if board_vals else None
 
@@ -3138,6 +3145,10 @@ def _summarize_observation(samples):
         "sample_count": len(samples),
         "avg_power": avg_power,
         "peak_power_w": max(s.get("power", 0.0) for s in samples),
+        "peak_asic_temp_c": max(asic_vals, default=None),
+        "peak_vr_temp_c": max((s["vr_temp"] for s in samples if s.get("vr_temp") is not None), default=None),
+        "asic_tail_slope_c_per_min": _linear_slope_per_min(tail, "asic_temp"),
+        "vr_tail_slope_c_per_min": _linear_slope_per_min(tail, "vr_temp"),
         "output_current_a": statistics.mean(valid_currents) if valid_currents else None,
         "output_current_p95_a": _percentile(valid_currents, 0.95) if valid_currents else None,
         "output_current_max_a": max(valid_currents) if valid_currents else None,
@@ -3236,6 +3247,11 @@ def _build_tuning_observation(stats, requested_frequency, requested_voltage):
         error_pct=_coerce_float(stats.get("err_pct")),
         power_w=_coerce_float(stats.get("avg_power")),
         peak_power_w=_coerce_float(stats.get("peak_power_w")),
+        peak_asic_temp_c=_coerce_float(stats.get("peak_asic_temp_c")),
+        peak_vr_temp_c=_coerce_float(stats.get("peak_vr_temp_c")),
+        asic_tail_slope_c_per_min=_coerce_float(stats.get("asic_tail_slope_c_per_min")),
+        vr_tail_slope_c_per_min=_coerce_float(stats.get("vr_tail_slope_c_per_min")),
+        thermal_horizon_seconds=_coerce_float(stats.get("thermal_horizon_seconds")),
         output_current_a=_coerce_float(stats.get("output_current_a")),
         output_current_p95_a=_coerce_float(stats.get("output_current_p95_a")),
         output_current_max_a=_coerce_float(stats.get("output_current_max_a")),
@@ -4394,6 +4410,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     timing_margin = TimingMarginController(
         TimingMarginPolicy.from_config(config),
         output_current_policy=current_policy,
+        sustained_search=optimizer.sustained_search,
         min_frequency=safety_min_frequency,
         max_frequency=max_freq,
         min_voltage=safety_min_voltage,
@@ -4607,6 +4624,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         _event("setting_requested", requested, request_id=request_id)
         request_started = time.monotonic()
         exploring = hypertune_mode == "active" and source in {"active", "safety_recovery_or_legacy", "timing_margin"}
+        asic_reserve, vr_reserve = temperature_guardbands(
+            optimizer.policy, adaptive=optimizer.sustained_search,
+        ) if exploring else (0, 0)
         write_evidence = {}
         history.invalidate()
         track_crash = source == "crash_recovery" and current_policy and hypertune_mode in {"active", "commission"}
@@ -4630,8 +4650,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 source in {"timing_episode_deadline", "instantaneous_safety", "crash_recovery"}
                 or (source == "timing_margin" and frequency < current_frequency and core_voltage <= current_voltage)
             ),
-            safety_limits={"max_temp": max_temp - (optimizer.policy.temperature_guardband_c if exploring else 0),
-                           "max_vr_temp": max_vr_temp - (optimizer.policy.vr_temperature_guardband_c if exploring else 0),
+            safety_limits={"max_temp": max_temp - asic_reserve,
+                           "max_vr_temp": max_vr_temp - vr_reserve,
                            "fine_step_mhz": optimizer.policy.min_frequency_step_mhz if exploring else None,
                            "current_forecast": optimizer.current_forecast,
                            "window_peak_a": window_peak_a if exploring else None,
@@ -6920,6 +6940,12 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 max(0.0, samples_list[-1]["ts"] - samples_list[0]["ts"] + SAMPLE_INTERVAL),
             )
             stats["window_kind"] = observation_window_kind
+            # Include the settling delay after a write, even during shorter
+            # diagnostic windows that can lead to a full qualification window.
+            stats["thermal_horizon_seconds"] = settle_time + max(
+                refresh_interval, _coerce_float(config.get("refresh_interval")) or refresh_interval,
+                timing_margin.policy.qualification_window_seconds if observation_window_kind == "diagnostic" else 0,
+            )
             avg_temp = stats.get("avg_temp", temp)
             avg_vr_temp = stats.get("avg_vr_temp", vr_temp)
             avg_asic_temp = stats.get("avg_asic_temp", avg_temp)
@@ -7127,6 +7153,12 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 "peak_power_w": window_peak_w,
                 "asic_slope_c_per_min": tuning_observation.asic_temp_slope_c_per_min,
                 "vr_slope_c_per_min": tuning_observation.vr_temp_slope_c_per_min,
+                "temperature_limits": {
+                    key: preflight["effective_limits"][key] for key in (
+                        "asic_temperature_band", "vr_temperature_band",
+                        "max_asic_slope_c_per_min", "max_vr_slope_c_per_min",
+                    )
+                },
                 "yield_ratio": tuning_observation.expected_yield_ratio,
                 "domains": tuning_observation.domain_hashrates_ghs,
                 "collapsed": tuning_observation.collapsed_domain_indexes,
@@ -8097,11 +8129,13 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         current_policy=current_policy, max_temp=max_temp, max_vr_temp=max_vr_temp,
                         max_power=max_watts, max_error_pct=configured_max_error_pct,
                         bridge_samples=samples_list if cool_evidence else (),
+                        adaptive_thermal=optimizer.sustained_search and cool_evidence and preflight["eligible"],
                         forecast=optimizer.current_forecast,
                     )
                     ramp_step = optimizer.chip_step(tuning_observation.point, ramp_step)
                     settled_tick = (
-                        cool_evidence and not prior_vr_rise and ramp_step > adaptive_frequency_step
+                        not optimizer.sustained_search and cool_evidence
+                        and not prior_vr_rise and ramp_step > adaptive_frequency_step
                         and preflight["failed_gates"] == ["vr_temperature_trend"]
                         and preflight["effective_limits"]["max_vr_slope_c_per_min"] >= 0.25
                     )
