@@ -601,10 +601,26 @@ settings. A family power cap can make these columns differ.
 |---|---|
 | Frequency and voltage ceilings | Whole MHz and mV. Each edit can extend the active ceiling by up to 25 MHz and 5 mV, or restore the session's initial ceiling. The new bounds must cover the configured start, recovery and current operating points. A commissioning receipt locks these two fields. |
 | Hashrate target | Positive GH/s. Clear the field to remove the user cap. A target never guarantees a rate. |
-| Power budget and hard trip | The budget cannot exceed the hard trip or the lower of 40 W and the board's reported maximum. The hard trip can be lowered and restored up to the session's initial trip. |
+| Power budget and hard trip | The budget normally stays within 40 W and the board's reported maximum. The eligible 601 below allows up to 44 W. The budget cannot exceed the hard trip, which can be lowered and restored up to the session's initial trip. |
 | ASIC and regulator temperatures | Lower or restore either trip up to its initial value in °C. Configure the regulator trip before starting. |
 | Maximum error rate | Positive percentage up to the larger of the initial limit and the 1.25% application default. |
-| Regulator output warning and hard trip | Each is editable in amps. The warning is limited to 25 A and cannot exceed the trip. See [current protection](#regulator-output-current-protection) for firmware limits. |
+| Regulator output warning and hard trip | The warning defaults to 25 A and can be raised to 27 A on the eligible 601 below. It cannot exceed the trip. See [current protection](#regulator-output-current-protection) for firmware limits. |
+
+**Extended limits for a Gamma 601** require the BM1370, AxeOS v2.15.4,
+a 40 W `maxPower` reading and a boolean `miningPaused` status. Edit
+**Power budget**, **Current warning** and **Current trip** in any order
+and apply them together. For example, a 44 W budget, 27 A warning and
+28 A trip leave an existing 44.5 W power trip unchanged. The form
+flags values above the board reference and firmware warning. These
+overclocking settings increase the risk of shutdown and may exceed the
+capacity of the supply, connector or cooling system.
+
+For budgets above 40 W, the live editor saves the approved value in
+`gamma601_live_budget_w` on the selected miner. A restart honors it only
+when it matches that miner's configured budget and the board still
+qualifies. Older high power targets remain capped. Set the budget back
+to 40 W or less to clear the approval. The global warning stays capped
+at 25 A.
 
 An edit changes the selected miner's search limits. It does not command a
 frequency, voltage or restart. The worker first applies its existing guards
@@ -816,8 +832,9 @@ current evidence for the window.
 For [AxeOS v2.15.4](https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/power/TPS546.c#L30-L45)
 and [v2.15.3](https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.3/main/power/TPS546.c#L30-L45),
 the Gamma 601 firmware defaults are 25 A warning and 30 A fault. Live edits
-allow 1–25 A for warning and 1–30 A for the hard trip. Other recognized
-2.x versions retain the 27 A software ceiling. The firmware can
+allow a 1–30 A hard trip on those two versions. Warning settings range
+from 1–25 A, extended to 27 A on the qualifying v2.15.4 board above.
+Other recognized 2.x versions retain the 27 A software trip ceiling. The firmware can
 [load stored overrides](https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/power/vcore.c#L46-L85).
 The status API reports measured current without confirming the active
 hardware thresholds. This controller never writes those registers.
@@ -893,8 +910,9 @@ search when both ASIC and regulator stay at least 5 °C cooler at the same
 settings for at least three eligible windows. Maximum soak, recovery limits,
 operator caps and normal challenger confirmation still apply.
 
-On a Gamma 601, exploration uses the lowest configured power ceiling, firmware
-`maxPower` when present and the 40 W board reference. A measured current model
+On a Gamma 601, exploration normally respects the configured power ceiling,
+firmware `maxPower` and the 40 W board reference. An explicit per-miner
+live edit can extend the budget as described above. A measured current model
 uses positive trends, recent qualified windows and at least 0.25 A of reserve
 to reduce or reject a probe.
 It cannot increase a limit. The independent hard watts setting still governs

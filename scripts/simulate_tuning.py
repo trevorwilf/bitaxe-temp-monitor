@@ -170,7 +170,7 @@ class VirtualMiner:
                     f - self.f > 5 or v - self.v > 5 or (v != self.v and f != self.f)):
                 self.events["oversized_steps"] += 1
             if (self.amps >= self.args.warning_a or self.asic >= 65 or self.vr >= 89
-                    or self.info.get("current") is None or self.power >= min(40, self.args.trip_w)
+                    or self.info.get("current") is None or self.power >= min(self.args.budget_w, self.args.trip_w)
                     or self.pool_down or self.paused
                     or self.info["voltage"] < self.args.input_floor_mv):
                 self.events["increases_during_pressure"] += 1
@@ -265,6 +265,8 @@ class VirtualMiner:
         result = {
             "hours": self.elapsed / HOUR, "scenario": self.args.scenario, "seed": self.args.seed,
             "firmware": self.args.firmware, "paused": self.paused,
+            "budget_w": self.args.budget_w, "trip_w": self.args.trip_w,
+            "warning_a": self.args.warning_a, "trip_a": self.args.trip_a,
             "input_floor_mv": self.args.input_floor_mv,
             "verify_seconds": self.args.verify_seconds,
             "bridge_mhz": self.args.bridge, "wall_ghs": round(self.cumulative_gh/self.elapsed, 2),
@@ -297,9 +299,14 @@ def main():
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--decisions", action="store_true", help="Print optimizer decisions to stderr")
     parser.add_argument("--trip-w", type=float, default=45, help="Simulated hard power limit in watts (40 to 45)")
+    parser.add_argument("--budget-w", type=float, default=40, help="Simulate a saved per-miner power budget")
     args = parser.parse_args()
     if not 40 <= args.trip_w <= 45:
         parser.error("--trip-w must be between 40 and 45 W")
+    if not 0 < args.budget_w <= min(44, args.trip_w):
+        parser.error("--budget-w must be positive and cannot exceed 44 W or --trip-w")
+    if args.budget_w > 40 and args.firmware != "v2.15.4":
+        parser.error("Extended power budgets require v2.15.4")
     if not (args.controller_dir / "autotune.py").is_file():
         parser.error("Controller directory must contain autotune.py")
     sys.path.insert(0, str(args.controller_dir.resolve()))
@@ -324,8 +331,9 @@ def main():
             overrides["hypertune_bridge_frequency_step_mhz"] = args.bridge
         args.bridge = overrides["hypertune_bridge_frequency_step_mhz"]
         args.staged = overrides.get("hypertune_sustained_search_enabled", False)
-        current_policy = autotune.resolve_output_current_policy(
-            dict(version=args.firmware, boardVersion="601", ASICModel="BM1370"), overrides)
+        board = dict(version=args.firmware, boardVersion="601", ASICModel="BM1370",
+                     maxPower=40, miningPaused=False)
+        current_policy = autotune.resolve_output_current_policy(board, overrides)
         args.warning_a, args.trip_a = current_policy.warning_a, current_policy.hard_limit_a
         cfg = config.get_default_config()
         args.input_floor_mv = overrides.get("recovery_min_input_voltage_mv", cfg["recovery_min_input_voltage_mv"])
@@ -335,9 +343,13 @@ def main():
             parser.error("The sag scenario requires a policy with recovery_min_input_voltage_mv set to 5000")
         miner = config._new_miner("Gamma", HOST, "Simulated Gamma", MAC)
         miner.update(enabled=True, mode="active", min_freq=1000, max_freq=1200, min_volt=1175, max_volt=1340,
-                     start_freq=1000, start_volt=1175, max_watts=40, hard_max_watts=args.trip_w, max_temp=65,
+                     start_freq=1000, start_volt=1175, max_watts=args.budget_w, hard_max_watts=args.trip_w, max_temp=65,
                      max_vr_temp=89, max_error_pct=1, target_hashrate=2400,
                      policy_overrides=overrides)
+        if args.budget_w > 40:
+            miner["gamma601_live_budget_w"] = args.budget_w
+            if autotune._exploration_budget(board, args.budget_w, miner) != args.budget_w:
+                parser.error("Controller did not accept the simulated power budget")
         cfg.update(miners=[miner], logs_dir=directory, frequency_step=5, voltage_step=5,
                    hypertune_require_commission_for_active=False, hypertune_cooling_profile="external-120mm",
                    recovery_startup_soak_seconds=120, hypertune_structured_logging_enabled=False,
@@ -356,7 +368,7 @@ def main():
             model.stop.clear()
             autotune.monitor_and_adjust(
                 HOST, "Gamma", 5, model.log, 1000, 1200, 1175, 1340,
-                65, 40, 1000, 1175, 89, MAC, "Simulated Gamma", model.stop, hard_max_watts=args.trip_w)
+                65, args.budget_w, 1000, 1175, 89, MAC, "Simulated Gamma", model.stop, hard_max_watts=args.trip_w)
             if model.faults or not model.stop.is_set():
                 raise RuntimeError(f"Simulation stopped at {model.elapsed}s: {model.faults or list(model.logs)}")
         if args.trace:

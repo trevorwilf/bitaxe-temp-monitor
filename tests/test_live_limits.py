@@ -249,6 +249,102 @@ class LiveLimitsTests(ConfigIsolationMixin, unittest.TestCase):
         self.exercise(16, poll)
         self.assertEqual(config.load_config()["miners"][0]["target_hashrate"], "")
 
+    def test_extended_limits_apply_atomically_then_revert_on_the_same_worker(self):
+        self.info.update(maxPower=40)
+        changes = {"max_watts": 44, WARNING: 27, TRIP: 28}
+        def poll(remaining):
+            if remaining == 15:
+                limits = self.live()["live_limits"]
+                self.assertEqual(limits["active"]["max_watts"], 40)
+                self.assertEqual(limits["active"][WARNING], 25)
+                self.assertEqual(limits["bounds"]["max_watts"]["max"], 44)
+                self.assertEqual(limits["bounds"][WARNING]["max"], 27)
+                for invalid in ({"max_watts": 44.01}, {WARNING: 27.01}, {WARNING: 27, TRIP: 26}):
+                    result = self.client.patch(self.path, json=dict(revision=limits["revision"], changes=invalid))
+                    self.assertEqual(result.status_code, 400)
+                self.assertEqual(self.queue(changes)["pending"], changes)
+            if remaining == 12:
+                live = self.live()["live_limits"]
+                self.assertEqual(live["state"], "applied", live)
+                for k, value in changes.items():
+                    self.assertEqual(live["active"][k], value)
+                    self.assertEqual(live["saved"][k], value)
+                cfg = config.load_config(strict=True)
+                row = cfg["miners"][0]
+                self.assertEqual(cfg[WARNING], 25)
+                self.assertEqual(cfg[TRIP], 27)
+                self.assertEqual(cfg["miners"][1], self.other)
+                self.assertEqual(autotune._exploration_budget(self.info, 44, row), 44)
+                self.assertEqual(autotune._exploration_budget(self.info, 44, self.other), 40)
+                self.assertEqual(autotune._active_hypertune_controllers[self.device].max_power, 44)
+                self.info.update(current=26500)
+            if remaining == 10:
+                tracker = autotune._active_recovery_trackers[self.device]
+                self.assertFalse(tracker.current_assessment.pressure)
+                self.assertEqual(tracker.output_current_policy.warning_a, 27)
+                self.assertEqual(tracker.output_current_policy.hard_limit_a, 28)
+                self.info.update(current=18500)
+            if remaining == 6:
+                self.queue({"max_watts": 40, WARNING: 25, TRIP: 27})
+            if remaining == 1:
+                live = self.live()["live_limits"]
+                self.assertEqual(live["state"], "applied", live)
+                self.assertEqual(live["active"]["max_watts"], 40)
+                self.assertEqual(live["active"][WARNING], 25)
+                self.assertEqual(live["active"][TRIP], 27)
+                self.assertNotIn("gamma601_live_budget_w", config.load_config()["miners"][0])
+        self.exercise(24, poll)
+        self.assertEqual(self.worker.writes, [(800, 1175)])
+
+    def test_extended_warning_and_trip_are_enforced_at_threshold(self):
+        self.info.update(maxPower=40)
+        self.worker.cfg["recovery_safe_start_enabled"] = False
+        config.save_config(self.worker.cfg)
+        def poll(remaining):
+            if remaining == 19:
+                self.queue({WARNING: 27, TRIP: 28, "max_watts": 44})
+            if remaining == 15:
+                self.info.update(current=27000)
+            if remaining == 14:
+                tracker = autotune._active_recovery_trackers[self.device]
+                self.assertTrue(tracker.current_assessment.pressure)
+                self.assertFalse(tracker.current_assessment.hard_fault)
+                self.info.update(current=28000)
+        self.exercise(25, poll)
+        self.assertEqual(self.worker.writes, [(1050, 1250), (800, 1175)], self.worker.messages[-5:])
+        self.assertEqual(len(self.worker.pauses), 1)
+
+    def test_legacy_power_targets_cannot_opt_into_extended_limits(self):
+        self.info.update(maxPower=40)
+        row = dict(self.row, max_watts=44)
+        self.assertEqual(autotune._exploration_budget(self.info, 44, row), 40)
+        row["gamma601_live_budget_w"] = 44
+        self.assertEqual(autotune._exploration_budget(self.info, 44, row), 44)
+        for delta in (dict(mode="commission"), dict(max_watts=45), dict(gamma601_live_budget_w=43)):
+            self.assertEqual(autotune._exploration_budget(self.info, 44, {**row, **delta}), 40)
+        for delta in (dict(version="2.15.3"), dict(version="2.15.4-beta"), dict(miningPaused=None),
+                      dict(maxPower=None), dict(maxPower=37), dict(maxPower=50)):
+            fresh = {**self.info, **delta}
+            policy = autotune.resolve_output_current_policy(fresh, {WARNING: 27, TRIP: 28})
+            self.assertEqual(policy.warning_a, 25)
+            self.assertLessEqual(autotune._exploration_budget(fresh, 44, row), 40)
+
+    def test_extended_limits_require_fresh_supported_board_before_increasing_load(self):
+        self.info.update(maxPower=40, current=25500, power=37)
+        policy = autotune.resolve_output_current_policy(self.info, {WARNING: 27, TRIP: 28})
+        limits = {"power_budget_w": 44, "hard_max_watts": 44.5}
+        deny = autotune._upward_write_denial
+        self.assertIsNone(deny(self.info, 1175, 805, policy, limits))
+        for delta in (dict(maxPower=35), dict(maxPower=None), dict(miningPaused=None),
+                      dict(version="v2.15.3"), dict(boardVersion="602"), dict(ASICModel="BM1366")):
+            fresh = {**self.info, **delta}
+            with self.subTest(delta=delta):
+                self.assertIsNotNone(deny(fresh, 1175, 805, policy, limits))
+                self.assertIsNone(deny(fresh, 1150, 525, policy, limits))
+        for delta in (dict(current=27000), dict(current=28000), dict(power=44.5),
+                      dict(power=43.5), dict(powerFault="IOUT overcurrent")):
+            self.assertIsNotNone(deny({**self.info, **delta}, 1175, 805, policy, limits))
+
     def test_pending_raise_cannot_mask_the_existing_trip(self):
         self.worker.cfg["recovery_safe_start_enabled"] = False
         config.save_config(self.worker.cfg)

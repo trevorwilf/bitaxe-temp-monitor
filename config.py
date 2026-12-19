@@ -10,7 +10,7 @@ import errno
 import tempfile
 import math
 
-from capabilities import DEFAULT_CURRENT_TRIP_A, GAMMA_FAULT_A, GAMMA_WARNING_A
+from capabilities import DEFAULT_CURRENT_TRIP_A, GAMMA_EXTENDED_WARNING_A, GAMMA_FAULT_A, GAMMA_WARNING_A
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.environ.get("BITAXE_CONFIG_FILE", os.path.join(BASE_DIR, "config.json"))
@@ -1327,7 +1327,7 @@ PER_DEVICE_POLICY_KEYS = frozenset(
 )
 
 
-def validate_global_settings(settings):
+def validate_global_settings(settings, *, per_device=False):
     """Validate a partial set of writable global settings."""
     if not isinstance(settings, dict):
         raise ValueError("Settings payload must be a JSON object.")
@@ -1375,6 +1375,8 @@ def validate_global_settings(settings):
     for key, (minimum, maximum) in _FLOAT_SETTINGS.items():
         if key not in settings:
             continue
+        if per_device and key == "regulator_current_warning_a":
+            maximum = GAMMA_EXTENDED_WARNING_A
         value = settings[key]
         if key in {"weather_latitude", "weather_longitude"} and value in (None, ""):
             continue
@@ -1551,7 +1553,7 @@ def validate_device_policy_overrides(overrides) -> dict:
             "Unsupported per-device policy override(s): "
             + ", ".join(sorted(unknown))
         )
-    return validate_global_settings(overrides)
+    return validate_global_settings(overrides, per_device=True)
 
 
 def effective_config_for_miner(global_config: dict, miner: dict) -> dict:
@@ -1560,6 +1562,14 @@ def effective_config_for_miner(global_config: dict, miner: dict) -> dict:
     overrides = validate_device_policy_overrides(
         (miner or {}).get("policy_overrides", {})
     )
+    # A manually edited global setting must not opt the entire fleet into
+    # operation above the regulator's default warning.
+    warning_key = "regulator_current_warning_a"
+    if warning_key not in overrides and warning_key in effective:
+        try:
+            validate_global_settings({warning_key: effective[warning_key]})
+        except (ValueError, OverflowError):
+            effective[warning_key] = GAMMA_WARNING_A
     effective.update(overrides)
     effective["hypertune_mode"] = validate_device_mode(
         (miner or {}).get(

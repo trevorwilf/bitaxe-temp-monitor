@@ -141,12 +141,13 @@ recovery confirmations took about 148 s each. Leave boot, recovery verification
 and commissioning timers unchanged. Watch for false readback failures on the
 new firmware and use the original 30-second setting timeout if necessary.
 
-Leave the 65 °C ASIC and 89 °C VR ceilings and 25 A warning / 27 A software
+For initial qualification, leave the 65 °C ASIC and 89 °C VR ceilings and 25 A warning / 27 A software
 trip in place. The observed configuration had a 47 W exploration setting
 and a 45 W hard limit. Set exploration to at most 40 W when editing the
 configuration. Use lower power limits as required by the actual supply,
-connector and cooling. The controller already uses the lower available
-power reference for exploration. AxeOS
+connector and cooling. The controller uses the lower available power
+reference unless the operator explicitly selects an extended budget for
+an eligible 601 in [Live tuning limits](README.md). AxeOS
 [reports TPS546 output current in milliamps](https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/power/power.c)
 and estimates board power. Keep the regulator's
 [own protections](https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/power/TPS546.c)

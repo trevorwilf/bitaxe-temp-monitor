@@ -33,6 +33,15 @@ class HostValidationTests(unittest.TestCase):
         upper = {"regulator_current_warning_a": 25, "regulator_current_hard_limit_a": 30}
         self.assertEqual(config.validate_global_settings(upper), upper)
         self.assertEqual(config.validate_device_policy_overrides(upper), upper)
+        extended = {"regulator_current_warning_a": 27, "regulator_current_hard_limit_a": 28}
+        self.assertEqual(config.validate_device_policy_overrides(extended), extended)
+        with self.assertRaises(ValueError):
+            config.validate_global_settings(extended)
+        with self.assertRaises(ValueError):
+            config.validate_device_policy_overrides({"regulator_current_warning_a": 27.01})
+        self.assertEqual(config.effective_config_for_miner(extended, {})["regulator_current_warning_a"], 25)
+        local = config.effective_config_for_miner({}, {"policy_overrides": extended})
+        self.assertEqual(local["regulator_current_warning_a"], 27)
         for updates in (
             {"regulator_current_warning_a": 25.1},
             {"regulator_current_hard_limit_a": 30.1},

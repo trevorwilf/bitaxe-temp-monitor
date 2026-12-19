@@ -5,7 +5,10 @@ import threading
 import time
 import uuid
 
-from capabilities import GAMMA_WARNING_A, current_trip_ceiling, resolve_output_current_policy
+from capabilities import (
+    GAMMA_EXTENDED_W, GAMMA_REFERENCE_W, current_trip_ceiling, current_warning_ceiling,
+    resolve_output_current_policy, supports_extended_limits,
+)
 from config import (
     DEFAULT_MAX_ERROR_PCT, canonical_device_id, effective_config_for_miner, mutate_config,
     normalize_miner_host, validate_miners,
@@ -69,7 +72,7 @@ class LiveLimits:
             "max_temp": self.active["max_temp"], "max_vr_temp": self.active["max_vr_temp"],
             "max_watts": power_ceiling, "hard_max_watts": self.active["hard_max_watts"],
             "max_error_pct": max(DEFAULT_MAX_ERROR_PCT, self.active["max_error_pct"]),
-            WARNING: GAMMA_WARNING_A, TRIP: current_trip_ceiling(info),
+            WARNING: current_warning_ceiling(info), TRIP: current_trip_ceiling(info),
         }
         self._locked = {}
         if receipt_required:
@@ -189,6 +192,16 @@ class LiveLimits:
         if "max_watts" in changes and row.get("hard_max_watts") in (None, ""):
             # A legacy implicit trip must not move when just the budget changes.
             row["hard_max_watts"] = proposed["hard_max_watts"]
+        if proposed["max_watts"] > GAMMA_REFERENCE_W and (
+            not supports_extended_limits(info) or proposed["max_watts"] > GAMMA_EXTENDED_W
+        ):
+            raise LimitConflict("The current board or firmware does not support this power budget.")
+        if "max_watts" in changes:
+            # Never upgrade a legacy high power target implicitly at the next startup.
+            if proposed["max_watts"] > GAMMA_REFERENCE_W:
+                row["gamma601_live_budget_w"] = proposed["max_watts"]
+            else:
+                row.pop("gamma601_live_budget_w", None)
         validated = validate_miners([row])[0]
         config = effective_config_for_miner(data, row)
         policy = resolve_output_current_policy(info, config)

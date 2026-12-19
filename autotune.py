@@ -32,6 +32,10 @@ from config import (
     DEFAULT_MAX_ERROR_PCT,
 )
 from capabilities import (
+    GAMMA_EXTENDED_W,
+    GAMMA_REFERENCE_W,
+    GAMMA_WARNING_A,
+    supports_extended_limits,
     assess_capability,
     capability_context,
     resolve_output_current_policy,
@@ -1890,11 +1894,16 @@ def get_asic_info(bitaxe_ip):
     except (requests.exceptions.RequestException, ValueError) as e:
         return f"Error fetching ASIC info from {bitaxe_ip}: {e}"
 
-def _exploration_budget(info, configured):
-    """Use the Gamma family reference as an additional exploratory ceiling."""
+def _exploration_budget(info, configured, miner=None):
+    """Honor higher budgets only when explicitly saved for this miner via live limits."""
     reported = _coerce_float(info.get("maxPower")) if isinstance(info, dict) else None
     if resolve_output_current_policy(info):
-        reference = min(reported, 40.0) if reported and reported > 0 else 40.0
+        reference = min(reported, GAMMA_REFERENCE_W) if reported and reported > 0 else GAMMA_REFERENCE_W
+        if (miner and miner.get("mode") == "active" and supports_extended_limits(info)
+                and configured and GAMMA_REFERENCE_W < float(configured) <= GAMMA_EXTENDED_W
+                and miner.get("gamma601_live_budget_w") == float(configured)
+                and _coerce_float(miner.get("max_watts")) == float(configured)):
+            reference = GAMMA_EXTENDED_W
         return min(reference, float(configured)) if configured else reference
     return configured
 
@@ -1931,6 +1940,10 @@ def _upward_write_denial(info, core_voltage, frequency, current_policy=None, saf
             return "fresh input voltage is invalid or below the safety floor"
     policy = current_policy or resolve_output_current_policy(info)
     if policy is not None:
+        if (policy.warning_a > GAMMA_WARNING_A
+                or (_coerce_float(limits.get("power_budget_w")) or 0) > GAMMA_REFERENCE_W
+                or limits.get("extended_budget")) and not supports_extended_limits(info):
+            return "fresh board telemetry no longer supports the extended limits"
         if pool_disconnected(info):
             return "pool is disconnected"
         if not verify_load and not _setting_matches(info, live_frequency, live_voltage, measured=True):
@@ -3611,7 +3624,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     )
     recovery_policy = RecoveryPolicy.from_config(config)
     current_policy = resolve_output_current_policy(startup_system_info, config)
-    family_budget = _exploration_budget(startup_system_info, max_watts)
+    family_budget = _exploration_budget(startup_system_info, max_watts, configured_miner)
     if family_budget < max_watts:
         log_callback(f"{bitaxe_ip} -> Gamma exploration budget limited to {family_budget:g}W "
                      f"by the family reference. Hard trip remains {hard_max_watts:g}W.", "info")
@@ -4487,7 +4500,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         live_limits = LiveLimits(
             device_id=device_id, host=bitaxe_ip, info=startup_system_info, miner=configured_miner,
             config=config, limits=limits, bounds=configured_bounds, stop_event=stop_event,
-            power_ceiling=_exploration_budget(startup_system_info, None),
+            power_ceiling=(GAMMA_EXTENDED_W if supports_extended_limits(startup_system_info)
+                           else _exploration_budget(startup_system_info, None)),
             receipt_required=active_commission_authorization_required,
         )
     history_context = {
@@ -4657,6 +4671,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                            "window_peak_a": window_peak_a if exploring else None,
                            "current_slope": window_slope_a if exploring else None,
                            "power_budget_w": max_watts if optimizer.sustained_search else None,
+                           "extended_budget": max_watts > GAMMA_REFERENCE_W,
                            "staged_step": exploring and optimizer.sustained_search and current_frequency >= min_freq,
                            "window_peak_w": window_peak_w if exploring else None,
                            "power_slope": window_slope_w if exploring else None,
@@ -9724,7 +9739,7 @@ def _apply_best_settings_for_all(log_callback=None):
             min_volt=m.get("min_volt"),
             max_volt=m.get("max_volt"),
             max_temp=m.get("max_temp"),
-            max_watts=_exploration_budget(live_info, exploration_power_limit(m)),
+            max_watts=_exploration_budget(live_info, exploration_power_limit(m), m),
             max_vr_temp=m.get("max_vr_temp"),
             max_error_pct=m.get("max_error_pct", DEFAULT_MAX_ERROR_PCT),
             efficiency_hashrate_tolerance_pct=device_cfg.get(
@@ -9817,8 +9832,8 @@ def _apply_best_settings_for_all(log_callback=None):
         safety_limits = {
             "max_temp": m.get("max_temp"),
             "max_vr_temp": m.get("max_vr_temp"),
-            "hard_max_watts": _exploration_budget(live_info, exploration_power_limit(m)),
-            "power_budget_w": (_exploration_budget(live_info, exploration_power_limit(m))
+            "hard_max_watts": _exploration_budget(live_info, exploration_power_limit(m), m),
+            "power_budget_w": (_exploration_budget(live_info, exploration_power_limit(m), m)
                                if device_cfg.get("hypertune_sustained_search_enabled") else None),
             "staged_step": device_cfg.get("hypertune_sustained_search_enabled", False),
             "min_input_voltage_mv": recovery_tracker.policy.min_input_voltage_mv,

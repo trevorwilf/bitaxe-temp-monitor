@@ -29,13 +29,13 @@ ACTIVE = dict(max_freq=1200, max_volt=1340, target_hashrate=2400, max_error_pct=
               max_watts=40, hard_max_watts=44.5, max_temp=65, max_vr_temp=89,
               regulator_current_warning_a=25, regulator_current_hard_limit_a=27)
 MAXIMA = dict(ACTIVE, max_freq=1225, max_volt=1345, target_hashrate=None, max_error_pct=1.25,
-              regulator_current_hard_limit_a=30)
+              max_watts=44, regulator_current_warning_a=27, regulator_current_hard_limit_a=30)
 LIMITS = dict(state="ready", active=ACTIVE, saved=ACTIVE, revision="v1", pending={}, message="",
               bounds={k: {"min": 1 if k in {TRIP, WARNING} else None, "max": v} for k, v in MAXIMA.items()})
 STATE = dict(
     device_id=DEVICE, live_limits=LIMITS, mode="active", current_point=PAIR, champion=PAIR, phase="maximum_soak", role="champion",
     adjustment="Holding the qualified point through its 24-hour soak.",
-    limits=dict(current_a=25, hard_current_a=27, asic_c=65, vr_c=89, power_w=40, hard_power_w=42,
+    limits=dict(current_a=25, hard_current_a=27, asic_c=65, vr_c=89, power_w=40, hard_power_w=44.5,
                 input_mv=4750, error_pct=1),
     telemetry=dict(at=NOW, asic_c=44.1, vr_c=49, watts=33, amps=24.14, ghs=2015,
                    actual_frequency_mhz=1000, actual_voltage_mv=1178, input_mv=5190,
@@ -223,6 +223,27 @@ def main():
         rejected = dict(LIMITS, revision="v3", state="rejected", message="Reading too high.")
         page.evaluate(render, [MINER, dict(STATE, live_limits=rejected)])
         assert trip.input_value() == "27" and "Reading too high." in panel.inner_text()
+        budget = panel.locator("#pf-field-max_watts")
+        caution = panel.locator("#pf-reference-warning")
+        assert caution.is_hidden()
+        budget.fill("44.1")
+        apply.click()
+        assert len(edits) == 1 and not budget.evaluate("el => el.validity.valid")
+        budget.fill("44")
+        warning.fill("27.1")
+        apply.click()
+        assert len(edits) == 1 and not warning.evaluate("el => el.validity.valid")
+        warning.fill("27")
+        trip.fill("28")
+        assert "40 W" in caution.inner_text() and "25 A" in caution.inner_text()
+        assert "Apply 3 changes" in apply.text_content()
+        if args.screenshots:
+            panel.locator("#pf-limits").screenshot(path=args.screenshots / f"extended-{args.browser}.png")
+        apply.click()
+        panel.get_by_text("Waiting for fresh readings.").wait_for()
+        assert edits[1] == dict(revision="v3", changes={"max_watts": 44, WARNING: 27, TRIP: 28})
+        page.evaluate(render, [MINER, dict(STATE, live_limits=dict(LIMITS, revision="v4"))])
+        assert caution.is_hidden()
         trip.fill("26")
         page.evaluate(render, [MINER, dict(STATE, device_id="mac:020000000002")])
         assert panel.locator("#pf-limits").is_hidden() and trip.count() == 0
@@ -272,7 +293,7 @@ def main():
         panel.locator("#pf-chip-summary").get_by_text("1.780 TH/s", exact=False).wait_for()
         assert "1000 MHz" not in panel.locator("#pf-chip-table").inner_text()
         panel.locator("#pf-miner").select_option(DEVICE)
-        assert trip.input_value() == "27" and len(edits) == 1
+        assert trip.input_value() == "27" and len(edits) == 2
         panel.get_by_role("button", name="Settings for Second Gamma").click()
         modal = page.locator("#autotuner-settings-modal")
         modal.wait_for()

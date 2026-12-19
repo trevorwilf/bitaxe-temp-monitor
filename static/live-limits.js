@@ -84,6 +84,13 @@
         if (values.max_watts > values.hard_max_watts) {
             fields.max_watts.setCustomValidity('Budget must be at or below the power trip.');
         }
+        const over = [];
+        if (values.max_watts > 40) over.push('the 40 W Gamma power reference');
+        if (values[warning] > 25) over.push('the 25 A default firmware warning');
+        const caution = el('reference-warning');
+        caution.hidden = !over.length;
+        caution.textContent = over.length ?
+            'These limits exceed ' + over.join(' and ') + '. The tuner can increase load beyond those values. Firmware protections stay unchanged.' : '';
         el('trip-warning').hidden = !(values[trip] > 27);
         const count = Object.keys(changes).length;
         apply.disabled = frozen || !count || Boolean(blocked);

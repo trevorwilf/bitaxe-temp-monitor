@@ -102,9 +102,10 @@
         <details id="pf-limits" hidden>
             <summary>Live tuning limits <span id="pf-limit-badge"></span></summary>
             <form id="pf-limit-form" autocomplete="off">
-                <p id="pf-limit-note">Changes apply to the selected miner after a fresh safety check. The tuner keeps its clock and voltage and collects a new measurement window.</p>
+                <p id="pf-limit-note">Edit related limits together in any order. After a fresh safety check, the tuner applies them to this miner and starts a new measurement at the current clock and voltage.</p>
                 <div id="pf-limit-groups"></div>
                 <p class="pf-note" id="pf-amp-note">Current is the regulator output. At the warning, the tuner stops increasing load. At the hard trip, it starts recovery. These controls leave AxeOS protection settings unchanged.</p>
+                <p id="pf-reference-warning" role="status" hidden></p>
                 <p id="pf-trip-warning" hidden>30 A is the firmware’s default fault threshold. The hardware may trip before the next five-second poll. The tuner defaults to 27 A.</p>
                 <div class="pf-limit-actions">
                     <button type="submit" id="pf-apply" disabled>Apply limits</button>

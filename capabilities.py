@@ -30,6 +30,26 @@ KNOWN_MODES = frozenset({"observe", "commission", "active"})
 GAMMA_WARNING_A = 25.0
 GAMMA_FAULT_A = 30.0
 DEFAULT_CURRENT_TRIP_A = 27.0
+# Explicit, per-miner software limits. These do not program the TPS546.
+GAMMA_REFERENCE_W = 40.0
+GAMMA_EXTENDED_W = 44.0
+GAMMA_EXTENDED_WARNING_A = 27.0
+
+
+def supports_extended_limits(info: dict) -> bool:
+    """Limit the higher settings to a verified single-chip 601 on this build."""
+    version = str(info.get("version") or info.get("axeOSVersion") or "").lower().removeprefix("v")
+    return (
+        version == "2.15.4"
+        and _normalized_asic(info.get("ASICModel") or info.get("asicModel")) == "BM1370"
+        and _normalized_board(info.get("boardVersion") or info.get("board")) == "601"
+        and isinstance(info.get("miningPaused"), bool)
+        and info.get("maxPower") == GAMMA_REFERENCE_W
+    )
+
+
+def current_warning_ceiling(info: dict) -> float:
+    return GAMMA_EXTENDED_WARNING_A if supports_extended_limits(info) else GAMMA_WARNING_A
 
 
 def current_trip_ceiling(info: dict) -> float:
@@ -67,10 +87,10 @@ class OutputCurrentPolicy:
             and not isinstance(self.hard_limit_a, bool)
             and math.isfinite(self.warning_a)
             and math.isfinite(self.hard_limit_a)
-            and 0 < self.warning_a <= GAMMA_WARNING_A
+            and 0 < self.warning_a <= GAMMA_EXTENDED_WARNING_A
             and self.warning_a <= self.hard_limit_a <= GAMMA_FAULT_A
         ):
-            raise ValueError("current limits must be positive, warning <= hard, and <=25/30 A")
+            raise ValueError("current limits must be positive, warning <= hard, and <=27/30 A")
         if self.telemetry_field != "current" or self.scale_to_amps != 0.001:
             raise ValueError("verified Gamma 601 telemetry is current in output milliamps")
 
@@ -123,7 +143,7 @@ def resolve_output_current_policy(
         return numeric if 0 < numeric <= maximum else default
 
     hard = limit("regulator_current_hard_limit_a", DEFAULT_CURRENT_TRIP_A, current_trip_ceiling(info))
-    warning = min(hard, limit("regulator_current_warning_a", GAMMA_WARNING_A, GAMMA_WARNING_A))
+    warning = min(hard, limit("regulator_current_warning_a", GAMMA_WARNING_A, current_warning_ceiling(info)))
     return OutputCurrentPolicy(warning_a=warning, hard_limit_a=hard)
 
 
