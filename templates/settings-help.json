@@ -113,7 +113,7 @@
         "key": "hypertune_sustained_search_enabled",
         "title": "601 sustained search",
         "tip": "Uses staged clock comparisons to find this 601’s best sustained hashrate. Inherit follows the global policy.",
-        "detail": "The worker checks board identity and telemetry. Use a 5 MHz fine step and a voltage step of 5 mV or less. Independent results matter even on two 601s with the same cooling.",
+        "detail": "The worker checks board identity and telemetry. Use a 5 MHz fine step and a voltage step of 5 mV or less. Three consistent small gains can earn one more comparison. On a retry, a voltage minimum verified on this miner can open a wider comparison. The worker checks voltage at the lower clock first, then verifies every 5 MHz step. Each 601 keeps its own results.",
         "values": "Inherit, On or Off"
       },
       {

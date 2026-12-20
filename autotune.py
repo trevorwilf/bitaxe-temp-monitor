@@ -7952,6 +7952,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 retreat_frequency=retreat_frequency,
             )
             optimizer.learned_voltage_floors = tuple(timing_margin.learned_floor_entries()) if timing_policy_active else ()
+            optimizer.verified_voltage_floors = (
+                tuple(timing_margin.learned_floor_entries(verified_only=True))
+                if timing_policy_active and optimizer.sustained_search else ()
+            )
             if observation_window_kind != "qualification" and not timing_decision.handled:
                 timing_decision = TimingMarginDecision(
                     handled=True, action="hold", point=None,

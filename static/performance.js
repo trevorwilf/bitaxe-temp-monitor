@@ -172,11 +172,17 @@
             }
             if (search.retest_mhz != null) {
                 row(control, 'Retest after baseline check', number(search.retest_mhz, 0, ' MHz'));
+            } else if (search.voltage_target_mhz != null) {
+                row(control, 'Checking voltage for', number(search.voltage_target_mhz, 0, ' MHz'));
+                row(control, 'Voltage confirmations', (state.pending_wins || 0) + ' / ' + state.pending_required_wins);
             } else if (search.target_mhz != null) {
                 row(control, search.verifying_promotion ? 'Verifying winner' : 'Comparison target',
                     number(search.target_mhz, 0, ' MHz'));
                 if (!search.verifying_promotion) {
                     row(control, 'Confirmed gains', (state.pending_wins || 0) + ' / ' + state.pending_required_wins);
+                    if (search.consistent_gains >= 3 && state.pending_wins === 1) {
+                        add(control, 'p', 'Three small gains earned another comparison. The next gain must exceed the measured noise.');
+                    }
                 }
             } else if (state.phase === 'hold' && state.role === 'champion') {
                 row(control, 'Stable windows for recheck', search.recheck_windows + ' / ' + search.required_windows);

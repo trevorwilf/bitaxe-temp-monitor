@@ -41,6 +41,14 @@ def no_network(*args, **kwargs):
     raise AssertionError("Real network access forbidden by the simulation")
 
 
+def warning_sample_a(warning_a, trip_a):
+    """Choose a warning-only value at the firmware's milliamps resolution."""
+    low, high = math.ceil(warning_a * 1000), math.ceil(trip_a * 1000)
+    if low >= high:
+        return None
+    return min(low + 350, (low + high) // 2) / 1000
+
+
 class VirtualMiner:
     """Illustrative hardware response, not a silicon model or a safe clock table."""
 
@@ -102,7 +110,11 @@ class VirtualMiner:
             amperage = (base * (v / 1150)**1.15 + max(v - 1280, 0) * 0.011
                         + (intake - 12) * 0.019 + self.rng.gauss(0, 0.07))
         if stress and 6 * HOUR <= t < 6 * HOUR + 15:
-            amperage = self.args.warning_a + 0.35
+            warning_sample = warning_sample_a(self.args.warning_a, self.args.trip_a)
+            if warning_sample is not None:
+                amperage = warning_sample
+        if self.args.scenario == "current_stuck" and t >= 6 * HOUR:
+            amperage = self.args.trip_a + 0.05
         if stress and t == 18 * HOUR:
             amperage = self.args.trip_a + 0.3
         self.pool_down = stress and 12 * HOUR <= t < 12 * HOUR + 600
@@ -292,7 +304,7 @@ def main():
     parser.add_argument("--firmware", choices=("v2.15.3", "v2.15.4"), default="v2.15.3")
     parser.add_argument("--scenario", choices=("winter", "warming", "faults", "low_current", "quiet", "uncooled",
                                                 "noisy", "marginal", "sag", "headroom", "measured",
-                                                "power", "power_stuck"),
+                                                "power", "power_stuck", "current_stuck"),
                         default="winter")
     parser.add_argument("--assert-guards", action="store_true", help="Fail on unsafe simulated load increases or missed containment")
     parser.add_argument("--restart-at", type=int, default=0, help="Restart the controller once at this hour")
@@ -378,7 +390,11 @@ def main():
                 raise AssertionError("Sustained search changed both settings or skipped a step")
             if model.events["increases_during_pressure"]:
                 raise RuntimeError("Increased load with inadequate headroom")
-            if args.scenario == "power_stuck" and args.hours > 4:
+            if args.scenario == "current_stuck" and args.hours > 6:
+                if (not model.paused or model.events["emergency_pauses"] != 1
+                        or not 6 * HOUR <= model.events["pause_at_seconds"] <= 6 * HOUR + 15):
+                    raise RuntimeError("Persistent hard current trip must finish paused")
+            elif args.scenario == "power_stuck" and args.hours > 4:
                 if (not model.paused or model.events["emergency_pauses"] != 1
                         or model.events["pause_at_seconds"] > 4 * HOUR + 15):
                     raise RuntimeError("Persistent hard power trip must finish paused")

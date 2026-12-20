@@ -982,9 +982,12 @@ rejected share or override an electrical limit.
   A stricter configured limit can still require a one-window retry after a
   small regulator tick. A failed window cannot authorize an increase.
 - A comparison returns to the lower baseline to measure drift. An inconclusive
-  result can trigger one repeat without counting as a win. After the required
-  wins, the optimizer verifies the ascent again before adopting the higher
-  clock. Intermediate steps are ineligible for saved-profile reuse.
+  result can trigger one repeat without counting as a win. For a 5 or 10 MHz
+  comparison, three consistent gains with one confirmed win can earn one
+  additional comparison. In each trial, both the mean and median must gain
+  at least half the expected increase, and the 10th percentile must hold or
+  improve. The tuner still needs the configured wins and a final verified
+  ascent. Intermediate steps are ineligible for saved-profile reuse.
 - A single rejected share stops the climb. If all other checks pass, including
   the configured maximum hardware error rate, the worker can return to the
   baseline and retest the last clean intermediate clock
@@ -1003,6 +1006,17 @@ rejected share or override an electrical limit.
   configured maximum can trigger a separate voltage trial at the lower
   clock. Voltage gains remain provisional until a clock gain is confirmed.
   Timing recovery, failed-pair cooldowns and hard protections retain priority.
+- On a retry, a 5 or 10 MHz comparison can be too small to separate from
+  measurement noise. If one voltage step reaches a minimum previously
+  verified on this chip by a baseline, candidate and return comparison,
+  the tuner can test that voltage to open a 15–25 MHz comparison. For
+  example, it can check 1,285 mV at 1,020 MHz before comparing 1,045 MHz
+  against 1,020 MHz. It must confirm voltage at the lower clock first.
+  A small performance dip can earn one voltage retest when errors did
+  not increase and all guards still pass. A rejected share, missing
+  telemetry or insufficient headroom disqualifies that trial. The worker
+  still measures every 5 MHz step and rolls back extra voltage if the
+  higher clock does not deliver a repeatable gain.
 - Efficiency trials can reduce voltage at the winning frequency while
   preserving at least 99.5% of the qualified hashrate. During hold, six
   eligible windows with headroom can reopen the search at steady temperatures.

@@ -2546,7 +2546,8 @@ class TimingMarginController:
         self.last_reason = reason
         self._persist()
 
-    def learned_floor_entries(self) -> list[tuple[int, int]]:
+    def learned_floor_entries(self, *, verified_only: bool = False) -> list[tuple[int, int]]:
+        """All floors constrain clock steps. Only confirmed floors can justify a wider trial."""
         self._prune(time.time())
         return sorted(
             (
@@ -2554,6 +2555,7 @@ class TimingMarginController:
                 int(item["voltage_mv"]),
             )
             for item in self.learned_floors.values()
+            if not verified_only or (item.get("aba_verified") is True and item.get("provisional") is False)
         )
 
     def status(self) -> dict:

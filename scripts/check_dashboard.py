@@ -281,6 +281,17 @@ def main():
             assert ("Confirmed gains" in panel.inner_text()) == (bool(target) and not verifying)
             if not target:
                 assert "4 / 6" in panel.inner_text()
+        for search, expected in (
+            (dict(target_mhz=1030, consistent_gains=3), "Three small gains"),
+            (dict(voltage_target_mhz=1045), "Checking voltage for"),
+        ):
+            staged = dict(STATE, sustained_search=dict(enabled=True, **search),
+                          pending_wins=1, pending_required_wins=2, phase="maximize", role="challenger")
+            page.evaluate("([m,s]) => BitaxePerformance.update([m], {[m.ip]:s})", [MINER, staged])
+            assert expected in panel.inner_text() and "1 / 2" in panel.inner_text()
+        assert "Voltage confirmations" in panel.inner_text() and "1045 MHz" in panel.inner_text()
+        assert "Confirmed gains" not in panel.inner_text() and "Three small gains" not in panel.inner_text()
+        page.evaluate("([m,s]) => BitaxePerformance.update([m], {[m.ip]:s})", [MINER, STATE])
         timing = dict(domain_limits=dict(max_boost_mv=50, max_steps=10), phase="idle")
         for stage, expected in (("", "domain recovery up to +50 mV in 10 steps"),
                                 ("candidate", "step 9 of 10"),
