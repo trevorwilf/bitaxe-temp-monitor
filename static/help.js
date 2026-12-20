@@ -75,7 +75,9 @@
     const comparison = el('comparison'), body = comparison.querySelector('tbody');
     const units = {max_freq: 'MHz', max_volt: 'mV', target_hashrate: 'GH/s', max_error_pct: '%',
         max_watts: 'W', hard_max_watts: 'W', max_temp: '°C', max_vr_temp: '°C',
-        regulator_current_warning_a: 'A', regulator_current_hard_limit_a: 'A'};
+        regulator_current_warning_a: 'A', regulator_current_hard_limit_a: 'A',
+        hypertune_timing_max_power_fraction: '% of budget',
+        hypertune_cooling_pressure_max_power_fraction: '% of budget'};
     let snapshots = [], selected = '';
     function compare() {
         const live = snapshots.find(([, state]) => state.device_id === device.value)?.[1].live_limits;
@@ -94,12 +96,14 @@
             heading.append(a);
             row.append(heading);
             const blank = key === 'target_hashrate' ? 'Auto' : '—';
-            row.insertCell().textContent = live.active[key] ?? blank;
+            const display = value => unit === '% of budget' && value != null ?
+                Number((100 * value).toPrecision(12)) : value;
+            row.insertCell().textContent = display(live.active[key]) ?? blank;
             const saved = row.insertCell();
-            saved.textContent = live.saved[key] ?? blank;
+            saved.textContent = display(live.saved[key]) ?? blank;
             saved.classList.toggle('different', live.saved[key] !== live.active[key]);
             const range = bound.max == null ? 'Positive or Auto' :
-                (bound.min == null ? 'Up to ' : bound.min + '–') + bound.max;
+                (bound.min == null ? 'Up to ' : display(bound.min) + '–') + display(bound.max);
             row.insertCell().textContent = bound.locked || range;
         }
     }

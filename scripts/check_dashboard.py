@@ -29,13 +29,19 @@ SECOND = dict(MINER, device_id=OTHER, mac="02:00:00:00:00:02", nickname="Second 
               policy_overrides={"hypertune_voltage_step_mv": 5, "regulator_current_hard_limit_a": 26})
 TRIP = "regulator_current_hard_limit_a"
 WARNING = "regulator_current_warning_a"
+NORMAL = "hypertune_timing_max_power_fraction"
+PRESSURE = "hypertune_cooling_pressure_max_power_fraction"
 ACTIVE = dict(max_freq=1200, max_volt=1340, target_hashrate=2400, max_error_pct=1,
               max_watts=40, hard_max_watts=44.5, max_temp=65, max_vr_temp=89,
-              regulator_current_warning_a=25, regulator_current_hard_limit_a=27)
+              regulator_current_warning_a=25, regulator_current_hard_limit_a=27,
+              hypertune_timing_max_power_fraction=0.95, hypertune_cooling_pressure_max_power_fraction=0.95)
 MAXIMA = dict(ACTIVE, max_freq=1225, max_volt=1345, target_hashrate=None, max_error_pct=1.25,
-              max_watts=44, regulator_current_warning_a=27, regulator_current_hard_limit_a=30)
+              max_watts=44, regulator_current_warning_a=30, regulator_current_hard_limit_a=30,
+              hypertune_timing_max_power_fraction=1, hypertune_cooling_pressure_max_power_fraction=1)
 LIMITS = dict(state="ready", active=ACTIVE, saved=ACTIVE, revision="v1", pending={}, message="",
-              bounds={k: {"min": 1 if k in {TRIP, WARNING} else None, "max": v} for k, v in MAXIMA.items()})
+              gamma_power_offset_w=5, power_defaults={NORMAL: 0.95, PRESSURE: 0.95}, power_overrides=[],
+              bounds={k: {"min": 1 if k in {TRIP, WARNING} else 0.01 if k in {NORMAL, PRESSURE} else None,
+                          "max": v} for k, v in MAXIMA.items()})
 STATE = dict(
     device_id=DEVICE, live_limits=LIMITS, mode="active", current_point=PAIR, champion=PAIR, phase="maximum_soak", role="champion",
     adjustment="Holding the qualified point through its 24-hour soak.",
@@ -45,7 +51,8 @@ STATE = dict(
                    actual_frequency_mhz=1000, actual_voltage_mv=1178, input_mv=5190,
                    required_samples=36, samples=18, window_kind="qualification"),
     window=dict(domains=[500, 502, 513, 501], p10_ghs=1951, error_pct=0.09, forecast_a=24.73, next_step_mhz=5,
-                peak_power_w=33.52, forecast_mhz=1005, asic_slope_c_per_min=0.082, vr_slope_c_per_min=0.469),
+                mean_power_w=33.15, trial_power_limit_w=38, peak_power_w=33.52,
+                forecast_mhz=1005, asic_slope_c_per_min=0.082, vr_slope_c_per_min=0.469),
     performance=dict(verified_best=dict(**PAIR, ghs=2020), checkpoint_ready=True,
                      temperature_bands=[dict(**PAIR, band_c=40, ghs=2020)],
                      curve=[dict(**PAIR, peak_a=24.51, ghs=2020)]),
@@ -149,7 +156,10 @@ def check_help(page, args):
     page.locator("#clear").click()
     page.locator("#read").click()
     page.locator("#comparison").wait_for()
-    assert page.locator("tbody tr").count() == 10
+    assert page.locator("tbody tr").count() == len(ACTIVE) == 12
+    assert page.locator('tbody tr:has(a[href="#' + NORMAL + '"]) td').all_inner_texts() == ["95", "95", "1–100"]
+    for key, name in ((NORMAL, "Trial power limit"), (PRESSURE, "High fan power limit")):
+        assert page.locator(f'tbody a[href="#{key}"]').inner_text() == name + " · % of budget"
     assert "1–30" in page.locator("tbody").inner_text()
     for width in (1440, 390):
         page.set_viewport_size(dict(width=width, height=1000))
@@ -259,6 +269,7 @@ def main():
         assert "0.082 / 0.469°C/min" in panel.inner_text()
         assert "Estimate at 1005 MHz" in panel.inner_text()
         assert "33.52 W" in panel.inner_text()
+        assert "33.15 W / 38.00 W" in panel.inner_text()
         for target, verifying, label in ((1025, False, "Comparison target"), (1025, True, "Verifying winner"),
                                          (None, False, "Stable windows for recheck")):
             search = dict(enabled=True, target_mhz=target, verifying_promotion=verifying,
@@ -291,13 +302,18 @@ def main():
         assert "coverage" in panel.locator("#pf-inspect").text_content()
         panel.get_by_text("Verified points and recent events").click()
         panel.locator("#pf-limits summary").click()
-        assert panel.locator("#pf-limits input").count() == 10
+        assert panel.locator("#pf-limits input").count() == len(ACTIVE)
+        normal = panel.locator("#pf-field-" + NORMAL)
+        pressure = panel.locator("#pf-field-" + PRESSURE)
+        assert normal.input_value() == pressure.input_value() == "95"
+        assert "38.00 W" in panel.locator("#pf-probe-watts").inner_text()
+        assert "34.45 W" in panel.locator("#pf-warning-watts").inner_text()
         trip = panel.locator("#pf-field-" + TRIP)
         warning = panel.locator("#pf-field-" + WARNING)
         apply = panel.locator("#pf-apply")
         assert trip.input_value() == "27" and apply.is_disabled()
         check_descriptions(page)
-        assert panel.locator("#pf-limits .setting-help").count() == 10
+        assert panel.locator("#pf-limits .setting-help").count() == len(ACTIVE)
         assert trip.get_attribute("aria-describedby") == "pf-hint-" + TRIP + " hint-" + TRIP
         help_button = panel.locator('[data-setting="' + TRIP + '"]')
         popup = page.locator("#setting-popup")
@@ -351,13 +367,20 @@ def main():
         assert warning.input_value() == "24.75" and trip.input_value() == "30"
         assert panel.locator("#pf-trip-warning").is_visible()
         assert "Apply 2 changes" in apply.text_content()
-        for wait in (dict(role="challenger"), dict(load_guard={"reason": "Pressure"}),
+        render = "([m,s]) => BitaxePerformance.update([m], {[m.ip]:s})"
+        for wait in (dict(role="challenger"), dict(voltage_climb=dict(active=True)),
+                     dict(load_guard={"reason": "Pressure"}),
                      dict(telemetry={"at": NOW - 60})):
             page.evaluate("([m,s]) => BitaxePerformance.update([m], {[m.ip]:s})", [MINER, dict(STATE, **wait)])
             assert apply.is_disabled()
         page.evaluate("([m,s]) => BitaxePerformance.update([m], {[m.ip]:s})", [MINER, STATE])
         assert apply.is_enabled() and trip.input_value() == "30"
         assert "2.020 TH/s" in panel.inner_text()
+        page.evaluate(render, [MINER, dict(STATE, policy_overrides=dict(fan_telemetry_enabled=False),
+                                           sustained_search=dict(enabled=True, retest_mhz=1040))])
+        assert "fan telemetry off" in panel.locator("#pf-pressure-label").inner_text()
+        assert "Retest after baseline check" in panel.inner_text()
+        page.evaluate(render, [MINER, STATE])
         for width in (1440, 800, 390):
             page.set_viewport_size(dict(width=width, height=1000))
             assert panel.evaluate("(node) => node.scrollWidth <= node.clientWidth + 1")
@@ -371,7 +394,6 @@ def main():
         values = {**ACTIVE, **edits[0]["changes"]}
         confirmed = dict(LIMITS, state="applied", revision="v2", active=values, saved=values,
                          message="Applied at the current clock and voltage.")
-        render = "([m,s]) => BitaxePerformance.update([m], {[m.ip]:s})"
         page.evaluate(render, [MINER, dict(STATE, live_limits=confirmed)])
         assert trip.input_value() == "30" and trip.is_enabled() and apply.is_disabled()
         assert "Applied" in panel.locator("#pf-limit-result").inner_text()
@@ -392,16 +414,47 @@ def main():
         warning.fill("27.1")
         apply.click()
         assert len(edits) == 1 and not warning.evaluate("el => el.validity.valid")
-        warning.fill("27")
-        trip.fill("28")
+        trip.fill("30")
+        warning.fill("30.1")
+        apply.click()
+        assert len(edits) == 1 and not warning.evaluate("el => el.validity.valid")
+        warning.fill("30")
+        assert panel.locator("#pf-equal-warning").is_visible()
+        warning.fill("28.5")
+        assert panel.locator("#pf-equal-warning").is_hidden()
+        assert "41.80 W" in panel.locator("#pf-probe-watts").inner_text()
+        normal.fill("100.01")
+        apply.click()
+        assert len(edits) == 1 and not normal.evaluate("el => el.validity.valid")
+        normal.fill("98.5")
+        pressure.fill("91")
+        assert "43.34 W" in panel.locator("#pf-probe-watts").inner_text()
+        assert "0.66 W reserved" in panel.locator("#pf-probe-watts").inner_text()
+        assert "40.04 W" in panel.locator("#pf-pressure-watts").inner_text()
         assert "40 W" in caution.inner_text() and "25 A" in caution.inner_text()
-        assert "Apply 3 changes" in apply.text_content()
+        assert "Apply 5 changes" in apply.text_content()
         if args.screenshots:
             panel.locator("#pf-limits").screenshot(path=args.screenshots / f"extended-{args.browser}.png")
         apply.click()
         panel.get_by_text("Waiting for fresh readings.").wait_for()
-        assert edits[1] == dict(revision="v3", changes={"max_watts": 44, WARNING: 27, TRIP: 28})
-        page.evaluate(render, [MINER, dict(STATE, live_limits=dict(LIMITS, revision="v4"))])
+        assert edits[1] == dict(revision="v3", changes={"max_watts": 44, WARNING: 28.5, TRIP: 30,
+                                                    NORMAL: 0.985, PRESSURE: 0.91})
+        values = {**ACTIVE, **edits[1]["changes"]}
+        local = dict(LIMITS, active=values, saved=values, revision="v4", power_overrides=[NORMAL, PRESSURE])
+        page.evaluate(render, [MINER, dict(STATE, live_limits=local)])
+        assert normal.input_value() == "98.5" and pressure.input_value() == "91"
+        assert apply.is_disabled()
+        normal.fill("")
+        assert "41.80 W" in panel.locator("#pf-probe-watts").inner_text()
+        panel.locator("#pf-undo").click()
+        assert normal.input_value() == "98.5" and apply.is_disabled()
+        normal.fill("")
+        apply.click()
+        panel.get_by_text("Waiting for fresh readings.").wait_for()
+        assert edits[2] == dict(revision="v4", changes={NORMAL: None})
+        page.evaluate(render, [MINER, dict(STATE, live_limits=dict(LIMITS, revision="v5"),
+                                           pending_readback=True)])
+        assert panel.locator("#pf-current-equivalent").is_hidden()
         assert caution.is_hidden()
         trip.fill("26")
         page.evaluate(render, [MINER, dict(STATE, device_id="mac:020000000002")])
@@ -452,7 +505,7 @@ def main():
         panel.locator("#pf-chip-summary").get_by_text("1.780 TH/s", exact=False).wait_for()
         assert "1000 MHz" not in panel.locator("#pf-chip-table").inner_text()
         panel.locator("#pf-miner").select_option(DEVICE)
-        assert trip.input_value() == "27" and len(edits) == 2
+        assert trip.input_value() == "27" and len(edits) == 3
         panel.get_by_role("button", name="Settings for Second Gamma").click()
         modal = page.locator("#autotuner-settings-modal")
         modal.wait_for()

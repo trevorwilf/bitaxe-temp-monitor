@@ -75,8 +75,8 @@
         "keywords": "amperage amps amp warning IOUT exploration TPS546",
         "title": "Current warning",
         "tip": "Pauses higher-load exploration when regulator output current reaches the warning. This measures current delivered to the chip, separate from the 5 V supply.",
-        "detail": "The global warning is capped at the 25 A firmware reference. An eligible 601 permits a per-miner warning up to 27 A. The tuner also checks predicted current. Raising this value leaves the regulator’s own warning unchanged.",
-        "values": "1–25 A normally · up to 27 A on eligible 601s · warning ≤ trip"
+        "detail": "The global warning is capped at 25 A. A verified 601 on AxeOS 2.15.4 allows a local warning up to its configured trip. Equal thresholds leave no advance warning. The tuner also checks predicted current. Changing this value leaves the regulator’s own registers unchanged.",
+        "values": "1–25 A normally · up to the selected trip on eligible 601s · 30 A maximum"
       },
       {
         "key": "regulator_current_hard_limit_a",
@@ -511,9 +511,11 @@
       },
       {
         "key": "hypertune_cooling_pressure_max_power_fraction",
-        "title": "Pressure Max Power Fraction",
-        "tip": "Limits how much of the power budget a high-demand trial can use.",
-        "detail": "Use a fraction of one. A value of 0.95 reserves 5% of the budget for headroom. A value of 1 leaves the ordinary budget and trip in effect."
+        "title": "High fan power limit",
+        "keywords": "high fan power limit pressure trial power margin reserve",
+        "tip": "Sets the share of the power budget available under high fan duty. Use 95 in Live tuning limits or 0.95 in Global Settings to reserve 5%.",
+        "detail": "High fan power limit applies when fan telemetry triggers cooling pressure. With fan telemetry disabled, the tuner uses the ordinary trial limit. Clear a miner’s override to follow the fleet again. Current forecasts and power trips remain in force.",
+        "values": "1–100% in Live tuning limits · 0.01–1 in Global Settings"
       },
       {
         "key": "hypertune_cooling_pressure_min_fan_rpm",
@@ -616,9 +618,11 @@
       },
       {
         "key": "hypertune_timing_max_power_fraction",
-        "title": "Maximum Probe Power Fraction",
-        "tip": "Reserves power headroom for a voltage probe.",
-        "detail": "This is a fraction of the budget. At 0.95 and 40 W the probe boundary is 38 W. Current, temperature and the hard power trip can restrict it further."
+        "title": "Trial power limit",
+        "keywords": "trial power limit margin reserve headroom percentage",
+        "tip": "Sets the share of the power budget available for normal clock and voltage trials. Use 95 in Live tuning limits or 0.95 in Global Settings to reserve 5%.",
+        "detail": "With a 44 W budget and a 95% trial power limit, the optimizer requires average power below 41.8 W. Clear the local override to follow the fleet. At 100%, predicted peaks, regulator current, temperatures and the hard trip still constrain increases.",
+        "values": "1–100% in Live tuning limits · 0.01–1 in Global Settings"
       },
       {
         "key": "hypertune_timing_temperature_guardband_c",

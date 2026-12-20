@@ -33,7 +33,9 @@ DEFAULT_CURRENT_TRIP_A = 27.0
 # Explicit, per-miner software limits. These do not program the TPS546.
 GAMMA_REFERENCE_W = 40.0
 GAMMA_EXTENDED_W = 44.0
-GAMMA_EXTENDED_WARNING_A = 27.0
+# The per-device warning can follow an explicitly configured trip on a
+# verified 601. The fleet warning and both default limits stay unchanged.
+GAMMA_EXTENDED_WARNING_A = GAMMA_FAULT_A
 
 
 def supports_extended_limits(info: dict) -> bool:
@@ -90,7 +92,7 @@ class OutputCurrentPolicy:
             and 0 < self.warning_a <= GAMMA_EXTENDED_WARNING_A
             and self.warning_a <= self.hard_limit_a <= GAMMA_FAULT_A
         ):
-            raise ValueError("current limits must be positive, warning <= hard, and <=27/30 A")
+            raise ValueError("current limits must be positive and warning <= hard trip <= 30 A")
         if self.telemetry_field != "current" or self.scale_to_amps != 0.001:
             raise ValueError("verified Gamma 601 telemetry is current in output milliamps")
 

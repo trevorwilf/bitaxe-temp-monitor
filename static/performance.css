@@ -135,7 +135,14 @@
 #pf-limits .pf-limit-row input:disabled { opacity: .75; }
 #pf-limits .pf-different { color: #ffdc8b !important; border-color: var(--pf-accent) !important; }
 #pf-limits input:invalid { border-color: #fda4af !important; }
-#perf #pf-reference-warning, #perf #pf-trip-warning { color: #ffdc8b; font-size: 13px; margin-top: 8px; }
+#pf-power-preview:not([hidden]) {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+    gap: 8px; margin-top: 12px;
+}
+#pf-power-preview > div { background: #101a2a; border-left: 3px solid var(--pf-accent); border-radius: 4px; padding: 10px 12px; }
+#pf-power-preview b { display: block; color: var(--pf-quiet); font-size: 12px; margin-bottom: 4px; }
+#pf-power-preview span { font-size: 13px; font-variant-numeric: tabular-nums; }
+#perf #pf-reference-warning, #perf #pf-trip-warning, #perf #pf-equal-warning { color: #ffdc8b; font-size: 13px; margin-top: 8px; }
 #pf-limits .pf-limit-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 12px; }
 #pf-limit-result { font-size: 13px; color: var(--pf-green); }
 #pf-limits button { font: inherit; font-weight: 600; border-radius: 6px; padding: 8px 12px; cursor: pointer; }

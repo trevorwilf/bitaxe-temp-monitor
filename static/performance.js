@@ -170,7 +170,9 @@
                     ' on this miner.' + (c.confirmed_below_mhz ?
                     ' The last confirmed clock below it was ' + c.confirmed_below_mhz + ' MHz.' : ''));
             }
-            if (search.target_mhz != null) {
+            if (search.retest_mhz != null) {
+                row(control, 'Retest after baseline check', number(search.retest_mhz, 0, ' MHz'));
+            } else if (search.target_mhz != null) {
                 row(control, search.verifying_promotion ? 'Verifying winner' : 'Comparison target',
                     number(search.target_mhz, 0, ' MHz'));
                 if (!search.verifying_promotion) {
@@ -207,6 +209,10 @@
                 row(power, 'Estimate at ' + target + ' MHz', number(w.forecast_a, 2, ' A'), w.forecast_a >= l.current_a);
             }
             row(power, 'Power budget / trip', limit(l.power_w, ' W') + ' / ' + limit(l.hard_power_w, ' W'));
+            if (Number.isFinite(w.mean_power_w) && Number.isFinite(w.trial_power_limit_w)) {
+                row(power, 'Mean / trial limit', number(w.mean_power_w, 2, ' W') + ' / ' +
+                    number(w.trial_power_limit_w, 2, ' W'), w.mean_power_w >= w.trial_power_limit_w);
+            }
             if (w.peak_power_w != null) {
                 row(power, 'Last window peak', number(w.peak_power_w, 2, ' W'), w.peak_power_w >= l.power_w);
             }

@@ -23,7 +23,10 @@ from typing import Dict, Optional
 
 from capabilities import clock_matches
 from hypertune import OperatingPoint, TuningObservation
-from safety_governor import CurrentForecast, temperature_guardbands, temperature_trend
+from safety_governor import (
+    PRESSURE_FRACTION, PROBE_FRACTION, high_fan_duty, power_fractions,
+    CurrentForecast, temperature_guardbands, temperature_trend,
+)
 
 
 DOMAIN_MAX_STEPS = 10
@@ -126,6 +129,7 @@ class TimingMarginPolicy:
                 return default
             return max(minimum, value)
 
+        fractions = power_fractions(config)
         return cls(
             enabled=bool(config.get("hypertune_timing_margin_enabled", True)),
             fan_telemetry_enabled=bool(config.get("fan_telemetry_enabled", True)),
@@ -222,10 +226,7 @@ class TimingMarginPolicy:
             max_vr_temperature_slope_c_per_min=number(
                 "hypertune_max_vr_temperature_slope_c_per_min", 0.25
             ),
-            max_power_fraction=min(
-                1.0,
-                number("hypertune_timing_max_power_fraction", 0.95, 0.01),
-            ),
+            max_power_fraction=fractions[PROBE_FRACTION],
             max_fan_pct=min(
                 100.0,
                 number("hypertune_timing_max_fan_pct", 90.0),
@@ -260,14 +261,7 @@ class TimingMarginPolicy:
                 "hypertune_cooling_pressure_max_vr_temperature_slope_c_per_min",
                 0.05,
             ),
-            cooling_pressure_max_power_fraction=min(
-                1.0,
-                number(
-                    "hypertune_cooling_pressure_max_power_fraction",
-                    0.95,
-                    0.01,
-                ),
-            ),
+            cooling_pressure_max_power_fraction=fractions[PRESSURE_FRACTION],
             cooling_pressure_min_fan_rpm=number(
                 "hypertune_cooling_pressure_min_fan_rpm", 500.0
             ),
@@ -619,6 +613,9 @@ class TimingMarginController:
         )
 
         gate("telemetry_valid", observation.valid, "observation must be valid")
+        if adaptive:
+            gate("asic_telemetry_complete", observation.asic_telemetry_complete,
+                 "every poll must include hardware errors and all four ASIC domains")
         gate(
             "mining_active",
             observation.mining_paused is not True,
@@ -658,7 +655,8 @@ class TimingMarginController:
             "power_headroom",
             power is not None
             and power <= self.max_power_w * max_power_fraction,
-            f"power must remain at or below {max_power_fraction * 100:.0f}% of limit",
+            f"power must remain at or below {max_power_fraction * 100:g}% of limit "
+            f"({self.max_power_w * max_power_fraction:g} W)",
         )
         if self.output_current_policy is not None:
             current = self.output_current_policy.assess_amps(
@@ -748,12 +746,7 @@ class TimingMarginController:
 
     def _cooling_pressure(self, observation: TuningObservation) -> dict:
         fan = self._finite(observation.fan_speed_pct)
-        active = bool(
-            self.policy.fan_telemetry_enabled
-            and self.policy.cooling_pressure_enabled
-            and fan is not None
-            and fan >= self.policy.cooling_pressure_fan_pct
-        )
+        active = high_fan_duty(self.policy, fan)
         voltage_step = self.policy.voltage_step_mv
         confirmations = self.policy.confirmation_windows
         if active:

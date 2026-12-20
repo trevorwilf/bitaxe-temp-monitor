@@ -249,6 +249,178 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(stop.is_set(), self.messages[-6:])
         self.assertFalse([m for m in self.messages if "UNCAUGHT" in m], self.messages[-6:])
 
+    def _run_comparisons(self, count, *, on_poll=None, write=None, reject_final=True):
+        self.miner.update(min_freq=1000, max_freq=1200, start_freq=1050, min_volt=1175, max_volt=1300,
+                          start_volt=1250, max_temp=68, max_watts=40, hard_max_watts=44,
+                          max_vr_temp=90, target_hashrate=2400)
+        self.cfg.update(recovery_safe_start_enabled=False, hypertune_sustained_search_enabled=True,
+                        hypertune_maximum_soak_enabled=False, hypertune_efficiency_enabled=False,
+                        hardened_profile_auto_restart_tests_enabled=False)
+        self.info.update(hashRate=2142, expectedHashrate=2142, sharesRejected=0, sharesAccepted=20,
+                         hashrateMonitor={"asics": [{"domains": [535.5] * 4}]})
+        verification = None
+
+        def poll(remaining):
+            nonlocal verification
+            f = self.info["frequency"]
+            # Inject one rejected share halfway through the final ascent.
+            failing = reject_final and f == 1075 and self.writes.count((1075, 1250)) == 3
+            if failing:
+                if verification is None:
+                    verification = self.now
+                if self.now - verification >= 90:
+                    self.info["sharesRejected"] = 1
+            self.info.update(hashRate=2.04 * f, expectedHashrate=2.04 * f,
+                             sharesAccepted=1600 - remaining, uptimeSeconds=12000 - 5 * remaining,
+                             errorPercentage=0.5247 if failing else 0.12,
+                             hashrateMonitor={"asics": [{"domains": [0.51 * f] * 4}]})
+
+            if on_poll:
+                on_poll()
+
+        self.run_polls(count, write=write, on_poll=poll)
+
+    def test_worker_requalifies_last_clean_clock_after_failed_final_verification(self):
+        self._run_comparisons(1510)
+        long = list(range(1050, 1076, 5))
+        short = list(range(1050, 1071, 5))
+        expected = long * 3 + short * 3 + [1075, 1080]
+        self.assertEqual(self.writes[:len(expected)], [(f, 1250) for f in expected])
+        self.assertTrue(any("Retesting the last clean step at 1070 MHz" in m for m in self.messages))
+        self.assertFalse(self.restarts or self.pauses)
+
+    def test_failed_return_is_retried_and_verified_before_new_search(self):
+        refused = []
+
+        def write(f, v):
+            if f == 1050 and self.writes.count((1075, 1250)) == 3 and not refused:
+                refused.append(self.now)
+                return False, "HTTP 500"
+            self.info.update(frequency=f, coreVoltage=v, actualFrequency=f, coreVoltageActual=v - 7)
+            return True, "ack"
+
+        self._run_comparisons(760, write=write)
+        self.assertEqual(len(refused), 1)
+        self.assertEqual(self.writes[18:21], [(1050, 1250), (1050, 1250), (1055, 1250)])
+        self.assertTrue(any("Rollback verified at 1050MHz" in m for m in self.messages))
+        self.assertFalse(any("Retesting the last clean step" in m for m in self.messages))
+        self.assertFalse(self.restarts or self.pauses)
+
+    def test_failed_intermediate_write_rolls_back_to_champion(self):
+        def write(f, v):
+            if f == 1065:
+                return False, "request refused"
+            self.info.update(frequency=f, coreVoltage=v, actualFrequency=f, coreVoltageActual=v - 7)
+            return True, "ack"
+
+        self._run_comparisons(170, write=write)
+        self.assertEqual(self.writes[:5], [(f, 1250) for f in (1050, 1055, 1060, 1065, 1050)])
+        self.assertNotIn((1070, 1250), self.writes)
+        self.assertTrue(any("Rollback verified at 1050MHz" in m for m in self.messages))
+
+    def test_inherited_power_change_during_final_ascent_returns_before_restarting(self):
+        def change():
+            if self.writes.count((1075, 1250)) == 3:
+                self.cfg["hypertune_timing_max_power_fraction"] = 0.90
+
+        self._run_comparisons(710, on_poll=change, reject_final=False)
+        self.assertEqual(self.writes[17:20], [(1075, 1250), (1050, 1250), (1055, 1250)])
+        self.assertNotIn((1080, 1250), self.writes)
+        self.assertTrue(any("Rollback verified at 1050MHz" in m for m in self.messages))
+
+    def test_miner_override_masks_fleet_power_change_during_final_ascent(self):
+        key = "hypertune_timing_max_power_fraction"
+        self.miner["policy_overrides"][key] = 0.95
+
+        def change():
+            if self.writes.count((1075, 1250)) == 3:
+                self.cfg[key] = 0.50
+
+        self._run_comparisons(730, on_poll=change, reject_final=False)
+        self.assertEqual(self.writes[17:19], [(1075, 1250), (1080, 1250)])
+        self.assertFalse(any("Rollback verified" in m for m in self.messages))
+
+    def test_lost_current_at_baseline_cancels_pending_retest(self):
+        missing = []
+
+        def drop():
+            if len(self.writes) == 19 and not missing:
+                missing.append(self.now)
+                self.info.pop("current")
+            else:
+                self.info["current"] = 18500
+
+        self._run_comparisons(755, on_poll=drop)
+        self.assertTrue(missing)
+        self.assertFalse(any("Retesting the last clean step" in m for m in self.messages))
+        self.assertEqual(self.writes[18:20], [(1050, 1250), (1055, 1250)])
+
+    def test_incomplete_asic_data_aborts_instead_of_preserving_a_partial_ascent(self):
+        def drop():
+            if len(self.writes) == 3:
+                self.info.pop("errorPercentage")
+
+        self._run_comparisons(176, on_poll=drop)
+        self.assertEqual(self.writes[:5], [(f, 1250) for f in (1050, 1055, 1060, 1050, 1055)])
+        self.assertTrue(any("Incomplete trial telemetry" in m for m in self.messages))
+
+    def test_pool_disconnect_during_shorter_verification_discards_earlier_wins(self):
+        interruptions = []
+
+        def drop():
+            # After the first shorter A-B-A, interrupt the second ascent.
+            self.info["stratumConnected"] = True
+            if len(self.writes) == 26 and not interruptions:
+                self.info["stratumConnected"] = False
+                interruptions.append(self.now)
+
+        self._run_comparisons(1110, on_poll=drop)
+        self.assertTrue(interruptions)
+        self.assertEqual(self.writes[23:29], [(f, 1250) for f in (1050, 1055, 1060, 1050, 1055, 1060)])
+        self.assertTrue(any("Rollback verified at 1050MHz" in m for m in self.messages))
+
+    def test_reconnect_checks_baseline_instead_of_adopting_intermediate_clock(self):
+        outages = []
+
+        def disconnect():
+            self.read = lambda: self.info.copy()
+            if len(self.writes) == 3 and len(outages) < 5:
+                outages.append(self.now)
+                self.read = lambda: None
+
+        self._run_comparisons(158, on_poll=disconnect)
+        self.assertEqual(len(outages), 5)
+        self.assertEqual(self.writes[:4], [(f, 1250) for f in (1050, 1055, 1060, 1050)])
+        self.assertTrue(any("Rollback verified at 1050MHz" in m for m in self.messages))
+
+    def test_lost_acknowledgement_and_stuck_rollback_never_authorize_higher_clock(self):
+        def write(f, v):
+            if len(self.writes) <= 4:
+                self.info.update(frequency=f, coreVoltage=v, actualFrequency=f, coreVoltageActual=v - 7)
+            if len(self.writes) >= 4:
+                return False, "lost acknowledgement or refused reduction"
+            return True, "ack"
+
+        self._run_comparisons(210, write=write)
+        self.assertEqual(self.info["frequency"], 1065)
+        self.assertGreater(len(self.writes), 5)
+        self.assertEqual(set(self.writes[4:]), {(1050, 1250)})
+        self.assertFalse(any("Rollback verified" in m for m in self.messages))
+
+    def test_inherited_power_change_interrupts_an_active_timing_trial(self):
+        def inject_trial(timer, **kwargs):
+            if self.now == 1800000000:
+                timer.active_trial = dict(origin=OperatingPoint(1050, 1245).as_dict(),
+                                          target=OperatingPoint(1050, 1250).as_dict())
+
+        def change():
+            self.cfg["hypertune_timing_max_power_fraction"] = 0.92
+
+        with patch.object(autotune.TimingMarginController, "poll_deadline", inject_trial):
+            self._run_comparisons(15, on_poll=change)
+        self.assertEqual(self.writes, [(1050, 1250), (1045, 1245)])
+        self.assertTrue(any("Rollback verified at 1045MHz" in m for m in self.messages))
+
     def test_bridge_uses_full_windows_and_respects_configured_cap(self):
         self.run_polls(36)
         self.assertEqual(self.writes, [(800, 1175), (825, 1175)], self.messages[-6:])
@@ -416,6 +588,14 @@ class WorkerTests(unittest.TestCase):
         self.run_polls(37)
         self.assertEqual(self.writes, [], self.messages[-8:])
         self.assertTrue(any("Verified live checkpoint" in m for m in self.messages))
+
+    def test_live_checkpoint_honors_tighter_trial_limit(self):
+        self.miner["policy_overrides"]["hypertune_timing_max_power_fraction"] = 0.75
+        self.seed_checkpoint()
+        self.info["power"] = 34
+        self.run_polls(3)
+        self.assertEqual(self.writes, [(800, 1175)])
+        self.assertTrue(any("Checkpoint rejected" in m for m in self.messages))
 
     def test_live_checkpoint_rejected_on_device_reset(self):
         self.seed_checkpoint()

@@ -8,6 +8,7 @@ import autotune
 import config
 import headless
 from live_limits import LiveLimits, LimitConflict, MAX_WAIT_SECONDS, TRIP, WARNING
+from safety_governor import PRESSURE_FRACTION, PROBE_FRACTION
 from tests import test_safety_governor
 from tests.test_config import ConfigIsolationMixin
 
@@ -178,11 +179,13 @@ class LiveLimitsTests(ConfigIsolationMixin, unittest.TestCase):
         self.assertNotIn(self.device, autotune._active_limit_sessions)
         self.assertEqual(self.worker.restarts, [])
 
-    def test_patch_all_ten_limits_while_holding_reopens_search_without_a_write(self):
+    def test_patch_all_limits_while_holding_reopens_search_without_a_write(self):
         changes = dict(max_freq=1225, max_volt=1305, max_temp=65, max_vr_temp=89,
                        max_watts=39.5, hard_max_watts=43.5, max_error_pct=1.1,
                        target_hashrate=2400, regulator_current_warning_a=24.5,
-                       regulator_current_hard_limit_a=30)
+                       regulator_current_hard_limit_a=30,
+                       hypertune_timing_max_power_fraction=0.975,
+                       hypertune_cooling_pressure_max_power_fraction=0.91)
         previous = {}
         def poll(remaining):
             optimizer = autotune._active_hypertune_controllers[self.device]
@@ -214,6 +217,10 @@ class LiveLimitsTests(ConfigIsolationMixin, unittest.TestCase):
                     self.assertEqual(controller.output_current_policy.warning_a, 24.5)
                 self.assertEqual(tracker.runtime_max_frequency, 1225)
                 self.assertEqual(optimizer.max_power, 39.5)
+                self.assertEqual(optimizer.policy.voltage_probe_max_power_fraction, 0.975)
+                self.assertEqual(timing.policy.max_power_fraction, 0.975)
+                for controller in (optimizer, timing):
+                    self.assertEqual(controller.policy.cooling_pressure_max_power_fraction, 0.91)
                 self.assertEqual(timing.max_voltage, 1305)
                 self.assertEqual(timing.max_error_pct, 1.1)
         self.exercise(15, poll)
@@ -258,8 +265,9 @@ class LiveLimitsTests(ConfigIsolationMixin, unittest.TestCase):
                 self.assertEqual(limits["active"]["max_watts"], 40)
                 self.assertEqual(limits["active"][WARNING], 25)
                 self.assertEqual(limits["bounds"]["max_watts"]["max"], 44)
-                self.assertEqual(limits["bounds"][WARNING]["max"], 27)
-                for invalid in ({"max_watts": 44.01}, {WARNING: 27.01}, {WARNING: 27, TRIP: 26}):
+                self.assertEqual(limits["bounds"][WARNING]["max"], 30)
+                for invalid in ({"max_watts": 44.01}, {WARNING: 27.01}, {WARNING: 30.01, TRIP: 30},
+                                {WARNING: 27, TRIP: 26}):
                     result = self.client.patch(self.path, json=dict(revision=limits["revision"], changes=invalid))
                     self.assertEqual(result.status_code, 400)
                 self.assertEqual(self.queue(changes)["pending"], changes)
@@ -295,6 +303,77 @@ class LiveLimitsTests(ConfigIsolationMixin, unittest.TestCase):
                 self.assertNotIn("gamma601_live_budget_w", config.load_config()["miners"][0])
         self.exercise(24, poll)
         self.assertEqual(self.worker.writes, [(800, 1175)])
+
+    def test_power_fractions_are_local_and_can_resume_following_the_fleet(self):
+        self.info.update(maxPower=40)
+        self.worker.cfg.update({PROBE_FRACTION: 0.92, PRESSURE_FRACTION: 0.9})
+        config.save_config(self.worker.cfg)
+        changes = {PROBE_FRACTION: 0.985, PRESSURE_FRACTION: 0.96, WARNING: 28.5, TRIP: 29.5}
+        def poll(remaining):
+            if remaining == 19:
+                self.assertEqual(self.live()["live_limits"]["power_overrides"], [])
+                self.queue(changes)
+            if remaining == 16:
+                live = self.live()["live_limits"]
+                self.assertEqual(live["state"], "applied")
+                self.assertEqual(live["gamma_power_offset_w"], 5)
+                for key, value in changes.items():
+                    self.assertEqual(live["active"][key], value)
+                    self.assertEqual(live["saved"][key], value)
+                self.assertEqual(set(live["power_overrides"]), {PROBE_FRACTION, PRESSURE_FRACTION})
+                self.assertEqual(live["power_defaults"], {PROBE_FRACTION: 0.92, PRESSURE_FRACTION: 0.9})
+                cfg = config.load_config(strict=True)
+                other = config.effective_config_for_miner(cfg, cfg["miners"][1])
+                self.assertEqual((other[PROBE_FRACTION], other[WARNING], other[TRIP]), (0.92, 25, 27))
+                self.assertEqual(cfg["miners"][1], self.other)
+                self.queue({PROBE_FRACTION: None})
+            if remaining == 13:
+                live = self.live()["live_limits"]
+                self.assertEqual(live["active"][PROBE_FRACTION], 0.92)
+                self.assertEqual(live["power_overrides"], [PRESSURE_FRACTION])
+                self.assertNotIn(PROBE_FRACTION, config.load_config()["miners"][0]["policy_overrides"])
+                config.mutate_config(lambda data: data.update({PROBE_FRACTION: 0.93, PRESSURE_FRACTION: 0.94}))
+            if remaining == 8:
+                live = self.live()["live_limits"]
+                self.assertEqual(live["active"][PROBE_FRACTION], 0.93)
+                self.assertEqual(live["active"][PRESSURE_FRACTION], 0.96)
+                self.assertEqual(live["power_defaults"][PRESSURE_FRACTION], 0.94)
+                self.assertEqual(live["active"][TRIP], 29.5)
+                self.queue({WARNING: 28.75})
+            if remaining == 4:
+                live = self.live()["live_limits"]
+                self.assertEqual(live["active"][WARNING], 28.75)
+                self.assertEqual(live["active"][TRIP], 29.5)
+        self.exercise(25, poll)
+        self.assertEqual(self.worker.writes, [(800, 1175)])
+
+    def test_fraction_validation_and_stale_fleet_change_are_atomic(self):
+        session = self.session()
+        for key in (PROBE_FRACTION, PRESSURE_FRACTION):
+            for invalid in (None, -1, 0, 0.009, 1.001, 95, "0.99", True, float("nan"), float("inf")):
+                with self.subTest(key=key, value=invalid), self.assertRaises(ValueError):
+                    self.propose(session, {key: invalid, TRIP: 30})
+        self.propose(session, {PROBE_FRACTION: 1, PRESSURE_FRACTION: 0.01, TRIP: 30})
+        config.mutate_config(lambda data: data.update({PROBE_FRACTION: 0.96}))
+        self.assertIsNone(session.commit(time.monotonic(), self.info))
+        self.assertEqual(session.status()["state"], "rejected")
+        row = config.load_config()["miners"][0]
+        self.assertNotIn(TRIP, row["policy_overrides"])
+        self.assertNotIn(PRESSURE_FRACTION, row["policy_overrides"])
+
+    def test_warning_cannot_exceed_trip_or_be_enabled_by_a_firmware_change(self):
+        self.info.update(maxPower=40)
+        session = self.session()
+        self.assertEqual(session.status()["bounds"][WARNING]["max"], 30)
+        with self.assertRaises(ValueError):
+            self.propose(session, {WARNING: 28.001, TRIP: 28})
+        self.propose(session, {WARNING: 29.25, TRIP: 30, PROBE_FRACTION: 0.99})
+        changed = {**self.info, "version": "v2.15.3"}
+        self.assertIsNone(session.commit(time.monotonic(), changed))
+        self.assertNotIn(PROBE_FRACTION, config.load_config()["miners"][0]["policy_overrides"])
+        self.assertEqual(session.status()["active"][WARNING], 25)
+        self.info.update(changed)
+        self.assertEqual(self.session().status()["bounds"][WARNING]["max"], 25)
 
     def test_extended_warning_and_trip_are_enforced_at_threshold(self):
         self.info.update(maxPower=40)
@@ -393,6 +472,33 @@ class LiveLimitsTests(ConfigIsolationMixin, unittest.TestCase):
                 self.assertEqual(self.worker.writes, [(1050, 1250)])
         self.exercise(300, poll)
         self.assertEqual(self.worker.writes, [(1050, 1250), (1055, 1250), (1060, 1250)])
+
+    def test_fraction_only_edit_reopens_a_durable_maximum_without_renewing_the_old_stamp(self):
+        self.worker.cfg.update(recovery_safe_start_enabled=False, hypertune_sustained_search_enabled=True,
+                               hypertune_maximum_soak_enabled=True, hypertune_efficiency_enabled=False,
+                               hardened_profile_auto_restart_tests_enabled=False)
+        self.info.update(hashRate=2140, expectedHashrate=2142, sharesAccepted=20, sharesRejected=0,
+                         uptimeSeconds=4100, hashrateMonitor={"asics": [{"domains": [535] * 4}]})
+        config.save_config(self.worker.cfg)
+        point = autotune.OperatingPoint(1050, 1250)
+
+        def poll(remaining):
+            self.info.update(sharesAccepted=140 - remaining, uptimeSeconds=4100 + 5 * (96 - remaining))
+            registry = autotune._active_hardened_registries[self.device]
+            if remaining == 86:
+                registry.mark_optimizer_qualified(point, "maximum", now=self.worker.now,
+                                                  criteria_version=autotune.OPTIMIZER_CRITERIA_VERSION)
+            if remaining == 50:
+                self.assertEqual(self.live()["phase"], "maximum_soak")
+                self.assertEqual(self.live()["window"]["trial_power_limit_w"], 38)
+                self.queue({PROBE_FRACTION: 0.96})
+            if remaining == 5:
+                self.assertEqual(self.live()["phase"], "maximize")
+                self.assertAlmostEqual(self.live()["window"]["trial_power_limit_w"], 38.4)
+                self.assertAlmostEqual(self.live()["window"]["mean_power_w"], 26)
+
+        self.exercise(96, poll)
+        self.assertEqual(self.worker.writes, [(1050, 1250), (1055, 1250)])
 
     def test_user_cap_holds_then_reopens_startup_climb_from_current_clock(self):
         def poll(remaining):

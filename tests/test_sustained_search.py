@@ -1,14 +1,17 @@
 """Run the real frequency comparisons with measured-looking, deterministic windows."""
 
 import unittest
+from dataclasses import replace
 
 import autotune
 import config
 from capabilities import OutputCurrentPolicy
 from hypertune import OperatingPoint, OptimizerPolicy, TrialRole, TunePhase
-from safety_governor import LoadGuard, projected_power_w
+from safety_governor import LoadGuard, PRESSURE_FRACTION, PROBE_FRACTION, power_fractions, projected_power_w
+from timing_margin import TimingMarginPolicy
 from tests.test_capabilities import gamma_info
 from tests.test_hypertune import controller, observation
+from tests.test_timing_margin import controller as timing_controller
 
 
 def sample(f, v=1200, **changes):
@@ -172,6 +175,248 @@ class SustainedSearchTests(unittest.TestCase):
                 self.assertIsNone(c.sweep)
                 self.assertTrue(c.voltage_probe_attempted)
                 self.assertEqual(c.pending_wins, 0)
+
+    def test_failed_1045_verification_retests_1040_without_inheriting_wins(self):
+        c = tuner()
+        base = OperatingPoint(1020, 1285)
+        c.reset(base, "voltage trial completed")
+        c.voltage_bridge_origin = OperatingPoint(1020, 1275)
+        c.down_exhausted = True
+        for _ in range(2):
+            for f in range(1020, 1046, 5):
+                tick(c, f, 1285)
+        for f in range(1020, 1045, 5):
+            tick(c, f, 1285)
+        self.assertTrue(c.sweep.promoting)
+        self.assertEqual(c.pending_wins, 2)
+        decision = tick(c, 1045, 1285, rejected_delta=1, error_pct=0.5247)
+        self.assertEqual(decision.point, base)
+        self.assertIn("one rejected share", decision.reason)
+        self.assertEqual(c.status()["sustained_search"]["retest_mhz"], 1040)
+        self.assertEqual(c.role, TrialRole.RETURN)
+        self.assertEqual(c.pending_wins, 0)
+        self.assertIsNone(c.pending_candidate)
+        self.assertFalse(c.paired_deltas)
+        self.assertIsNone(c.sweep)
+        for attempt in range(3):
+            for f in range(1020, 1045, 5):
+                self.assertEqual(c.champion, base)
+                decision = tick(c, f, 1285)
+                if f < 1040:
+                    self.assertEqual(decision.point, OperatingPoint(f + 5, 1285))
+                    self.assertEqual(c.sweep.target, OperatingPoint(1040, 1285))
+                    self.assertEqual(c.sweep.promoting, attempt == 2)
+                elif attempt < 2:
+                    self.assertEqual(decision.point, base)
+        self.assertTrue(decision.details["promoted"])
+        self.assertEqual(c.champion, OperatingPoint(1040, 1285))
+        self.assertIsNone(c.voltage_bridge_origin)
+        self.assertEqual(tick(c, 1040, 1285).point, OperatingPoint(1045, 1285))
+
+    def test_clean_shares_with_elevated_errors_keep_the_voltage_diagnosis(self):
+        c = tuner()
+        for f in (1000, 1005, 1010, 1015):
+            tick(c, f)
+        self.assertEqual(tick(c, 1020, error_pct=0.6).point, c.champion)
+        self.assertIsNone(c.pending_retest)
+        self.assertEqual(tick(c, 1000).point, OperatingPoint(1000, 1205))
+        self.assertEqual(c.challenger_kind, "max_voltage")
+
+    def test_single_reject_only_retries_a_shorter_route_on_clean_evidence(self):
+        for warning in (dict(rejected_delta=1), dict(rejected_delta=1, error_pct=0.6)):
+            c = tuner()
+            for f in (1000, 1005, 1010):
+                tick(c, f)
+            self.assertEqual(tick(c, 1015, **warning).point, c.champion)
+            self.assertEqual(c.pending_retest, OperatingPoint(1010, 1200))
+            self.assertEqual(tick(c, 1000).point, OperatingPoint(1005, 1200))
+            self.assertEqual(c.sweep.target, OperatingPoint(1010, 1200))
+            tick(c, 1005)
+            tick(c, 1010, **warning)
+            self.assertEqual(c.pending_retest, OperatingPoint(1005, 1200))
+            tick(c, 1000)
+            tick(c, 1005, **warning)
+            self.assertIsNone(c.pending_retest)
+
+    def test_retest_requires_valid_failed_step_telemetry(self):
+        for change in (dict(error_pct=1.1), dict(rejected_delta=2), dict(rejected_delta=None),
+                       dict(accepted_delta=0), dict(output_current_max_a=25), dict(peak_power_w=40),
+                       dict(domain_min_max_ratio=0.7), dict(collapsed_domain_indexes=(0,)),
+                       dict(asic_temp_c=70), dict(power_w=39), dict(min_input_voltage_mv=4500),
+                       dict(valid=False), dict(actual_frequency_mhz=1005), dict(fault_active=True),
+                       dict(mean_hashrate_ghs=1800), dict(p10_hashrate_ghs=1700)):
+            with self.subTest(change=change):
+                c = tuner()
+                tick(c, 1000)
+                tick(c, 1005)
+                d = tick(c, 1010, **{"rejected_delta": 1, **change})
+                self.assertEqual(d.point, c.champion)
+                self.assertIsNone(c.pending_retest)
+                self.assertIsNone(c.sweep)
+                self.assertTrue(c.voltage_probe_attempted)
+
+    def test_retest_requires_fresh_baseline_and_non_stale_limits(self):
+        for change in (dict(rejected_delta=1), dict(error_pct=0.6), dict(cap=1005), dict(target=2050),
+                       dict(output_current_max_a=24.8), dict(peak_power_w=39.8), dict(accepted_delta=0)):
+            with self.subTest(change=change):
+                c = tuner()
+                for f in (1000, 1005, 1010):
+                    tick(c, f)
+                tick(c, 1015, rejected_delta=1)
+                self.assertIsNotNone(c.pending_retest)
+                self.assertFalse(tick(c, 1000, **change).changed)
+                self.assertIsNone(c.pending_retest)
+                self.assertIsNone(c.sweep)
+                self.assertEqual(c.role, TrialRole.CHAMPION)
+
+    def test_interruption_cancels_retest_without_issuing_a_write(self):
+        for allowed, changes in ((False, {}), (True, {"window_kind": "diagnostic"}),
+                                 (True, {"output_current_max_a": None})):
+            c = tuner()
+            tick(c, 1000)
+            tick(c, 1005)
+            tick(c, 1010, rejected_delta=1)
+            self.assertIsNotNone(c.pending_retest)
+            decision = c.observe(sample(1000, **changes), can_optimize=allowed)
+            self.assertFalse(decision.changed)
+            self.assertIsNone(c.pending_retest)
+            self.assertIsNone(c.challenger_kind)
+            self.assertEqual(c.role, TrialRole.CHAMPION)
+
+    def test_ordinary_and_high_fan_limits_gate_clock_and_voltage_trials_independently(self):
+        for fan, enabled, fraction in ((70, True, 0.985), (96, True, 0.91), (96, False, 0.985)):
+            with self.subTest(fan=fan, enabled=enabled):
+                settings = {PROBE_FRACTION: 0.985, PRESSURE_FRACTION: 0.91, "fan_telemetry_enabled": enabled}
+                c = tuner()
+                c.max_power = 44
+                c.update_policy(OptimizerPolicy.from_config(settings))
+                timing = timing_controller(TimingMarginPolicy.from_config(settings))
+                for delta in (-0.01, 0.01):
+                    o = sample(1000, power_w=44*fraction + delta, fan_speed_pct=fan)
+                    trial = c.preflight(o)
+                    diagnosis = timing.voltage_safety(o)
+                    for gate, result in (("power_guardband", trial), ("power_headroom", diagnosis)):
+                        self.assertEqual(result["effective_limits"]["max_power_fraction"], fraction)
+                        check = next(item for item in result["gates"] if item["name"] == gate)
+                        self.assertEqual(check["passed"], delta < 0)
+                        self.assertIn(f"{fraction * 100:g}%", check["detail"])
+                        self.assertIn(f"{44 * fraction:g} W", check["detail"])
+
+    def test_power_limits_are_identical_in_status_and_both_controllers(self):
+        for value, expected in ((True, 0.95), (False, 0.95), (None, 0.95), ("", 0.95),
+                                (float("nan"), 0.95), (0, 0.01), (7, 1.0), (0.987, 0.987)):
+            with self.subTest(value=value):
+                settings = {PROBE_FRACTION: value, PRESSURE_FRACTION: value}
+                fractions = power_fractions(settings)
+                self.assertEqual(fractions, {key: expected for key in settings})
+                optimizer = OptimizerPolicy.from_config(settings)
+                timing = TimingMarginPolicy.from_config(settings)
+                self.assertEqual(optimizer.voltage_probe_max_power_fraction, expected)
+                self.assertEqual(timing.max_power_fraction, expected)
+                self.assertEqual(optimizer.cooling_pressure_max_power_fraction, expected)
+                self.assertEqual(timing.cooling_pressure_max_power_fraction, expected)
+
+    def test_effective_power_change_invalidates_final_ascent_and_prior_wins(self):
+        for key in ("voltage_probe_max_power_fraction", "cooling_pressure_max_power_fraction"):
+            with self.subTest(key=key):
+                c = tuner()
+                baseline = c.champion
+                for _ in range(2):
+                    for f in range(1000, 1026, 5):
+                        tick(c, f)
+                for f in range(1000, 1025, 5):
+                    tick(c, f)
+                self.assertTrue(c.sweep.promoting)
+                self.assertEqual(c.pending_wins, 2)
+                c.update_policy(replace(c.policy))
+                self.assertTrue(c.sweep.promoting)
+                c.update_policy(replace(c.policy, **{key: 0.90}))
+                self.assertIsNone(c.sweep)
+                self.assertIsNone(c.reference_before)
+                self.assertFalse(c.profiles or c.paired_deltas or c.pending_wins)
+                self.assertEqual(tick(c, 1025).point, baseline)
+                self.assertEqual(c.champion, baseline)
+                self.assertEqual(tick(c, 1000).point, OperatingPoint(1005, 1200))
+                self.assertFalse(c.sweep.promoting)
+
+    def test_power_change_clears_retest_and_restores_pre_bridge_anchor(self):
+        c = tuner()
+        for f in (1000, 1005, 1010):
+            tick(c, f)
+        tick(c, 1015, rejected_delta=1)
+        c.voltage_bridge_origin = origin = OperatingPoint(1000, 1195)
+        self.assertIsNotNone(c.pending_retest)
+        c.update_policy(replace(c.policy, voltage_probe_max_power_fraction=0.98))
+        self.assertIsNone(c.pending_retest)
+        self.assertEqual(c.champion, origin)
+        self.assertEqual(tick(c, 1000).point, origin)
+        self.assertEqual(c.role, TrialRole.CHAMPION)
+
+    def test_hardened_maximum_requires_effective_fractions_and_current_preflight(self):
+        config_a = {PROBE_FRACTION: 0.90}
+        stamp = {"criteria_version": autotune._optimizer_criteria(config_a)}
+        self.assertTrue(autotune._hardened_maximum_resumable(stamp, config_a))
+        for settings in ({}, {PROBE_FRACTION: 0.95}, {**config_a, PRESSURE_FRACTION: 0.88}):
+            self.assertFalse(autotune._hardened_maximum_resumable(stamp, settings))
+        c = tuner(maximum_soak_enabled=True, voltage_probe_max_power_fraction=0.90)
+        c.resume_hardened_maximum(sample(1000, power_w=36.1, peak_power_w=36.3), reason="restart")
+        self.assertIsNone(c.maximum_champion)
+        self.assertEqual(c.phase, TunePhase.BASELINE)
+        c.resume_hardened_maximum(sample(1000), reason="restart")
+        self.assertEqual(c.phase, TunePhase.MAXIMUM_SOAK)
+        c.update_policy(replace(c.policy, voltage_probe_max_power_fraction=0.99))
+        self.assertIsNone(c.maximum_champion)
+        self.assertEqual(c.phase, TunePhase.MAXIMIZE)
+
+    def test_incomplete_raw_hardware_readings_cannot_authorize_a_retest(self):
+        def aggregate(f, rejected, missing=None):
+            rows = [dict(ts=5*i, temp=45, asic_temp=45, vr_temp=50, power=35,
+                         hash_rate=f*2.04, frequency=f, core_voltage=1200, input_voltage_mv=5200,
+                         output_current_a=23, expected_hashrate=f*2.04, domains=[0.51*f]*4,
+                         error_pct=0.1, shares_accepted=3*i, shares_rejected=rejected if i > 16 else 0)
+                    for i in range(36)]
+            if missing == "no hardware data":
+                for row in rows:
+                    row.pop("error_pct")
+                for row in rows[1:]:
+                    row.pop("domains")
+            elif missing:
+                rows[6][missing[0]] = missing[1]
+            stats = autotune._summarize_observation(rows)
+            stats.update(window_duration_seconds=180, window_kind="qualification")
+            return autotune._build_tuning_observation(stats, f, 1200)
+
+        for missing in ("no hardware data", ("error_pct", None), ("error_pct", False),
+                        ("domains", None), ("domains", [500] * 3), ("domains", [500]*3+[None])):
+            with self.subTest(missing=missing):
+                for where in ("rejected step", "fresh baseline"):
+                    c = tuner()
+                    for f in (1000, 1005, 1010):
+                        tick(c, f)
+                    failed = aggregate(1015, 1, missing if where == "rejected step" else None)
+                    self.assertEqual(c.observe(failed, can_optimize=True).point, c.champion)
+                    if where == "fresh baseline":
+                        self.assertEqual(c.pending_retest, OperatingPoint(1010, 1200))
+                        self.assertFalse(c.observe(aggregate(1000, 0, missing), can_optimize=True).changed)
+                    self.assertIsNone(c.pending_retest)
+                    self.assertIsNone(c.sweep)
+
+    def test_retest_preserves_headroom_rules_and_is_cleared_by_reset(self):
+        c = tuner()
+        c.phase, c.maximum_champion = TunePhase.HOLD, c.champion
+        for _ in range(6):
+            tick(c, 1000)
+        tick(c, 1005)
+        tick(c, 1010)
+        tick(c, 1015, rejected_delta=1)
+        tick(c, 1000)
+        self.assertEqual(c.sweep.target, OperatingPoint(1010, 1200))
+        self.assertEqual(c.challenger_kind, "headroom_frequency")
+        tick(c, 1005)
+        tick(c, 1010, rejected_delta=1)
+        self.assertIsNotNone(c.pending_retest)
+        c.reset(c.champion, "external change")
+        self.assertIsNone(c.pending_retest)
 
     def test_abort_even_on_final_replay_or_runtime_limit_change(self):
         c = tuner()

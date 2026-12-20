@@ -66,8 +66,11 @@
                 </details>
                 <details id="electrical" open>
                     <summary>Gamma 601 power and current</summary>
-                    <p>On AxeOS v2.15.4 the <a rel="noopener" target="_blank" href="https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/device_config.h#L128">Gamma board definition</a> lists 40 W. The <a rel="noopener" target="_blank" href="https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/power/power.c#L6-L17">power estimate</a> uses regulator output power plus a board allowance. It cannot measure a separately powered fan. The <a rel="noopener" target="_blank" href="https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/power/TPS546.c#L30-L42">TPS546 defaults</a> are a 25 A warning and a 30 A fault, measured on the regulator output. The tuner reads samples and leaves the hardware registers alone.</p>
+                    <p>On AxeOS v2.15.4 the <a rel="noopener" target="_blank" href="https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/device_config.h#L129">Gamma board definition</a> lists 40 W. The <a rel="noopener" target="_blank" href="https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/power/power.c#L6-L17">power estimate</a> uses regulator output power plus a board allowance. It cannot measure a separately powered fan. The <a rel="noopener" target="_blank" href="https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/power/TPS546.c#L30-L42">TPS546 defaults</a> are a 25 A warning and a 30 A fault, measured on the regulator output. The tuner reads samples and leaves the hardware registers alone.</p>
                     <p>The extended limits require a BM1370 on board 601, AxeOS 2.15.4, a reported <code>maxPower</code> of 40 W and a true or false <code>miningPaused</code> field. A 602 cannot inherit this exception. Approval for a budget above 40 W is recorded by Live tuning limits for that one unit.</p>
+                    <p>The dashboard shows <a href="#hypertune_timing_max_power_fraction">Trial power limit</a> and <a href="#hypertune_cooling_pressure_max_power_fraction">High fan power limit</a> as percentages of the budget. Entering 95 with a 44 W budget leaves 2.2 W in reserve and requires average trial power below 41.8 W. Global Settings uses 0.95 for the same percentage. Clear an override in Live tuning limits and apply to inherit the fleet setting again.</p>
+                    <p><b>Mean / trial limit</b> compares the last window’s average power with the limit used for that window. Changing the effective limit clears previous comparison wins. A miner with a local override keeps its own setting when the fleet default changes.</p>
+                    <p>On the verified 601, the current warning can be set up to the selected trip. A warning equal to the trip leaves no advance warning. With fresh voltage telemetry the preview converts the warning to approximate board watts using the measured core voltage times the warning in amps, plus 5 W. For example, 27 A at 1.30 V corresponds to about 40.1 W. Forecasts can block an increase earlier. The 30 A firmware fault default is not a continuous-current rating.</p>
                     <p class="caution"><b>Example only.</b> A 44 W budget with a 44.5 W trip leaves 0.5 W between them. A 27 A warning and 28 A trip leave 1 A. The budget and warning can block the next step first. These values exceed the board reference and firmware warning. Short peaks may occur between polls.</p>
                 </details>
                 <details id="temperatures">
@@ -115,12 +118,12 @@
                         {% endif %}
                     </dl>
                     <p class="detail">{{ item.detail }}</p>
-                    {% if section.id == 'live' %}
+                    {% if section.id == 'live' or key in ['hypertune_timing_max_power_fraction', 'hypertune_cooling_pressure_max_power_fraction'] %}
                     <div class="related">
                         <a href="#snapshot">Compare active and saved</a>
                         {% if key in ['max_temp', 'max_vr_temp'] %}
                         <a href="#temperatures">Temperature bands and guide</a>
-                        {% elif key in ['max_watts', 'hard_max_watts', 'regulator_current_warning_a', 'regulator_current_hard_limit_a'] %}
+                        {% elif key in ['max_watts', 'hard_max_watts', 'regulator_current_warning_a', 'regulator_current_hard_limit_a', 'hypertune_timing_max_power_fraction', 'hypertune_cooling_pressure_max_power_fraction'] %}
                         <a href="#electrical">Firmware and board limits</a>
                         {% else %}
                         <a href="#saving">How changes apply</a>

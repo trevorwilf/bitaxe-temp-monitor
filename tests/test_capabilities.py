@@ -76,6 +76,25 @@ class CapabilityRegistryTests(unittest.TestCase):
             policy = resolve_output_current_policy(info)
             self.assertFalse(assess_output_current(info, policy).valid)
 
+    def test_verified_601_software_warning_tracks_trip_and_preserves_hard_guard(self):
+        info = gamma_info(version="v2.15.4", maxPower=40)
+        config = {"regulator_current_warning_a": 28.5, "regulator_current_hard_limit_a": 29.5}
+        policy = resolve_output_current_policy(info, config)
+        self.assertFalse(assess_output_current(dict(info, current=28499), policy).pressure)
+        warning = assess_output_current(dict(info, current=28500), policy)
+        self.assertTrue(warning.pressure)
+        self.assertFalse(warning.hard_fault)
+        self.assertTrue(assess_output_current(dict(info, current=29500), policy).hard_fault)
+        for patch in ({"version": "v2.15.3"}, {"version": "v2.15.4-rc"}, {"maxPower": 45},
+                      {"miningPaused": None}, {"maxPower": None}):
+            self.assertEqual(resolve_output_current_policy({**info, **patch}, config).warning_a, 25)
+        self.assertIsNone(resolve_output_current_policy(dict(info, boardVersion="602"), config))
+        both = resolve_output_current_policy(info, dict.fromkeys(config, 30))
+        self.assertEqual((both.warning_a, both.hard_limit_a), (30, 30))
+        self.assertTrue(both.assess_amps(30).hard_fault)
+        self.assertTrue(both.assess_amps(30).pressure)
+        self.assertEqual(resolve_output_current_policy(info), OutputCurrentPolicy())
+
     def test_current_policy_cannot_raise_hardware_guards(self):
         policy = resolve_output_current_policy(gamma_info(), {
             "regulator_current_warning_a": 100, "regulator_current_hard_limit_a": 100,

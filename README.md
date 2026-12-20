@@ -592,7 +592,8 @@ settings. A family power cap can make these columns differ.
 | Power budget and hard trip | The budget normally stays within 40 W and the board's reported maximum. The eligible 601 below allows up to 44 W. The budget cannot exceed the hard trip, which can be lowered and restored up to the session's initial trip. |
 | ASIC and regulator temperatures | Lower or restore either trip up to its initial value in °C. Configure the regulator trip before starting. |
 | Maximum error rate | Positive percentage up to the larger of the initial limit and the 1.25% application default. |
-| Regulator output warning and hard trip | The warning defaults to 25 A and can be raised to 27 A on the eligible 601 below. It cannot exceed the trip. See [current protection](#regulator-output-current-protection) for firmware limits. |
+| Trial power limit and high fan power limit | Enter 1–100% of this miner's power budget. Both default to 95%. Clear an overridden field and apply to follow the fleet setting again. |
+| Regulator output warning and hard trip | The warning defaults to 25 A. On the eligible 601 below it can be raised up to the selected trip, subject to the 30 A software maximum. See [current protection](#regulator-output-current-protection) for firmware limits. |
 
 **Extended limits for a Gamma 601** require the BM1370, AxeOS v2.15.4,
 a 40 W `maxPower` reading and a boolean `miningPaused` status. Edit
@@ -602,6 +603,22 @@ and apply them together. For example, a 44 W budget, 27 A warning and
 flags values above the board reference and firmware warning. These
 overclocking settings increase the risk of shutdown and may exceed the
 capacity of the supply, connector or cooling system.
+
+The preview shows the resulting power limit and reserve before you apply an
+edit. With a 44 W budget, a **Trial power limit** of 95 requires average trial
+power below 41.8 W and leaves 2.2 W in reserve. **High fan power limit** is
+the separate rule for cooling pressure when fan telemetry is enabled. A
+value of 100 leaves zero percentage reserve. Peak power forecasts, measured
+current, hard trips and temperature checks still apply. **Mean / trial limit**
+on the dashboard compares the last window's average with the limit used in
+that window. The editor previews proposed values separately.
+
+On the eligible 601, the preview also shows the approximate watts at the
+current warning using the [AxeOS power calculation](https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/power/power.c#L7-L17)
+and [5 W Gamma offset](https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/device_config.h#L129).
+At 1.30 V measured, a 27 A warning corresponds to about 40.1 W. The current
+forecast can therefore stop an increase before the power limit. This preview
+is for display only. The worker uses measured regulator output current.
 
 For budgets above 40 W, the live editor saves the approved value in
 `gamma601_live_budget_w` on the selected miner. A restart honors it only
@@ -620,14 +637,27 @@ for readback or settling expires after 90 seconds.
 After saving an accepted edit, the worker starts a fresh observation window
 at the existing operating point. A tuner in Hold can explore again once the
 new window qualifies. Prior faults, cooldowns, voltage floors and crash
-budgets still apply. Rate history stays available. Current thresholds are
-stored in that miner's `policy_overrides`.
+budgets still apply. Rate history stays available. Current thresholds and
+power fractions are stored in that miner's `policy_overrides`.
+
+A fleet change only interrupts miners whose effective power fraction changes.
+On those miners the worker clears partial results, wins and any pending retest.
+It returns from an unfinished climb to a tested point before starting another
+comparison. A local override shields that field from changes to the fleet
+default. A stored maximum from a different power policy cannot end the new
+search. Hardware fault history stays in effect.
 
 For API clients, read `device_id` and `live_limits.revision` for the selected
 miner from `GET /api/autotune/status`. Send a JSON object with that `revision`
 and a sparse `changes` object to `PATCH /api/autotune/limits/<device_id>`.
-Use the keys from `live_limits.active` and numeric values in the units above.
-Only `target_hashrate` accepts JSON `null`. The response `202` means queued.
+Use the keys from `live_limits.active`. The two power limits use fractions
+in the API and Global Settings. For 95% in the live form, send `0.95` for
+`hypertune_timing_max_power_fraction` (ordinary trials) or
+`hypertune_cooling_pressure_max_power_fraction` (high fan duty).
+`live_limits.power_overrides` lists the local keys and `power_defaults`
+shows their fleet defaults. Send JSON `null` for an overridden fraction to
+restore inheritance or for `target_hashrate` to remove the target.
+The response `202` means queued.
 Read status again for `applied` or `rejected` and the new revision.
 Stale revisions and competing edits return `409`. Invalid input returns
 `400`. A worker restart discards uncommitted edits. The structured journal
@@ -821,7 +851,9 @@ For [AxeOS v2.15.4](https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/pow
 and [v2.15.3](https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.3/main/power/TPS546.c#L30-L45),
 the Gamma 601 firmware defaults are 25 A warning and 30 A fault. Live edits
 allow a 1–30 A hard trip on those two versions. Warning settings range
-from 1–25 A, extended to 27 A on the qualifying v2.15.4 board above.
+from 1–25 A normally. The qualifying v2.15.4 board above accepts a per-miner
+warning up to its configured trip. Setting both to the same value leaves
+no advance warning. The 30 A fault default is not a continuous-current rating.
 Other recognized 2.x versions retain the 27 A software trip ceiling. The firmware can
 [load stored overrides](https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/power/vcore.c#L46-L85).
 The status API reports measured current without confirming the active
@@ -953,6 +985,20 @@ rejected share or override an electrical limit.
   result can trigger one repeat without counting as a win. After the required
   wins, the optimizer verifies the ascent again before adopting the higher
   clock. Intermediate steps are ineligible for saved-profile reuse.
+- A single rejected share stops the climb. If all other checks pass, including
+  the configured maximum hardware error rate, the worker can return to the
+  baseline and retest the last clean intermediate clock
+  from the same ascent at the same voltage. For example, after a failed
+  1,045 MHz verification it can compare 1,040 MHz against 1,020 MHz. The
+  shorter route needs a fresh baseline, new comparisons and final verification.
+  Previous wins do not count. A failed safety check, a domain loss or missing
+  telemetry cannot request this retest. Every sample needs a hardware error
+  reading and all four domain readings. A reject percentage estimated from
+  share counters cannot replace missing hardware error data.
+- If the miner refuses a return or loses the connection during an ascent,
+  the worker discards the comparison. It checks the lower clock and measured
+  voltage before another increase. A failed command cannot make the
+  intermediate clock the new baseline.
 - A reachable learned voltage floor or a rise in errors above half the
   configured maximum can trigger a separate voltage trial at the lower
   clock. Voltage gains remain provisional until a clock gain is confirmed.
@@ -1005,8 +1051,10 @@ When a controller restarts, a checkpoint can avoid an unnecessary downclock
 only after three consecutive full qualifying windows at the same champion.
 The evidence expires in ten minutes and is consumed once. Device identity,
 firmware, policy, uptime, readback, current, domains, yield, errors and thermal
-headroom must all still agree. The healthy startup soak still runs. Recovery
-holds, failed points and pending reductions take priority.
+headroom must all still agree. Reattaching after a restart requires power
+below the tighter of the applicable trial limit and 95% of the budget. This
+restart check does not cap a running trial. The healthy startup soak still
+runs. Recovery holds, failed points and pending reductions take priority.
 
 Active mode saves a pending protective reduction in the per-device timing state.
 If an acknowledgement is lost or the settings do not change, the worker keeps
@@ -1139,7 +1187,7 @@ a dedicated control in the Global Settings dialog.
 | `hypertune_timing_min_expected_yield_ratio` | `0.80` | Minimum measured/expected hashrate ratio |
 | `hypertune_timing_temperature_guardband_c` | `4.0` | Required ASIC headroom before adding VCORE |
 | `hypertune_timing_vr_temperature_guardband_c` | `4.0` | Required regulator headroom before adding VCORE |
-| `hypertune_timing_max_power_fraction` | `0.95` | Power-limit fraction allowed before adding VCORE |
+| `hypertune_timing_max_power_fraction` | `0.95` | Fraction of the power budget for ordinary clock and voltage trials. The live form displays 95%. |
 | `hypertune_timing_max_fan_pct` | `90.0` | Compatibility fallback for the cooling-pressure threshold |
 | `hypertune_timing_min_actual_voltage_delta_mv` | `2.0` | Readback change required to prove the VCORE request took effect |
 | `hypertune_timing_environment_retry_delta_c` | `5.0` | Temperature change that can release an environmental retry |
@@ -1274,7 +1322,7 @@ controller:
 | `hypertune_cooling_pressure_vr_temperature_guardband_c` | `10.0` | Required regulator limit headroom under pressure |
 | `hypertune_cooling_pressure_max_temperature_slope_c_per_min` | `0.05` | Maximum ASIC temperature trend under pressure |
 | `hypertune_cooling_pressure_max_vr_temperature_slope_c_per_min` | `0.05` | Maximum regulator temperature trend under pressure |
-| `hypertune_cooling_pressure_max_power_fraction` | `0.95` | Upward-exploration ceiling under pressure; 41.8 W with a 44 W hard limit |
+| `hypertune_cooling_pressure_max_power_fraction` | `0.95` | Trial ceiling under cooling pressure. A 44 W power budget gives 41.8 W at the default fraction. |
 | `hypertune_cooling_pressure_min_fan_rpm` | `500` | Tachometer floor proving the high fan command produces rotation |
 
 ### Fleet identity, per-device policy, and firmware capabilities

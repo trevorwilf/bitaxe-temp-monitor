@@ -8,8 +8,32 @@ from dataclasses import dataclass
 from capabilities import clock_matches
 
 
+PROBE_FRACTION = "hypertune_timing_max_power_fraction"
+PRESSURE_FRACTION = "hypertune_cooling_pressure_max_power_fraction"
+POWER_FRACTIONS = (PROBE_FRACTION, PRESSURE_FRACTION)
+
+
+def power_fractions(config):
+    """Use identical effective limits in the UI, worker and both controllers."""
+    fractions = {}
+    for key in POWER_FRACTIONS:
+        value = config.get(key)
+        try:
+            value = float(value) if not isinstance(value, bool) else None
+        except (ValueError, TypeError, OverflowError):
+            value = None
+        fractions[key] = min(1.0, max(0.01, value)) if _finite(value) else 0.95
+    return fractions
+
+
 def _finite(value):
     return isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def high_fan_duty(policy, speed_pct):
+    """An externally powered fan with telemetry disabled cannot trigger this rule."""
+    return bool(policy.fan_telemetry_enabled and policy.cooling_pressure_enabled
+                and _finite(speed_pct) and speed_pct >= policy.cooling_pressure_fan_pct)
 
 
 def temperature_guardbands(policy, *, adaptive, pressure=False):

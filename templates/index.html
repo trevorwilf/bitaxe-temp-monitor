@@ -110,8 +110,15 @@
             <form id="pf-limit-form" autocomplete="off">
                 <p id="pf-limit-note">Edit related limits together in any order. After a fresh safety check, the tuner applies them to this miner and starts a new measurement at the current clock and voltage.</p>
                 <div id="pf-limit-groups"></div>
+                <div id="pf-power-preview" hidden>
+                    <div><b>Trial power</b><span id="pf-probe-watts"></span></div>
+                    <div><b id="pf-pressure-label">High fan duty</b><span id="pf-pressure-watts"></span></div>
+                    <div id="pf-current-equivalent" hidden><b>Current warning</b><span id="pf-warning-watts"></span></div>
+                </div>
+                <p class="pf-note" id="pf-power-note" hidden>These estimates use the values above. The tuner checks average power, predicted peaks and regulator current separately. A prediction can stop the climb earlier.</p>
                 <p class="pf-note" id="pf-amp-note">Current is the regulator output. At the warning, the tuner stops increasing load. At the hard trip, it starts recovery. These controls leave AxeOS protection settings unchanged.</p>
                 <p id="pf-reference-warning" role="status" hidden></p>
+                <p id="pf-equal-warning" hidden>The warning equals the trip. There is no early warning before recovery.</p>
                 <p id="pf-trip-warning" hidden>30 A is the firmware’s default fault threshold. The hardware may trip before the next five-second poll. The tuner defaults to 27 A.</p>
                 <div class="pf-limit-actions">
                     <button type="submit" id="pf-apply" disabled>Apply limits</button>
@@ -1627,7 +1634,7 @@
                     <p>Pressure VR Guardband (°C): <input type="number" min="0" step="0.1" id="gs-hypertune_cooling_pressure_vr_temperature_guardband_c" value="${escapeHtml(configData.hypertune_cooling_pressure_vr_temperature_guardband_c ?? 10)}"></p>
                     <p>Pressure Max ASIC Slope (°C/min): <input type="number" min="0" step="0.01" id="gs-hypertune_cooling_pressure_max_temperature_slope_c_per_min" value="${escapeHtml(configData.hypertune_cooling_pressure_max_temperature_slope_c_per_min ?? 0.05)}"></p>
                     <p>Pressure Max VR Slope (°C/min): <input type="number" min="0" step="0.01" id="gs-hypertune_cooling_pressure_max_vr_temperature_slope_c_per_min" value="${escapeHtml(configData.hypertune_cooling_pressure_max_vr_temperature_slope_c_per_min ?? 0.05)}"></p>
-                    <p>Pressure Max Power Fraction: <input type="number" min="0.01" max="1" step="0.01" id="gs-hypertune_cooling_pressure_max_power_fraction" value="${escapeHtml(configData.hypertune_cooling_pressure_max_power_fraction ?? 0.95)}"></p>
+                    <p>High fan power limit (fraction of budget): <input type="number" min="0.01" max="1" step="any" id="gs-hypertune_cooling_pressure_max_power_fraction" value="${escapeHtml(configData.hypertune_cooling_pressure_max_power_fraction ?? 0.95)}"></p>
                     <p>Pressure Minimum Fan Tach (RPM): <input type="number" min="0" step="1" id="gs-hypertune_cooling_pressure_min_fan_rpm" value="${escapeHtml(configData.hypertune_cooling_pressure_min_fan_rpm ?? 500)}"></p>
                     <p class="col-span-2 font-semibold">Domain-aware timing-margin diagnosis (bounded VCORE recovery)</p>
                     <p>Timing VCORE Step (mV): <input type="number" min="1" id="gs-hypertune_timing_voltage_step_mv" value="${escapeHtml(configData.hypertune_timing_voltage_step_mv ?? 5)}"></p>
@@ -1644,7 +1651,7 @@
                     <p>Thermal Regression Windows: <input type="number" min="2" id="gs-hypertune_timing_thermal_regression_windows" value="${escapeHtml(configData.hypertune_timing_thermal_regression_windows ?? 4)}"></p>
                     <p>Minimum Domain Ratio: <input type="number" min="0" max="1" step="0.01" id="gs-hypertune_timing_min_domain_ratio" value="${escapeHtml(configData.hypertune_timing_min_domain_ratio ?? 0.5)}"></p>
                     <p>Collapsed Domain Ratio: <input type="number" min="0" max="1" step="0.01" id="gs-hypertune_timing_collapse_domain_ratio" value="${escapeHtml(configData.hypertune_timing_collapse_domain_ratio ?? 0.2)}"></p>
-                    <p>Maximum Probe Power Fraction: <input type="number" min="0.01" max="1" step="0.01" id="gs-hypertune_timing_max_power_fraction" value="${escapeHtml(configData.hypertune_timing_max_power_fraction ?? 0.95)}"></p>
+                    <p>Trial power limit (fraction of budget): <input type="number" min="0.01" max="1" step="any" id="gs-hypertune_timing_max_power_fraction" value="${escapeHtml(configData.hypertune_timing_max_power_fraction ?? 0.95)}"></p>
                     <p>Timing ASIC Guardband (°C): <input type="number" min="0" step="0.1" id="gs-hypertune_timing_temperature_guardband_c" value="${escapeHtml(configData.hypertune_timing_temperature_guardband_c ?? 4)}"></p>
                     <p>Timing VR Guardband (°C): <input type="number" min="0" step="0.1" id="gs-hypertune_timing_vr_temperature_guardband_c" value="${escapeHtml(configData.hypertune_timing_vr_temperature_guardband_c ?? 4)}"></p>
                     <p>Minimum Actual VCORE Delta (mV): <input type="number" min="0" step="0.1" id="gs-hypertune_timing_min_actual_voltage_delta_mv" value="${escapeHtml(configData.hypertune_timing_min_actual_voltage_delta_mv ?? 2)}"></p>
