@@ -35,7 +35,7 @@
         "keywords": "maximum error percentage ASIC hardware errors",
         "title": "Max error rate",
         "tip": "Sets the highest error percentage the tuner accepts. Rising errors can block a climb before this limit.",
-        "detail": "The live maximum is the larger of the starting error limit and the 1.25% app default. The Gamma growth checks can require errors at or below half this limit. With 1% configured, that check allows 0.5%. Pool rejects are counted separately.",
+        "detail": "The live maximum is the larger of the starting error limit and the 1.25% app default. The Gamma growth checks can require errors at or below half this limit. With 1% configured, that check allows 0.5%. Pool rejects are counted separately. Each window used to approve an increase needs zero rejects. One verified stale share can trigger a fresh measurement at the same settings.",
         "values": "Above 0% through 100% in a saved profile · blank defaults to 1.25%"
       },
       {
@@ -113,7 +113,7 @@
         "key": "hypertune_sustained_search_enabled",
         "title": "601 sustained search",
         "tip": "Uses staged clock comparisons to find this 601’s best sustained hashrate. Inherit follows the global policy.",
-        "detail": "The worker checks board identity and telemetry. Use a 5 MHz fine step and a voltage step of 5 mV or less. Three consistent small gains can earn one more comparison. On a retry, a voltage minimum verified on this miner can open a wider comparison. The worker checks voltage at the lower clock first, then verifies every 5 MHz step. Each 601 keeps its own results.",
+        "detail": "The worker checks board identity and telemetry. Use a 5 MHz fine step and a voltage step of 5 mV or less. Three consistent small gains can earn one more comparison. On a retry, a voltage minimum verified on this miner can open a wider comparison. The worker checks voltage at the lower clock first, then verifies every 5 MHz step. Each 601 keeps its own results. If AxeOS identifies exactly one stale share and every other check passes, the tuner discards that window and repeats it once at the same clock and voltage. Earlier clean confirmations still count. A second reject ends the attempt.",
         "values": "Inherit, On or Off"
       },
       {

@@ -988,9 +988,21 @@ rejected share or override an electrical limit.
   at least half the expected increase, and the 10th percentile must hold or
   improve. The tuner still needs the configured wins and a final verified
   ascent. Intermediate steps are ineligible for saved-profile reuse.
-- A single rejected share stops the climb. If all other checks pass, including
-  the configured maximum hardware error rate, the worker can return to the
-  baseline and retest the last clean intermediate clock
+- The tuner can replace **one measurement containing a single stale share**
+  during a sustained clock or voltage comparison. AxeOS must report exactly
+  one new `Stale` rejection. The reason counts must match the reject total
+  throughout the window, and the electrical, thermal, readback, domain, error
+  and throughput checks must pass. The tuner leaves the settings unchanged,
+  discards that measurement and keeps the earlier clean confirmations. The
+  dashboard shows **Repeat after stale share** while it collects a fresh
+  window. The replacement must have accepted shares and zero rejects.
+  A second rejection, a counter reset or a gap in those counters ends the
+  attempt. The retry is shared across the comparison, confirmations and
+  final verification. It never counts as a win.
+- An unclassified or invalid share cannot earn a retry at the same setting.
+  On a clock climb, a single rejection can still allow a shorter comparison.
+  If all other checks pass, including the configured maximum hardware error
+  rate, the worker can return to the baseline and retest the last clean intermediate clock
   from the same ascent at the same voltage. For example, after a failed
   1,045 MHz verification it can compare 1,040 MHz against 1,020 MHz. The
   shorter route needs a fresh baseline, new comparisons and final verification.
@@ -1013,8 +1025,8 @@ rejected share or override an electrical limit.
   example, it can check 1,285 mV at 1,020 MHz before comparing 1,045 MHz
   against 1,020 MHz. It must confirm voltage at the lower clock first.
   A small performance dip can earn one voltage retest when errors did
-  not increase and all guards still pass. A rejected share, missing
-  telemetry or insufficient headroom disqualifies that trial. The worker
+  not increase and all guards still pass. Windows with a rejected share,
+  missing telemetry or insufficient headroom cannot qualify. The worker
   still measures every 5 MHz step and rolls back extra voltage if the
   higher clock does not deliver a repeatable gain.
 - Efficiency trials can reduce voltage at the winning frequency while

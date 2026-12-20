@@ -170,7 +170,14 @@
                     ' on this miner.' + (c.confirmed_below_mhz ?
                     ' The last confirmed clock below it was ' + c.confirmed_below_mhz + ' MHz.' : ''));
             }
-            if (search.retest_mhz != null) {
+            if (w.rejected_delta > 0) {
+                row(control, 'Rejected in last window', w.rejected_delta +
+                    (w.stale_delta == null ? ' · reason unverified' : ' · ' + w.stale_delta + ' stale'));
+            }
+            if (search.stale_retry) {
+                row(control, 'Repeat after stale share', point(search.stale_retry));
+                row(control, 'Prior confirmations', (state.pending_wins || 0) + ' / ' + state.pending_required_wins);
+            } else if (search.retest_mhz != null) {
                 row(control, 'Retest after baseline check', number(search.retest_mhz, 0, ' MHz'));
             } else if (search.voltage_target_mhz != null) {
                 row(control, 'Checking voltage for', number(search.voltage_target_mhz, 0, ' MHz'));

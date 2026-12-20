@@ -59,6 +59,7 @@ from hypertune import (
     CommissioningController,
     HypertuneController,
     OperatingPoint,
+    ShareCounters,
     OptimizerPolicy,
     TunePhase,
     TrialRole,
@@ -2893,6 +2894,43 @@ def _linear_slope_per_min(samples, value_key):
     return slope_per_second * 60.0
 
 
+def _share_counters(info):
+    """Only a complete, unambiguous AxeOS breakdown can identify a stale share."""
+    accepted = info.get("sharesAccepted")
+    rejected = info.get("sharesRejected")
+    reasons = info.get("sharesRejectedReasons")
+    if (type(accepted) is not int or accepted < 0 or type(rejected) is not int
+            or rejected < 0 or not isinstance(reasons, list)):
+        return None
+    total = stale = 0
+    for reason in reasons:
+        if not isinstance(reason, dict):
+            return None
+        count = reason.get("count")
+        message = reason.get("message")
+        if type(count) is not int or count < 0 or not isinstance(message, str) or not message.strip():
+            return None
+        total += count
+        if message.strip().casefold() == "stale":
+            stale += count
+    return ShareCounters(accepted, rejected, stale) if total == rejected else None
+
+
+def _window_share_counters(samples):
+    """Reject incomplete coverage and counter resets, including mid-window resets."""
+    if len(samples) < 2:
+        return None, None
+    last = None
+    for sample in samples:
+        counts = sample.get("share_counts")
+        if (not isinstance(counts, ShareCounters) or counts.accepted != sample.get("shares_accepted")
+                or counts.rejected != sample.get("shares_rejected")
+                or (last is not None and not counts.follows(last))):
+            return None, None
+        last = counts
+    return last.stale - samples[0]["share_counts"].stale, last
+
+
 def _summarize_observation(samples):
     """
     Summarize an observation window of samples.
@@ -3082,6 +3120,7 @@ def _summarize_observation(samples):
         # J/TH = (sum(W) * dt) / (sum(TH/s) * dt) = (sum(W) * 1000) / sum(GH/s)
         avg_j_per_th = (sum_power * 1000.0) / sum_hash
 
+    stale_delta, share_counts = _window_share_counters(samples)
     # Error rate over the window (best-effort):
     # Prefer share reject rate if counters exist; else use instantaneous errorRate if provided.
     err_rate = None
@@ -3210,6 +3249,8 @@ def _summarize_observation(samples):
         "min_input_voltage_mv": min_input_voltage,
         "accepted_delta": delta_acc if n >= 2 else None,
         "rejected_delta": delta_rej if n >= 2 else None,
+        "stale_delta": stale_delta,
+        "share_counts": share_counts,
         "asic_temp_slope_c_per_min": _linear_slope_per_min(samples, "asic_temp"),
         "vr_temp_slope_c_per_min": _linear_slope_per_min(samples, "vr_temp"),
         "power_slope_w_per_min": _linear_slope_per_min(samples, "power"),
@@ -3356,6 +3397,8 @@ def _build_tuning_observation(stats, requested_frequency, requested_voltage):
         ),
         accepted_delta=_coerce_int(stats.get("accepted_delta")),
         rejected_delta=_coerce_int(stats.get("rejected_delta")),
+        stale_delta=stats.get("stale_delta"),
+        share_counts=stats.get("share_counts"),
         valid=valid,
         outdoor_temperature_c=_coerce_float(
             stats.get("avg_outdoor_temperature_c")
@@ -6996,6 +7039,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 "domains": domains if isinstance(domains, list) else None,
                 "shares_accepted": shares_accepted,
                 "shares_rejected": shares_rejected,
+                "share_counts": _share_counters(info),
                 "hw_errors": hw_errors,
                 "error_rate_instant": error_rate_instant,
                 "frequency": float(freq_read) if freq_read is not None else None,
@@ -7242,6 +7286,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             window_status = {
                 "at": now, "ghs": tuning_observation.median_hashrate_ghs,
                 "p10_ghs": tuning_observation.p10_hashrate_ghs,
+                "rejected_delta": tuning_observation.rejected_delta,
+                "stale_delta": tuning_observation.stale_delta,
                 "error_pct": tuning_observation.error_pct, "failed_gates": preflight["failed_gates"],
                 "peak_power_w": window_peak_w,
                 "mean_power_w": tuning_observation.power_w,

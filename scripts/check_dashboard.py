@@ -291,7 +291,15 @@ def main():
             assert expected in panel.inner_text() and "1 / 2" in panel.inner_text()
         assert "Voltage confirmations" in panel.inner_text() and "1045 MHz" in panel.inner_text()
         assert "Confirmed gains" not in panel.inner_text() and "Three small gains" not in panel.inner_text()
+        retry = dict(frequency_mhz=1020, voltage_mv=1275)
+        stale = dict(staged, window=dict(STATE["window"], rejected_delta=1, stale_delta=1),
+                     sustained_search=dict(enabled=True, stale_retry=retry))
+        page.evaluate("([m,s]) => BitaxePerformance.update([m], {[m.ip]:s})", [MINER, stale])
+        assert "Repeat after stale share" in panel.inner_text() and "1020 MHz / 1275 mV" in panel.inner_text()
+        assert "1 stale" in panel.inner_text() and "Prior confirmations" in panel.inner_text()
+        assert "1 / 2" in panel.inner_text() and "Checking voltage for" not in panel.inner_text()
         page.evaluate("([m,s]) => BitaxePerformance.update([m], {[m.ip]:s})", [MINER, STATE])
+        assert "Repeat after stale share" not in panel.inner_text()
         timing = dict(domain_limits=dict(max_boost_mv=50, max_steps=10), phase="idle")
         for stage, expected in (("", "domain recovery up to +50 mV in 10 steps"),
                                 ("candidate", "step 9 of 10"),
