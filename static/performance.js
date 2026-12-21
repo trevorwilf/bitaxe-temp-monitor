@@ -164,6 +164,9 @@
         if (g.reason) row(control, 'Recovery clearance', (g.clear_windows || 0) + ' / 2 windows');
         const search = state.sustained_search;
         if (search?.enabled) {
+            if (search.historical_target && !search.chip_caution) {
+                row(control, 'Previously confirmed on this miner', point(search.historical_target));
+            }
             if (search.chip_caution) {
                 const c = search.chip_caution;
                 add(control, 'p', 'Approaching ' + point(c) + ' in smaller steps after ' + c.reason +
@@ -173,6 +176,15 @@
             if (w.rejected_delta > 0) {
                 row(control, 'Rejected in last window', w.rejected_delta +
                     (w.stale_delta == null ? ' · reason unverified' : ' · ' + w.stale_delta + ' stale'));
+            }
+            if (search.shorter_target) {
+                row(control, 'Shorter comparison', point(search.shorter_target));
+            }
+            if (search.clock_pairs > 0) {
+                row(control, 'Paired measurements for one gain', search.clock_pairs + ' / 3');
+            }
+            if (search.next_experiment) {
+                row(control, 'Next eligible test', clean(search.next_experiment));
             }
             if (search.stale_retry) {
                 row(control, 'Repeat after stale share', point(search.stale_retry));

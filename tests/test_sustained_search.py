@@ -503,8 +503,13 @@ class SustainedSearchTests(unittest.TestCase):
         for f in (1005, 1010, 1015, 1020, 1025):
             tick(c, f, median_hashrate_ghs=2040)
         tick(c, 1000)
-        self.assertEqual(c.recheck_required, 12)
+        self.assertEqual(c.recheck_required, 3)
+        self.assertEqual(c.recheck_windows, 1)
+        self.assertEqual(c.performance_retry.mode, "shorter clock")
         self.assertEqual(c.champion, OperatingPoint(1000, 1200))
+        self.assertFalse(tick(c, 1000).changed)
+        self.assertEqual(tick(c, 1000).point, OperatingPoint(1005, 1200))
+        self.assertEqual(c.sweep.target, OperatingPoint(1020, 1200))
 
     def test_efficiency_cannot_walk_clock_down_or_use_raw_noise_as_budget(self):
         c = tuner()

@@ -113,7 +113,7 @@
         "key": "hypertune_sustained_search_enabled",
         "title": "601 sustained search",
         "tip": "Uses staged clock comparisons to find this 601’s best sustained hashrate. Inherit follows the global policy.",
-        "detail": "The worker checks board identity and telemetry. Use a 5 MHz fine step and a voltage step of 5 mV or less. Three consistent small gains can earn one more comparison. On a retry, a voltage minimum verified on this miner can open a wider comparison. The worker checks voltage at the lower clock first, then verifies every 5 MHz step. Each 601 keeps its own results. If AxeOS identifies exactly one stale share and every other check passes, the tuner discards that window and repeats it once at the same clock and voltage. Earlier clean confirmations still count. A second reject ends the attempt.",
+        "detail": "Use a 5 MHz fine step and a voltage step of 5 mV or less. Each 601 can retest a clock confirmed on that chip within seven days in a similar temperature range. Every 5 MHz step still needs fresh readings. The tuner can compare clocks 15–25 MHz apart, test a shorter route at the last qualified voltage or combine three pairs of measurements for one small gain. With maximum soak off, a healthy performance miss can earn a different test after 3–6 clean windows. Longer configured minimums still apply. Hardware issues and missing readings cancel this shortcut. If AxeOS identifies exactly one stale share and every other check passes, the tuner discards that window and repeats it once at the same clock and voltage. Earlier clean confirmations still count. A second reject ends the attempt.",
         "values": "Inherit, On or Off"
       },
       {

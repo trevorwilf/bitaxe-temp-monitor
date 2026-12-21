@@ -261,4 +261,10 @@ class LearnedFloorTests(unittest.TestCase):
                 self.assertNotEqual(result.point, OperatingPoint(1020, 1285))
                 self.assertFalse(c.pending_wins)
                 self.assertFalse(c.comparison_retry)
-                self.assertEqual(c.champion, OperatingPoint(1020, 1275))
+                if fault:
+                    self.assertEqual(c.champion, OperatingPoint(1020, 1275))
+                    self.assertIsNone(c.shorter_target)
+                else:
+                    self.assertEqual(c.champion, OperatingPoint(1020, 1280))
+                    self.assertEqual(c.shorter_target, OperatingPoint(1030, 1280))
+                    self.assertEqual(result.point, OperatingPoint(1025, 1280))

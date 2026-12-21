@@ -282,6 +282,11 @@ def main():
             if not target:
                 assert "4 / 6" in panel.inner_text()
         for search, expected in (
+            (dict(target_mhz=1030, clock_pairs=2), "Paired measurements for one gain"),
+            (dict(target_mhz=1030, shorter_target=dict(frequency_mhz=1030, voltage_mv=1280)),
+             "1030 MHz / 1280 mV"),
+            (dict(target_mhz=1030, historical_target=dict(frequency_mhz=1050, voltage_mv=1295)),
+             "1050 MHz / 1295 mV"),
             (dict(target_mhz=1030, consistent_gains=3), "Three small gains"),
             (dict(voltage_target_mhz=1045), "Checking voltage for"),
         ):
@@ -291,6 +296,12 @@ def main():
             assert expected in panel.inner_text() and "1 / 2" in panel.inner_text()
         assert "Voltage confirmations" in panel.inner_text() and "1045 MHz" in panel.inner_text()
         assert "Confirmed gains" not in panel.inner_text() and "Three small gains" not in panel.inner_text()
+        retrying = dict(STATE, phase="hold", role="champion",
+                        sustained_search=dict(enabled=True, recheck_windows=2, required_windows=3,
+                                              next_experiment="shorter clock"))
+        page.evaluate("([m,s]) => BitaxePerformance.update([m], {[m.ip]:s})", [MINER, retrying])
+        assert "Next eligible test" in panel.inner_text() and "shorter clock" in panel.inner_text().lower()
+        assert "2 / 3" in panel.inner_text() and "Previously confirmed" not in panel.inner_text()
         retry = dict(frequency_mhz=1020, voltage_mv=1275)
         stale = dict(staged, window=dict(STATE["window"], rejected_delta=1, stale_delta=1),
                      sustained_search=dict(enabled=True, stale_retry=retry))

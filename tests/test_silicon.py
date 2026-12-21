@@ -44,6 +44,42 @@ class ChipProfileTests(unittest.TestCase):
         self.record(at, domain_hashrates_ghs=(505, 510, 0, 511), domain_min_max_ratio=0,
                     collapsed_domain_indexes=(2,), failed=("domain_balance",), **values)
 
+    def suggestions(self, now=NOW+720, temp=50, **limits):
+        bounds = dict(max_mhz=1200, max_mv=1340, max_watts=43.56, warning_a=29.5)
+        return self.chip.retest_points(self.history.db, now, sample(1000, asic_temp_c=temp),
+                                       **{**bounds, **limits})
+
+    def test_hints_survive_limit_edits_only_for_the_same_board_and_profile(self):
+        self.record()
+        self.record(NOW+180)
+        self.assertFalse(self.suggestions())
+        self.record(NOW+360)
+        self.assertEqual(self.suggestions(), ((1010, 1200),))
+        self.open(limits={"power_w": 44})
+        self.assertEqual(self.suggestions(), ((1010, 1200),))
+        self.assertIsNone(self.history.checkpoint)
+        for changed in (dict(identity="mac:020000000002"), dict(device={"firmware": "other"}),
+                        dict(cooling="external"), dict(criteria="other"), dict(fan=False)):
+            with self.subTest(**changed):
+                self.open(**changed)
+                self.assertFalse(self.suggestions())
+
+    def test_positive_history_stays_inside_age_temperature_and_live_limits(self):
+        for i in range(3):
+            self.record(NOW + 180*i)
+        self.assertEqual(self.suggestions(), ((1010, 1200),))
+        for bad in (dict(max_mhz=1000), dict(max_mv=1195), dict(warning_a=23.6),
+                    dict(max_watts=35), dict(temp=55), dict(now=NOW+8*DAY),
+                    dict(now=NOW+300)):
+            with self.subTest(**bad):
+                self.assertFalse(self.suggestions(**bad))
+        self.open(limits={"power_w": 44})
+        self.fail_domain(NOW+540, asic_temp_c=55)
+        self.assertFalse(self.suggestions(temp=40))
+        for i in range(3):
+            self.record(NOW+720+180*i)
+        self.assertEqual(self.suggestions(NOW+1200), ((1010, 1200),))
+
     def test_three_consecutive_windows_and_lowest_verified_voltage(self):
         self.record()
         self.record(NOW+180)

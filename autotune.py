@@ -55,7 +55,7 @@ from recovery import (
     safe_telemetry_snapshot,
 )
 from hypertune import (
-    OPTIMIZER_CRITERIA_VERSION,
+    MEASUREMENT_CRITERIA_VERSION, OPTIMIZER_CRITERIA_VERSION,
     CommissioningController,
     HypertuneController,
     OperatingPoint,
@@ -4582,7 +4582,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         )
     history_context = {
         "identity": device_id, "device": capability_assessment.context, "limits": limits,
-        "bounds": configured_bounds, "criteria": OPTIMIZER_CRITERIA_VERSION,
+        "bounds": configured_bounds, "criteria": MEASUREMENT_CRITERIA_VERSION,
         "cooling": config.get("hypertune_cooling_profile", "default"),
         "fan": config.get("fan_telemetry_enabled", True), "tiers": tier_list,
         "sustained_search": optimizer.sustained_search,
@@ -7342,6 +7342,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 and startup_soak_complete
                 and active_commission_authorized
             )
+            optimizer.confirmed_points = ()
             if history.silicon:
                 optimizer.chip_caution = history.silicon.observe(
                     history.db, history.context, now, tuning_observation,
@@ -7357,6 +7358,18 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     qualified=history.last_qualified, failed_gates=preflight["failed_gates"],
                     error_limit=configured_max_error_pct,
                 )
+                if (optimizer.sustained_search and controller is optimizer and can_optimize_now
+                        and not recovering and not recovery_tracker.hold and not load_guard.reason
+                        and not cooling_monitor.warning and not timing_margin.pending_rollback
+                        and not timing_margin.active_trial
+                        and not timing_margin.derating and not pending_setting_verification
+                        and not pool_disconnected(info) and not optimizer.chip_caution
+                        and history.last_qualified):
+                    optimizer.confirmed_points = history.silicon.retest_points(
+                        history.db, now, tuning_observation, max_mhz=effective_max_frequency,
+                        max_mv=max_volt, max_watts=window_status["trial_power_limit_w"],
+                        warning_a=current_policy.warning_a,
+                    )
             _event(
                 "preflight_completed",
                 {

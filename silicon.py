@@ -1,4 +1,4 @@
-"""Private, per-601 measurements. Only adverse evidence can slow exploration."""
+"""Private, per-601 measurements for guarded retests and conservative retreats."""
 
 import hashlib
 import json
@@ -161,6 +161,40 @@ class SiliconProfile:
                             confirmed_below_mhz=prior[0] if prior else None,
                             reason="weak domain" if weak else "high errors")
 
+    def retest_points(self, db, now, o, *, max_mhz, max_mv, max_watts, warning_a):
+        """Suggest destinations only. Never supply a baseline, a floor or a win.
+
+        A limit edit changes the checkpoint context. The chip, firmware, criteria
+        and cooling profile still have to match. Keep only recent confirmations
+        in this or a neighboring 5 C band with no superseding fault in any band.
+        """
+        if db is None or self.warning or not _finite(o.asic_temp_c):
+            return ()
+        band = int(o.asic_temp_c // 5) * 5
+        try:
+            rows = db.execute("""
+                SELECT s.freq, s.volt
+                FROM silicon_daily s
+                WHERE s.device=? AND s.profile=? AND s.updated BETWEEN ? AND ?
+                  AND s.freq>? AND s.freq<=? AND s.volt<=? AND s.band BETWEEN ? AND ?
+                GROUP BY s.freq, s.volt
+                HAVING SUM(s.good)>=3 AND MAX(s.confirmed) BETWEEN ? AND ?
+                  AND MAX(s.peak_a)>0 AND MAX(s.peak_a)<?
+                  AND SUM(s.total_watts)>0 AND SUM(s.total_watts)<SUM(s.good)*?
+                  AND MAX(s.confirmed) > (
+                      SELECT COALESCE(MAX(b.last_issue),0) FROM silicon_daily b
+                      WHERE b.device=s.device AND b.profile=s.profile
+                        AND b.freq=s.freq AND b.volt=s.volt
+                  )
+                ORDER BY s.freq DESC, s.volt ASC LIMIT 64
+            """, (self.identity, self.key, now - CAUTION_DAYS * DAY, now,
+                  o.point.frequency_mhz, max_mhz, max_mv, band - 5, band + 5,
+                  max(1, now - CAUTION_DAYS * DAY), now, warning_a, max_watts))
+            return tuple((f, v) for f, v in rows if type(f) is int and type(v) is int and v > 0)
+        except (sqlite3.Error, ValueError, OverflowError, TypeError):
+            # A missing suggestion must not disable the separate issue history.
+            return ()
+
     def recent_retreat(self, db, context, now, o):
         """Find a nearby lower clock from this miner's last hour of clean work.
 
@@ -202,8 +236,8 @@ def silicon_report(db, device, now, profile=None):
         if not latest:
             return
         profile = latest[0]
-    # Report comparable history across limit edits. Decisions use the stricter
-    # full controller context above. Older results cannot authorize a write.
+    # Report comparable history across limit edits. A retest suggestion is
+    # advisory only. Older results cannot authorize a settings write.
     rows = db.execute("""
         SELECT freq, volt, band, SUM(good), SUM(issues), SUM(errors),
                SUM(total_ghs), SUM(total_watts), MAX(peak_a), MAX(last_issue),

@@ -160,7 +160,7 @@ class VirtualMiner:
             temp=round(self.asic*4)/4, vrTemp=round(self.vr), current=round(amperage * 1000),
             power=power, maxPower=40, voltage=5290 - (amperage - 11) * 7, uptimeSeconds=t-self.boot,
             hashrateMonitor={"asics": [{"domains": domains}]},
-            poolDifficulty=DIFFICULTY, sharesAccepted=self.shares, sharesRejected=0,
+            poolDifficulty=DIFFICULTY, sharesAccepted=self.shares, sharesRejected=0, sharesRejectedReasons=[],
             poolConnectionInfo="SV2: Connection lost" if self.pool_down else "IPv4 (TLS)",
         )
         if stress and 15 * HOUR <= t < 15 * HOUR + 25:

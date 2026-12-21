@@ -353,9 +353,18 @@ requires at least 12 stable windows for an ordinary steady-state recheck.
 Reconfirmation in the affected band, both ASIC and regulator cooling by 5°C,
 or seven days of age retire that extra caution for the applicable conditions.
 The normal electrical, thermal, readback, recovery and timing protections still
-apply. History cannot request a voltage change, enlarge an upward step, skip a cooldown,
-create a restart checkpoint or raise a ceiling. A live limit change starts a
-fresh decision context while keeping the historical display.
+apply. A live limit change starts a fresh decision context while keeping
+the historical display.
+
+The controller can also suggest a previously confirmed clock for a fresh
+comparison. It looks back seven days on the same miner with matching firmware,
+cooling, fan and measurement criteria. It needs three clean windows and a
+confirmation in the current or adjacent 5 °C ASIC band. A newer issue at
+that clock and voltage in any band rules it out. The suggested point must
+fit the current frequency, voltage, current and power limits. It supplies
+no wins, voltage floor, restart checkpoint or exemption from a cooldown.
+When the search algorithm changes, a valid warm checkpoint may still resume
+the current setting. The tuner has to establish a new maximum.
 
 If the timing controller is already reducing frequency and a domain is still
 down, sustained search can return directly to the highest clean clock up to
@@ -981,13 +990,19 @@ rejected share or override an electrical limit.
   95% of expected yield, measured movement and electrical and thermal headroom.
   A stricter configured limit can still require a one-window retry after a
   small regulator tick. A failed window cannot authorize an increase.
-- A comparison returns to the lower baseline to measure drift. An inconclusive
-  result can trigger one repeat without counting as a win. For a 5 or 10 MHz
-  comparison, three consistent gains with one confirmed win can earn one
-  additional comparison. In each trial, both the mean and median must gain
-  at least half the expected increase, and the 10th percentile must hold or
-  improve. The tuner still needs the configured wins and a final verified
-  ascent. Intermediate steps are ineligible for saved-profile reuse.
+- A comparison returns to the lower baseline to measure drift. A clear gain
+  can earn one confirmation. With continuous share counters and maximum
+  soak off, an ambiguous 5 or 10 MHz test can instead use **three paired
+  comparisons for one confirmation**. Each candidate is compared with the
+  baseline readings before and after it. At least two pairs must improve
+  both mean and median. Across the set, both gains must exceed half the
+  expected increase. The score weights the mean twice as heavily as the
+  median and must exceed the noise floor and measured uncertainty. The
+  average 10th percentile cannot drop at 5 MHz. At 10 MHz its allowed
+  drop is at most half the uncertainty threshold. A broken set earns no
+  credit. Without continuous counters the ordinary individual comparisons
+  still apply. The tuner needs the configured number of wins and a final
+  verified ascent. Intermediate steps cannot become saved profiles.
 - The tuner can replace **one measurement containing a single stale share**
   during a sustained clock or voltage comparison. AxeOS must report exactly
   one new `Stale` rejection. The reason counts must match the reject total
@@ -1018,21 +1033,28 @@ rejected share or override an electrical limit.
   configured maximum can trigger a separate voltage trial at the lower
   clock. Voltage gains remain provisional until a clock gain is confirmed.
   Timing recovery, failed-pair cooldowns and hard protections retain priority.
-- On a retry, a 5 or 10 MHz comparison can be too small to separate from
-  measurement noise. If one voltage step reaches a minimum previously
-  verified on this chip by a baseline, candidate and return comparison,
-  the tuner can test that voltage to open a 15–25 MHz comparison. For
-  example, it can check 1,285 mV at 1,020 MHz before comparing 1,045 MHz
-  against 1,020 MHz. It must confirm voltage at the lower clock first.
-  A small performance dip can earn one voltage retest when errors did
-  not increase and all guards still pass. Windows with a rejected share,
-  missing telemetry or insufficient headroom cannot qualify. The worker
-  still measures every 5 MHz step and rolls back extra voltage if the
-  higher clock does not deliver a repeatable gain.
+- The tuner favors comparisons **15–25 MHz apart** when a 5 or 10 MHz
+  gain could be lost in normal variation. It can test one voltage step to
+  a previously verified minimum on a retry, or on the first attempt if
+  the endpoint was recently confirmed. It must qualify voltage at the
+  lower clock first. A small performance dip can earn one voltage retest
+  when errors did not increase and all guards still pass.
+- For example, the tuner may test 1,285 mV at 1,020 MHz to reach a former
+  1,040 MHz setting. If that voltage misses on performance alone, it can
+  return to the qualified 1,280 mV setting and try 1,025 then 1,030 MHz.
+  A wide clock comparison that misses can also earn a shorter test.
+  The shorter route needs its own wins. Unproductive extra voltage rolls
+  back. A failed safety check, missing measurements or a serious regression
+  cannot earn this alternative.
 - Efficiency trials can reduce voltage at the winning frequency while
   preserving at least 99.5% of the qualified hashrate. During hold, six
   eligible windows with headroom can reopen the search at steady temperatures.
-  Misses extend the wait to 12 and then 24 windows. A configured longer
+  Ordinary misses extend the wait to 12 and then 24 windows. With maximum
+  soak off, a performance-only miss can instead count fresh, clean windows
+  at the unchanged baseline toward a new test after three windows, or six
+  after repeated misses. A shorter clock comparison comes first. If that
+  misses too, the tuner evaluates a separate voltage test under the usual
+  guards. An eligibility gap cancels the shorter wait. A configured longer
   qualification period takes precedence.
 - Upward writes also check the peak power scaled by positive clock change
   and the square of positive voltage change, plus 0.5 W and one minute of
