@@ -428,6 +428,58 @@ class RecoveryVerificationTests(unittest.TestCase):
         self.assertTrue(healthy)
         self.assertEqual(reasons, [])
 
+    def test_602_boot_clock_cannot_inflate_recovery_verification(self):
+        boot = healthy_info(boardVersion="602", version="v2.15.4", uptimeSeconds=0,
+                            frequency=900, actualFrequency=50, expectedHashrate=1836,
+                            smallCoreCount=2040)
+        # The worker may already be enforcing 525 when AxeOS still reports 900.
+        for clock in (525, 900):
+            expected, rate = autotune._hashrate_basis(boot, clock)
+            self.assertEqual(expected, 1836)
+            self.assertEqual(rate * 900, 1836)
+            recovery = rate * 525
+            self.assertEqual(recovery, 1071)
+            self.assertEqual(recovery * self.policy.min_hashrate_ratio, 535.5)
+            self.assertFalse(evaluate_recovery_health(boot, recovery, 525, 1150, self.policy)[0])
+            settled = healthy_info(boardVersion="602", expectedHashrate=1071, hashRate=535.5)
+            self.assertTrue(evaluate_recovery_health(settled, recovery, 525, 1150, self.policy)[0])
+            for changes in (dict(hashRate=535.49), dict(actualFrequency=50), dict(voltage=4600),
+                            dict(coreVoltageActual=500), dict(miningPaused=True),
+                            dict(hashrateMonitor={"asics": [{"domains": [250, 0, 250, 250]}]})):
+                with self.subTest(changes=changes):
+                    sample = dict(settled, **changes)
+                    self.assertFalse(evaluate_recovery_health(sample, recovery, 525, 1150, self.policy)[0])
+
+    def test_core_based_reference_remains_paired_with_its_own_clock(self):
+        sample = healthy_info(boardVersion="801", frequency=900, actualFrequency=50, smallCoreCount=2040,
+                              asicCount=2, expectedHashrate=1836)
+        target, rate = autotune._hashrate_basis(sample, 525)
+        self.assertEqual(target, 2142)
+        self.assertEqual(rate * 900, 3672)
+        self.assertEqual(autotune._hashrate_basis(dict(sample, actualFrequency=899.5), 525),
+                         (target, rate))
+
+    def test_602_geometry_handles_stale_firmware_rate_in_both_directions(self):
+        for clock, expected in ((900, 1071), (525, 1836)):
+            sample = healthy_info(boardVersion="602", frequency=clock, actualFrequency=50,
+                                  expectedHashrate=expected, smallCoreCount=2040)
+            self.assertEqual(autotune._hashrate_basis(sample, 525), (expected, 2.04))
+        # With neither count, an old low expected rate cannot weaken the threshold.
+        sample = healthy_info(boardVersion="602", frequency=900, actualFrequency=50, expectedHashrate=1071)
+        self.assertEqual(autotune._hashrate_basis(sample, 525), (1071, 2.04))
+
+    def test_other_board_uses_reported_rate_and_its_requested_clock(self):
+        sample = healthy_info(ASICModel="BM1368", boardVersion="401", frequency=600,
+                              expectedHashrate=900, actualFrequency=50)
+        self.assertEqual(autotune._hashrate_basis(sample, 525), (900, 1.5))
+
+    def test_missing_or_unusable_reference_never_uses_starting_pll(self):
+        for raw in (0, None, float("nan"), True, -20):
+            sample = healthy_info(frequency=raw, actualFrequency=50, expectedHashrate=1836)
+            self.assertEqual(autotune._hashrate_basis(sample, 525), (1836, 2.04))
+            self.assertEqual(autotune._hashrate_basis(dict(sample, expectedHashrate=raw), 525),
+                             (0, 2.04))
+
     def test_stale_moving_averages_never_qualify_recovery(self):
         for updates in (
             {"hashRate": 0, "hashRate_1m": 2200, "hashRate_10m": 2200},
@@ -1330,6 +1382,7 @@ class RecoveryOrchestrationTests(unittest.TestCase):
     ):
         class StopAfterWaits:
             def __init__(self, limit):
+                self.now = time.time()
                 self.limit = limit
                 self.count = 0
                 self.stopped = False
@@ -1337,7 +1390,8 @@ class RecoveryOrchestrationTests(unittest.TestCase):
             def is_set(self):
                 return self.stopped
 
-            def wait(self, _seconds):
+            def wait(self, seconds):
+                self.now += seconds
                 self.count += 1
                 if self.count >= self.limit:
                     self.stopped = True
@@ -1482,7 +1536,9 @@ class RecoveryOrchestrationTests(unittest.TestCase):
         apply_settings.side_effect = apply_live
         messages = []
 
-        with mock.patch("autotune.load_config", return_value=runtime_config):
+        stop = StopAfterWaits(40)
+        with mock.patch("autotune.load_config", return_value=runtime_config), \
+                mock.patch("autotune.time.time", side_effect=lambda: stop.now):
             autotune.monitor_and_adjust(
                 miner["ip"],
                 miner["type"],
@@ -1499,9 +1555,10 @@ class RecoveryOrchestrationTests(unittest.TestCase):
                 miner["max_vr_temp"],
                 miner["mac"],
                 miner["nickname"],
-                StopAfterWaits(40),
+                stop,
             )
 
+        self.assertTrue(any("Observation (10s, 2 samples)" in msg for msg, _ in messages))
         passed_receipt, error = autotune._load_commission_receipt(receipt_path)
         self.assertIsNone(error)
         self.assertEqual(passed_receipt["outcome"], "passed")

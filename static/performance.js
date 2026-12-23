@@ -21,6 +21,7 @@
     const clean = str => String(str || '').replaceAll('_', ' ');
     let states = {}, period = '24h', report, lastRequest = 0, sequence = 0, loadError = '';
     const pending = new Set();
+    const expandedTiers = new Set();
     const identity = m => m.device_id || 'mac:' + m.mac.replace(/[:-]/g, '').toLowerCase();
 
     function add(parent, tag, text, cls) {
@@ -151,17 +152,147 @@
         el('warnings').hidden = !warnings.length;
         const control = el('controller'), domains = el('domains'), power = el('cooling');
         [control, domains, power].forEach(n => n.replaceChildren());
+        const errors = (m.at > w.at ? m.error_recovery : w.error_recovery) ?? m.error_recovery;
         const status = state.emergency_pause?.confirmed ? 'Mining paused' :
+            errors ? 'Waiting for hardware errors to settle' :
             m.recovery ? 'Recovering' : state.pending_readback ? 'Verifying settings' :
             m.startup_soak ? 'Startup soak' : m.settling_seconds > 0 ? 'Settling for ' + duration(m.settling_seconds) :
             clean(state.phase) || 'Worker offline';
         add(control, 'strong', status);
+        if (state.mode === 'active' && typeof state.maintenance_requested === 'boolean') {
+            const enabled = state.maintenance_requested, id = state.device_id;
+            const h = state.handoff || {};
+            function maintenanceButton(label, prepare) {
+                const button = add(control, 'button', label);
+                button.type = 'button';
+                button.disabled = pending.has(id);
+                button.onclick = async () => {
+                    if (pending.has(id) || selector.value !== id) return;
+                    pending.add(id);
+                    button.disabled = true;
+                    try {
+                        const response = await fetch('/api/autotune/maintenance/' + encodeURIComponent(id), {
+                            method: 'PATCH', headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify({enabled: prepare || !enabled, prepare_update: prepare}),
+                            signal: AbortSignal.timeout(8000)
+                        });
+                        if (!response.ok) throw new Error();
+                    } catch {
+                        loadError = 'Could not verify the maintenance request. Check the worker status.';
+                    } finally { pending.delete(id); }
+                };
+            }
+            maintenanceButton(enabled ? 'Resume comparisons' : 'Hold for maintenance', false);
+            if (m.checkpoint_supported && h.worker && !h.requested) {
+                maintenanceButton('Prepare for update', true);
+                add(control, 'p', 'Preparation may lower the clock or voltage in small steps to reach a proven setting. A hold alone stays at the baseline.');
+            }
+            if (h.requested) {
+                const left = h.valid_until * 1000 - Date.now();
+                const ready = h.ready && left > 0 && p.checkpoint_ready;
+                const label = add(control, 'p', ready ? 'Ready for a controller update. Recheck immediately before deployment.' :
+                    h.ready ? 'Waiting for fresh live checks' : h.reason);
+                if (ready) setTimeout(() => { label.textContent = 'Waiting for fresh live checks'; }, left);
+                if (h.point) row(control, 'Update setting', clean(h.tier) + ' · ' + point(h.point));
+            } else if (enabled) add(control, 'p', p.checkpoint_ready ? 'Resume checkpoint verified.' :
+                m.checkpoint_supported === false ? 'Holding after return. This miner requires normal startup checks.' :
+                'Waiting for a healthy baseline. Safety checks remain active. No restart is requested.');
+        }
+        if (errors) {
+            row(control, 'Last window / recovery target', number(w.error_pct, 3, '%') +
+                ' / ≤ ' + number(w.error_target_pct ?? m.error_target_pct, 3, '%'), true);
+            row(control, 'Last evaluation', clock(w.at));
+        }
+        if (m.startup_soak) row(control, 'Healthy startup time remaining', duration(m.startup_remaining_seconds));
+        if (state.pending_readback && Number.isFinite(m.readback_remaining_seconds))
+            row(control, 'Readback time remaining', duration(m.readback_remaining_seconds));
+        if (Number.isFinite(m.uptime_seconds)) row(control, 'Time since boot', duration(m.uptime_seconds));
+        const timing = state.timing_margin || {};
+        const floors = timing.learned_voltage_floors || [];
+        const mhz = state.current_point?.frequency_mhz;
+        const limiting = floors.filter(f => f.frequency_mhz <= mhz)
+            .sort((a, b) => b.voltage_mv - a.voltage_mv)[0];
+        const next = floors.find(f => f.frequency_mhz > mhz && f.voltage_mv > (limiting?.voltage_mv || 0));
+        for (const f of [limiting, next].filter(Boolean)) {
+            row(control, (f === limiting ? 'Active' : 'Next') + ' floor · ' + point(f),
+                [f.verified ? 'Verified' : 'Provisional', clean(f.source),
+                 f.origin?.frequency_mhz && 'from ' + point(f), f.age_seconds != null && duration(f.age_seconds) + ' old',
+                 duration(f.remaining_seconds) + ' left'].filter(Boolean).join(' · '));
+        }
+        const detail = timing.last_decision?.details || {};
+        const budget = timing.active_trial?.step_budget || detail.step_budget;
+        if (budget) row(control, 'Voltage evaluation · needed / available',
+            duration(budget.required_seconds) + ' / ' + duration(budget.remaining_seconds), !budget.fits);
+        if (detail.comparison?.unmet?.length) {
+            row(control, 'Unmet checks', detail.comparison.unmet.join(', '));
+            if (detail.comparison.unmet.includes('median hashrate'))
+                row(control, 'Median / minimum', rate(detail.comparison.candidate.median_hashrate_ghs) +
+                    ' / ' + rate(detail.comparison.median_floor_ghs));
+        }
         if (m.required_samples) {
+            if (m.work_stage) row(control, 'Current task', clean(m.work_stage));
             row(control, clean(m.window_kind) + ' samples', m.samples + ' / ' + m.required_samples);
             row(control, 'Live clock / VCORE', number(m.actual_frequency_mhz, 1, ' MHz') + ' / ' + number(m.actual_voltage_mv, 0, ' mV'));
-            row(control, 'Resume checkpoint', p.checkpoint_ready ? 'Verified' : 'Collecting evidence');
+            row(control, 'Resume checkpoint', p.checkpoint_ready ? 'Verified' :
+                m.checkpoint_supported === false ? 'Normal startup required' : 'Collecting evidence');
         }
         if (g.reason) row(control, 'Recovery clearance', (g.clear_windows || 0) + ' / 2 windows');
+        const recovery = state.quick_recovery;
+        const profiles = state.hardened_profiles || {};
+        const best = profiles.best_profile;
+        const tier = profiles.current_profile?.tier;
+        const title = name => name.charAt(0).toUpperCase() + name.slice(1);
+        if (tier) {
+            row(control, 'Current tier', title(tier.name) + ' · ' + tier.verified_restarts + ' verified restarts');
+            row(control, 'Healthy time · current / best since failure',
+                duration(tier.streak_seconds) + ' / ' + duration(tier.best_seconds));
+            if (tier.reason) row(control, 'Next qualification', tier.reason);
+        }
+        if (profiles.tier_profiles?.length) {
+            row(control, 'Qualified settings', Object.entries(profiles.tier_counts).filter(([, n]) => n)
+                .map(([name, n]) => title(name) + ' ' + n).join(' · '));
+            const list = add(control, 'details');
+            const id = state.device_id;
+            list.open = expandedTiers.has(id);
+            list.ontoggle = () => list.open ? expandedTiers.add(id) : expandedTiers.delete(id);
+            add(list, 'summary', 'View recovery settings');
+            for (const entry of profiles.tier_profiles) {
+                row(list, title(entry.tier.name) + ' · ' + point(entry.point),
+                    duration(entry.tier.best_seconds) + ' · ' + rate(entry.performance?.recovery_hashrate_floor_ghs));
+            }
+            add(list, 'p', 'Up to 12 settings with their best continuous run and estimated hashrate floor. Live checks still apply.');
+        }
+        const climb = state.clean_restart;
+        if (climb?.action && climb.action !== 'idle') {
+            row(control, 'Clean restart', [clean(climb.action), climb.tier, climb.target && point(climb.target),
+                climb.required_seconds && duration(climb.healthy_seconds) + ' / ' + duration(climb.required_seconds),
+                climb.reason].filter(Boolean).join(' · '));
+        }
+        const prior = recovery?.reference_ghs ?? report?.hours?.current?.useful_ghs;
+        if (best) {
+            const floor = best.performance?.recovery_hashrate_floor_ghs;
+            row(control, 'Best profile · ' + point(best.point), clean(best.level) + ' · ' +
+                best.eligible_windows + ' windows · longest run ' + duration(best.longest_continuous_hours * 3600));
+            if (Number.isFinite(floor)) row(control, 'Estimated floor', rate(floor) +
+                (Number.isFinite(prior) ? ' · ' + number(floor - prior, 1, ' GH/s vs reference hour') : ''));
+            row(control, 'Passed since last failure', best.restart_tests.passed_after_failure +
+                ' restart · ' + best.recovery_tests.passed_after_failure + ' recovery');
+        }
+        if (recovery && recovery.action !== 'idle') {
+            row(control, 'Quick recovery', clean(recovery.action) + ' · ' + recovery.reason);
+            if (recovery.target) {
+                row(control, 'Verified route evidence', recovery.boots + ' boots · ' + point(recovery.target));
+                row(control, 'Expected ramp / verification', duration(recovery.seconds) + ' / ' + duration(recovery.soak_seconds));
+                if (Number.isFinite(recovery.lost_gh))
+                    row(control, 'Estimated work lost during ramp', number(recovery.lost_gh / 1000, 2, ' TH'));
+                row(control, 'Qualified floor / prior hour', rate(recovery.floor_ghs) + ' / ' + rate(recovery.reference_ghs));
+                row(control, 'Difference from prior rate', number(recovery.floor_ghs - recovery.reference_ghs, 1, ' GH/s'));
+            }
+        }
+        if (state.waiting_for_fresh_reference) add(control, 'p', 'Stale share on return. Waiting for a clean baseline.');
+        if (state.last_comparison?.failed_metric) row(control, 'Comparison missed',
+            clean(state.last_comparison.failed_metric) + ' · lower tail ' +
+            number(state.last_comparison.p10_delta_ghs, 1, ' GH/s'));
         const search = state.sustained_search;
         if (search?.enabled) {
             if (search.historical_target && !search.chip_caution) {
@@ -205,6 +336,9 @@
                 }
             } else if (state.phase === 'hold' && state.role === 'champion') {
                 row(control, 'Stable windows for recheck', search.recheck_windows + ' / ' + search.required_windows);
+                if (search.hold_replacement_pending) {
+                    add(control, 'p', 'One stale share skipped. Waiting for a clean replacement window.');
+                }
             } else {
                 row(control, 'Sustained search', 'Enabled');
             }
@@ -253,11 +387,11 @@
                 const rule = (sensor) => {
                     const cap = thermal['max_' + sensor + '_slope_c_per_min'];
                     if (Number.isFinite(cap)) return limit(cap, '°C/min');
-                    return thermal[sensor + '_temperature_band'] === 'cool' ? 'Cool' : '—';
+                    return ['warm', 'cool'].includes(thermal[sensor + '_temperature_band']) ? 'No fixed cap' : '—';
                 };
                 row(power, 'Trend limits · ASIC / regulator', rule('asic') + ' / ' + rule('vr'));
-                if (rule('asic') === 'Cool' || rule('vr') === 'Cool') {
-                    add(power, 'p', 'Cool means more than 5°C below the limit. Rapid heating still triggers protection.');
+                if (rule('asic') === 'No fixed cap' || rule('vr') === 'No fixed cap') {
+                    add(power, 'p', 'More than 2°C below its limit, a sensor can warm normally. Rapid heating and a forecast that reaches the limit still block increases.');
                 }
             }
             const d = cooling.baseline_delta;
@@ -350,7 +484,105 @@
         add(ticks, 'span', clock(samples.at(-1).at));
     }
 
+    function renderHours(hours) {
+        const latest = hours?.latest;
+        el('hours').hidden = !latest;
+        if (!latest) return;
+        const stamp = at => new Date(at * 1000).toLocaleString([], {
+            weekday: 'short', hour: '2-digit', minute: '2-digit'
+        });
+        const useful = h => h?.complete ? rate(h.useful_ghs) : 'Incomplete';
+        const coverage = h => number(h.coverage_pct, 2, '% data') + ' / ' +
+            number(h.counter_coverage_pct, 2, '% counters');
+        const clocks = h => Object.entries(h.confirmed_seconds || {});
+        const latestBox = el('hour-latest'), comparison = el('hour-comparison');
+        const times = el('hour-clocks'), requests = el('decisions');
+        for (const box of [latestBox, comparison, times, requests]) box.replaceChildren();
+        el('hour-title').textContent = 'Rolling hour · ' +
+            (latest.complete ? rate(latest.useful_ghs) + ' useful' : 'Incomplete coverage or share data') +
+            (hours.best ? ' · 7-day best ' + rate(hours.best.useful_ghs) : '');
+        row(latestBox, 'Ending', stamp(latest.end));
+        row(latestBox, 'Useful estimate', useful(latest));
+        row(latestBox, 'Wall-clock rate', rate(latest.wall_ghs));
+        row(latestBox, 'Coverage', coverage(latest));
+        row(latestBox, 'Accepted / rejected', latest.accepted + ' / ' + latest.rejected);
+        row(latestBox, 'Zero hash / recovery', duration(latest.zero_hash_seconds) +
+            ' / ' + duration(latest.recovery_seconds));
+        if (hours.best) row(comparison, 'Best ending ' + stamp(hours.best.end), useful(hours.best));
+        if (hours.previous?.complete) row(comparison, 'Previous hour', useful(hours.previous));
+        const release = hours.release || hours;
+        for (const [label, h] of [['Before update', release.earlier], ['Since update', release.current]]) {
+            row(comparison, label + (h ? ' · ' + stamp(h.end) : ''), h ? useful(h) : 'No complete hour');
+        }
+        if (release.current && release.earlier) {
+            const delta = release.current.useful_ghs - release.earlier.useful_ghs;
+            row(comparison, 'Change in useful rate', (delta > 0 ? '+' : '') + number(delta, 1, ' GH/s'));
+        }
+        if (latest.changing_seconds != null) {
+            row(times, 'Readback / settling', duration(latest.changing_seconds));
+        }
+        for (const [phase, data] of Object.entries(latest.phases || {})) {
+            row(times, clean(phase), [duration(data.seconds), number(data.error_pct, 3, '% errors'),
+                number(data.gh / 1000, 2, ' TH'), number(data.wh, 2, ' Wh'),
+                data.accepted + ' accepted', data.rejected + ' rejected'].join(' · '));
+        }
+        if (Number.isFinite(latest.axeos_ghs)) row(times, 'AxeOS at ' + clock(latest.axeos_at), rate(latest.axeos_ghs));
+        if (hours.best?.axeos_at) row(times, 'AxeOS at best hour end', rate(hours.best.axeos_ghs) + ' · ' + stamp(hours.best.axeos_at));
+        if (hours.first_display_227) row(times, 'First recorded 2.27 TH/s or higher', stamp(hours.first_display_227.axeos_at));
+        if (hours.matched?.pairs) row(times, 'Matched hours · median change',
+            hours.matched.pairs + ' pairs · ' + number(hours.matched.median_delta_ghs, 1, ' GH/s'));
+        for (const [stage, seconds] of Object.entries(latest.stage_seconds || {}))
+            row(times, clean(stage), duration(seconds));
+        for (const [setting, seconds] of Object.entries(latest.point_seconds || {}))
+            row(times, setting + ' MHz/mV', duration(seconds) + ' at measured settings');
+        for (const [freq, seconds] of clocks(latest)) row(times, freq + ' MHz', duration(seconds));
+        if (!clocks(latest).length) add(times, 'p', 'No confirmed clock time recorded this hour.');
+        if (!hours.decisions.length) add(requests, 'p', 'No settings requests recorded yet.');
+        for (const request of hours.decisions) {
+            const h = request.result;
+            const label = [stamp(request.at), point(request), clean(request.source), clean(request.purpose)]
+                .filter(Boolean).join(' · ');
+            if (!h) {
+                row(requests, label, request.pending ? 'Collecting until ' + stamp(request.at + 3600) : 'Interrupted');
+                continue;
+            }
+            row(requests, label, [useful(h), coverage(h), h.rejected + ' rejected',
+                duration(h.changing_seconds) + ' changing',
+                ...clocks(h).map(([freq, seconds]) => duration(seconds) + ' at ' + freq + ' MHz')
+            ].join(' · '));
+        }
+    }
+
     function renderReport() {
+        renderHours(report?.hours);
+        const evidence = report?.observations;
+        if (evidence) {
+            const box = el('decisions');
+            row(box, 'Outage to reconnection / gaps between online polls',
+                duration(evidence.paired_outage_seconds) + ' / ' + duration(evidence.online_gap_seconds));
+            for (const [gate, count] of Object.entries(evidence.failed_checks || {}))
+                row(box, 'Failed check · ' + clean(gate), String(count));
+            for (const [key, count] of Object.entries(evidence.deferred))
+                row(box, key + ' MHz/mV', count.visits + ' deferred · ' + (count.later_wins || 0) +
+                    ' later wins · ' + duration(count.deferred_window_seconds) + ' of deferred windows · ' + clean(count.reason));
+            if (evidence.counts?.rollback_verified || evidence.counts?.discarded_wins)
+                row(box, 'Verified rollbacks / discarded wins', (evidence.counts.rollback_verified || 0)
+                    + ' / ' + (evidence.counts.discarded_wins || 0));
+            for (const [scope, counts] of Object.entries(evidence.stale)) {
+                row(box, clean(scope) + ' · stale shares', (counts.replacement_clean || 0) + ' replaced · ' +
+                    (counts.replacement_failed || 0) + ' reset · ' + (scope === 'hold'
+                        ? (counts.windows_preserved || 0) + ' windows retained'
+                        : (counts.wins_preserved || 0) + ' wins retained'));
+                const reasons = ['repeated_reject', 'counter_gap', 'health_or_limits', 'interruption']
+                    .filter(k => counts[k]).map(k => clean(k) + ' ' + counts[k]);
+                if (reasons.length) row(box, 'Reset reasons', reasons.join(' · '));
+            }
+            for (const item of evidence.recent.slice(0, 8)) {
+                row(box, clock(item.at) + ' · ' + clean(item.kind),
+                    [item.frequency_mhz && point(item), clean(item.outcome), item.reason,
+                    item.seconds && duration(item.seconds), clean(item.failed_metric)].filter(Boolean).join(' · ') || 'Recorded');
+            }
+        }
         chipProfile(report?.silicon);
         const history = report?.summaries || {}, focus = history[period];
         for (const button of el('periods').children) {
@@ -409,6 +641,7 @@
     async function refresh(force) {
         if (force) {
             loadError = '';
+            report = null;
             for (const button of el('fleet').querySelectorAll('.pf-select')) {
                 button.setAttribute('aria-pressed', String(button.value === selector.value));
             }
@@ -417,7 +650,7 @@
         if (!force && Date.now() - lastRequest < 55000) return;
         lastRequest = Date.now();
         const id = ++sequence;
-        if (force) { report = null; renderReport(); }
+        if (force) renderReport();
         try {
             const response = await fetch('/api/performance/' + encodeURIComponent(selector.value) +
                 '?period=' + period, {cache: 'no-store', signal: AbortSignal.timeout(8000)});

@@ -35,6 +35,15 @@
 #pf-summary { display: flex; gap: 6px 16px; flex-wrap: wrap; margin-top: 12px; font-size: 13px; }
 #pf-summary span { display: inline-block; }
 #pf-summary b { color: var(--pf-quiet); font-weight: 450; margin-right: 5px; }
+#pf-hours { margin: 14px 0; }
+#pf-hours #pf-hour-title { color: var(--pf-green); font-weight: 600; }
+#pf-hours #pf-decisions { font-size: 13px; max-height: 270px; }
+#pf-decisions .pf-row { border-bottom: 1px solid var(--pf-edge); padding: 7px 0; }
+#pf-decisions .pf-row span:first-child { flex: 0 0 31%; }
+@media (max-width: 640px) {
+    #pf-decisions .pf-row { flex-direction: column; align-items: flex-start; }
+    #pf-decisions .pf-row span:last-child { text-align: left; }
+}
 #perf figure { padding: 10px; min-width: 0; }
 #perf figcaption, #perf .pf-row { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
 #perf figcaption { font-size: 13px; flex-wrap: wrap; }

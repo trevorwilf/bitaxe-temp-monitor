@@ -19,6 +19,7 @@ from autotune import (
     is_apply_best_active,
     is_autotuning_active,
     monitor_and_adjust,
+    request_maintenance,
     submit_live_limits,
     release_automatic_recovery_holds_for_enabled_miners,
     restart_bitaxe,
@@ -208,6 +209,16 @@ def autotune_status():
         "miners": get_hypertune_status(),
         "weather": get_weather_status(),
     })
+
+
+@app.route('/api/autotune/maintenance/<string:device_id>', methods=['PATCH'])
+def change_maintenance(device_id):
+    try:
+        data = _json_object()
+        return jsonify(request_maintenance(device_id, data.get("enabled"),
+                                           prepare_update=data.get("prepare_update", False))), 202
+    except ValueError as exc:
+        return jsonify({"message": str(exc)}), 400
 
 
 @app.route('/api/autotune/limits/<string:device_id>', methods=['PATCH'])
@@ -956,7 +967,7 @@ def restart_miner_api(miner_id):
     if ip is None:
         return jsonify({"message": "Miner not found."}), 404
     log_message(f"Restarting miner at {ip} (id={miner_id})...", "warning")
-    msg = restart_bitaxe(ip)
+    msg = restart_bitaxe(ip, operator=True)
     failed = "Error" in msg
     log_message(msg, "error" if failed else "info")
     return jsonify({"message": msg}), 502 if failed else 200

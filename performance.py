@@ -7,6 +7,7 @@ never extend the last good hashrate. Only small numerical summaries reach disk.
 from collections import Counter, defaultdict
 from contextlib import closing
 import hashlib
+import heapq
 import json
 import math
 from pathlib import Path
@@ -15,10 +16,16 @@ import statistics
 
 from capabilities import clock_matches, verified_mining_pause
 from silicon import SiliconProfile, silicon_report
+from tuning_report import matched_hours, read_notes, summarize
 
 
 PERIODS = {"1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800}
 RETENTION = PERIODS["7d"]
+HOUR = PERIODS["1h"]
+MAX_POLL_GAP = 12
+HOUR_FIELDS = ("observed", "counter_seconds", "accepted", "rejected", "gh", "pool_gh",
+               "tracked", "generation_seconds", "changing", "hashing", "recovering", "offline", "pool_down",
+               "asic_c", "asic_c_seconds", "vr_c", "vr_c_seconds")
 SENSORS = ("asic_c", "vr_c", "amps", "watts")
 EVENTS = {
     "outage", "reconnected", "planned_restart", "unexpected_reboot", "controller_start",
@@ -76,11 +83,17 @@ def _reading(now, info, amps, recovery, restarting):
         "fallback": info.get("isUsingFallbackStratum", info.get("useFallbackStratum")),
         "asic_c": number(info.get("temp")), "vr_c": number(info.get("vrTemp")),
         "amps": number(amps), "watts": number(info.get("power")),
+        "error": number(info.get("errorPercentage")), "os_hour": number(info.get("hashRate_1h")),
+        "frequency": number(info.get("actualFrequency")), "voltage": number(info.get("coreVoltage")),
     }
 
 
 def _integrate(row, sample, seconds, valid):
     row["seconds"] += seconds
+    row["tracked"] += seconds
+    # Older databases already tracked the previous search controller.
+    # Keep this release boundary distinct, including through partial minutes.
+    row["generation_seconds"] += seconds
     for key in ("recovering", "restarting"):
         if sample[key]:
             row[key] += seconds
@@ -95,9 +108,26 @@ def _integrate(row, sample, seconds, valid):
     rate = sample["ghs"]
     if rate is not None and 0 <= rate <= 100000:
         row["observed"] += seconds
+        phase = "transition" if sample.get("changing") else "settled"
+        row[phase + "_seconds"] += seconds
+        row[phase + "_gh"] += rate * seconds
+        if sample.get("error") is not None:
+            row[phase + "_error"] += sample["error"] * seconds
+            row[phase + "_error_seconds"] += seconds
+        if sample.get("watts") is not None:
+            row[phase + "_wh"] += sample["watts"] * seconds / 3600
+        if sample.get("voltage") and sample.get("frequency") and not sample.get("changing"):
+            row[f"point_{round(sample['frequency'])}/{round(sample['voltage'])}"] += seconds
+        if sample.get("work_stage"):
+            row["stage_" + sample["work_stage"]] += seconds
+        if sample.get("changing"):
+            row["changing"] += seconds
         if rate > 1:
             row["hashing"] += seconds
             row["gh"] += rate * seconds
+            if (sample.get("confirmed_clock") and not sample.get("changing")
+                    and not sample["recovering"] and not sample["restarting"]):
+                row[f"clock_{sample['confirmed_clock']}"] += seconds
             if not sample["pool_down"]:
                 row["pool_gh"] += rate * seconds
     for key in SENSORS:
@@ -125,6 +155,9 @@ def _shares(row, before, after, seconds, *, include_counts):
     row["accepted"] += accepted
     if include_counts:
         row["rejected"] += after["rejected"] - before["rejected"]
+        phase = "transition" if before.get("changing") else "settled"
+        row[phase + "_accepted"] += accepted
+        row[phase + "_rejected"] += after["rejected"] - before["rejected"]
     row["counter_seconds"] += seconds
     if (before["difficulty"] == after["difficulty"] and 0 < (after["difficulty"] or 0) <= 2**64
             and before["fallback"] == after["fallback"]):
@@ -137,7 +170,7 @@ def _combine(total, row, fraction=1.0):
     for key, value in row.items():
         if key.startswith("max_"):
             total[key] = max(total[key], value)
-        elif key not in {"start", "end"}:
+        elif key not in {"start", "end", "os_hour", "os_at"}:
             total[key] += value * fraction
 
 
@@ -165,6 +198,105 @@ def _summary(row, elapsed):
         duration = row[key + "_seconds"]
         result[key] = round(row[key] / duration, 3) if duration else None
         result["max_" + key] = round(row["max_" + key], 3) if duration else None
+    return result
+
+
+def _hour_values(row):
+    return {k: v for k, v in row.items() if k in HOUR_FIELDS or k.startswith(
+        ("clock_", "settled_", "transition_", "stage_", "point_"))}
+
+
+def _hour_result(total, end):
+    """Reject gaps before rounding. Wall time always includes zeros and reversals."""
+    full = total["observed"] >= HOUR - 1e-6
+    shares = total["accepted"] + total["rejected"]
+    counters = total["counter_seconds"] >= HOUR - 1e-6
+    tracked = total["tracked"]
+    source = "earlier" if tracked < 1e-6 else "current" if tracked >= HOUR - 1e-6 else "mixed"
+    generation = total["generation_seconds"]
+    return {
+        "start": end - HOUR, "end": end, "controller": source,
+        "generation": "earlier" if generation < 1e-6 else "current" if generation >= HOUR - 1e-6 else "mixed",
+        "asic_c": round(total["asic_c"] / total["asic_c_seconds"], 2) if total["asic_c_seconds"] >= HOUR - 1e-6 else None,
+        "vr_c": round(total["vr_c"] / total["vr_c_seconds"], 2) if total["vr_c_seconds"] >= HOUR - 1e-6 else None,
+        "point_seconds": {k[6:]: round(v, 2) for k, v in total.items() if k.startswith("point_") and v > 0.01},
+        "stage_seconds": {k[6:]: round(v, 2) for k, v in total.items() if k.startswith("stage_") and v > 0.01},
+        "phases": {p: {
+            **{k: round(total[p + "_" + k], 3) for k in ("seconds", "gh", "wh", "accepted", "rejected")},
+            "error_pct": (round(total[p + "_error"] / total[p + "_error_seconds"], 4)
+                          if total[p + "_error_seconds"] > 0.01 else None)
+        } for p in ("transition", "settled") if total[p + "_seconds"] > 0.01},
+        "complete": bool(full and counters and shares),
+        "coverage_pct": round(total["observed"] * 100 / HOUR, 3),
+        "counter_coverage_pct": round(total["counter_seconds"] * 100 / HOUR, 3),
+        "wall_ghs": round(total["gh"] / HOUR, 2),
+        "useful_ghs": (round(total["pool_gh"] * total["accepted"] / shares / HOUR, 2)
+                       if full and counters and shares else None),
+        "accepted": round(total["accepted"]), "rejected": round(total["rejected"]),
+        "changing_seconds": round(total["changing"], 2) if tracked else None,
+        "confirmed_seconds": {key[6:]: round(value, 2) for key, value in total.items()
+                              if key.startswith("clock_") and value > 1e-6} if tracked else None,
+        "zero_hash_seconds": round(total["observed"] - total["hashing"], 2),
+        "recovery_seconds": round(total["recovering"], 2),
+        "offline_seconds": round(total["offline"], 2),
+        "pool_down_seconds": round(total["pool_down"], 2),
+    }
+
+
+def _rolling_hours(rows, now):
+    """One pass through closed minutes, with missing minutes left empty."""
+    end = int(now // 60) * 60
+    # A refresh can precede the first poll across the minute boundary.
+    # Keep the last closed minute only while that next poll is still due.
+    last_sample = rows[max(rows)].get("end", now) if rows else now
+    if last_sample < end and now - last_sample <= MAX_POLL_GAP:
+        end -= 60
+    start = max(end - RETENTION, min(min(rows, default=end), end - HOUR))
+    total, window = Counter(), {}
+    independent = []
+    result = {"latest": None, "previous": None, "best": None, "earlier": None, "current": None}
+    if not rows:
+        return dict(result, change_ghs=None)
+    for slot in range(start, end, 60):
+        old = window.pop(slot - HOUR, None)
+        if old:
+            total.subtract(old)
+            # Dynamic keys would otherwise include every historical setting
+            # in every subsequent hour, long after it left the window.
+            for key in old:
+                if key.startswith(("point_", "clock_", "stage_")) and abs(total[key]) < 1e-8:
+                    del total[key]
+        if slot in rows:
+            window[slot] = _hour_values(rows[slot])
+            total.update(window[slot])
+        until = slot + 60
+        if until - start < HOUR:
+            continue
+        if until not in (end, end - HOUR) and total["observed"] < HOUR - 1e-6:
+            continue
+        hour = _hour_result(total, until)
+        last = rows.get(slot, {})
+        if until <= last.get("os_at", 0) <= until + MAX_POLL_GAP:
+            hour.update(axeos_ghs=last["os_hour"], axeos_at=last["os_at"])
+            if hour["complete"] and round(last["os_hour"] / 1000, 2) >= 2.27:
+                result.setdefault("first_display_227", hour)
+        if until == end:
+            result["latest"] = hour
+        if until == end - HOUR:
+            result["previous"] = hour
+        if not hour["complete"] or hour["controller"] == "mixed":
+            continue
+        if until % HOUR == 0:
+            independent.append(hour)
+        if hour["generation"] != "mixed":
+            result.setdefault("release", {})[hour["generation"]] = hour
+        result[hour["controller"]] = hour
+        if result["best"] is None or hour["useful_ghs"] >= result["best"]["useful_ghs"]:
+            result["best"] = hour
+    earlier, current = result["earlier"], result["current"]
+    result["matched"] = matched_hours(independent)
+    result["change_ghs"] = (round(current["useful_ghs"] - earlier["useful_ghs"], 2)
+                            if earlier and current else None)
     return result
 
 
@@ -212,7 +344,7 @@ def history_report(path, now, period="24h", live=None, *, device=None, profile=N
     """Read via a separate handle so web clients cannot interrupt the worker."""
     if period not in PERIODS:
         raise ValueError("Choose 1h, 6h, 24h or 7d.")
-    rows, events = {}, []
+    rows, events, decisions, notes = {}, [], [], []
     silicon = None
     if Path(path).is_file():
         uri = Path(path).resolve().as_uri() + "?mode=ro"
@@ -223,6 +355,16 @@ def history_report(path, now, period="24h", live=None, *, device=None, profile=N
             events = [dict(at=t, kind=kind, frequency_mhz=f, voltage_mv=v) for t, kind, f, v in db.execute(
                 "SELECT at, kind, freq, volt FROM events WHERE at BETWEEN ? AND ? ORDER BY at",
                 (now - RETENTION, now))]
+            notes = read_notes(db, now - RETENTION, now)
+            requests = {n["at"]: n for n in notes if n["kind"] == "request"}
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decision_hours'").fetchone():
+                for t, f, v, payload in db.execute(
+                        "SELECT at, freq, volt, payload FROM decision_hours WHERE at BETWEEN ? AND ? "
+                        "ORDER BY at DESC LIMIT 40", (now - RETENTION, now)):
+                    decisions.append(dict(at=t, frequency_mhz=f, voltage_mv=v,
+                                          source=requests.get(t, {}).get("source"), purpose=requests.get(t, {}).get("purpose"),
+                                          pending=payload is None and now <= t + HOUR + MAX_POLL_GAP,
+                                          result=json.loads(payload) if payload else None))
             try:
                 silicon = silicon_report(db, device, now, profile)
             except (sqlite3.Error, ValueError, TypeError, OverflowError):
@@ -230,6 +372,11 @@ def history_report(path, now, period="24h", live=None, *, device=None, profile=N
     if live and live.get("end", 0) > now - RETENTION:
         rows[int(live["start"] // 60) * 60] = live
     result = _rollup([rows[k] for k in sorted(rows)], events, now, period)
+    result["hours"] = _rolling_hours(rows, now)
+    result["hours"]["decisions"] = decisions
+    since = now - PERIODS[period]
+    result["observations"] = summarize([n for n in notes if n["at"] >= since],
+                                       [e for e in events if e["at"] >= since])
     if silicon:
         result["silicon"] = silicon
     return result
@@ -255,6 +402,9 @@ class OperatingHistory:
         self.best = None
         self.bands = []
         self._saved = False
+        self._live_proof = None
+        self._boundaries = []
+        self._work = Counter()
         try:
             Path(path).parent.mkdir(exist_ok=True, parents=True)
             self.db = sqlite3.connect(path, timeout=0.05, isolation_level=None)
@@ -264,6 +414,12 @@ class OperatingHistory:
                 CREATE TABLE IF NOT EXISTS minutes (minute INTEGER PRIMARY KEY, payload TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS events (at REAL, kind TEXT, freq INTEGER, volt INTEGER);
                 CREATE INDEX IF NOT EXISTS event_time ON events(at);
+                CREATE TABLE IF NOT EXISTS decision_hours (
+                    at REAL, freq INTEGER, volt INTEGER, payload TEXT);
+                CREATE INDEX IF NOT EXISTS decision_time ON decision_hours(at);
+                CREATE TABLE IF NOT EXISTS tuning_notes (
+                    at REAL, kind TEXT, freq INTEGER, volt INTEGER, details TEXT);
+                CREATE INDEX IF NOT EXISTS tuning_time ON tuning_notes(at);
                 CREATE TABLE IF NOT EXISTS checkpoint (id INTEGER PRIMARY KEY, payload TEXT);
                 CREATE TABLE IF NOT EXISTS windows (
                     at REAL PRIMARY KEY, context TEXT, freq INTEGER, volt INTEGER,
@@ -272,6 +428,7 @@ class OperatingHistory:
                 CREATE INDEX IF NOT EXISTS window_context ON windows(context, at);
             """)
             self._prune(now)
+            self._interrupt_decisions()
             if learn_silicon:
                 self.silicon = SiliconProfile(self.db, context, now)
             # Single-use proof. Any later reattachment needs fresh continuous evidence.
@@ -292,7 +449,8 @@ class OperatingHistory:
             self.db = None
 
     def _prune(self, now):
-        for table, key in (("minutes", "minute"), ("events", "at"), ("windows", "at")):
+        for table, key in (("minutes", "minute"), ("events", "at"), ("windows", "at"),
+                           ("decision_hours", "at"), ("tuning_notes", "at")):
             self.db.execute(f"DELETE FROM {table} WHERE {key} < ?", (now - RETENTION - 60,))
         self.last_prune = now
 
@@ -312,32 +470,86 @@ class OperatingHistory:
                             (slot, json.dumps(self.live, allow_nan=False, separators=(",", ":"))))
             self.live = None
 
-    def record(self, now, info, amps, *, recovery=False, restarting=False):
+    def note(self, now, kind, point=None, **data):
+        """Use only bounded numeric values and internal labels, never raw API messages."""
+        if self.db is not None:
+            try:
+                self.db.execute("INSERT INTO tuning_notes VALUES (?, ?, ?, ?, ?)",
+                    (now, kind, getattr(point, "frequency_mhz", None), getattr(point, "voltage_mv", None),
+                     json.dumps(data, allow_nan=False, separators=(",", ":"))))
+            except (sqlite3.Error, ValueError, TypeError) as exc:
+                self.error = type(exc).__name__
+
+    def decision(self, now, point, *, dispatched, source=None, purpose=None):
+        """Start an independent hour at the request, including unsuccessful attempts."""
+        if self.db is None:
+            return
+        try:
+            record = self.db.execute("INSERT INTO decision_hours VALUES (?, ?, ?, NULL)",
+                                     (now, point.frequency_mhz, point.voltage_mv))
+            heapq.heappush(self._boundaries, (now, record.lastrowid, None, dispatched))
+            self.note(now, "request", point, source=source, purpose=purpose, dispatched=dispatched)
+        except sqlite3.Error as exc:
+            self._disable(exc)
+
+    def _interrupt_decisions(self):
+        # SQL NULL means in progress. JSON null means the writer stopped
+        # before the hour finished. Never resume across an observation gap.
+        self.db.execute("UPDATE decision_hours SET payload='null' WHERE payload IS NULL")
+        self._boundaries.clear()
+        self._work.clear()
+
+    def _advance_decisions(self, at, sample):
+        # Split only at the two edges of each decision. Overlapping hours
+        # share one cumulative counter, with no polling or work per open hour.
+        while self._boundaries and self._boundaries[0][0] <= at:
+            when, key, before, dispatched = heapq.heappop(self._boundaries)
+            if before is None:
+                if dispatched:
+                    sample["changing"] = True
+                heapq.heappush(self._boundaries, (when + HOUR, key, self._work.copy(), False))
+            else:
+                result = _hour_result(self._work - before, when)
+                self.db.execute("UPDATE decision_hours SET payload=? WHERE rowid=?",
+                                (json.dumps(result, allow_nan=False, separators=(',', ':')), key))
+        if not self._boundaries:
+            self._work.clear()
+
+    def record(self, now, info, amps, *, recovery=False, restarting=False,
+               changing=False, confirmed_clock=None, work_stage=None):
         if self.db is None:
             return
         sample = _reading(now, info, amps, recovery, restarting)
+        sample.update(changing=changing, confirmed_clock=confirmed_clock, work_stage=work_stage)
         prior, self.previous = self.previous, sample
         if prior is None:
             return
         gap = now - prior["at"]
+        if gap > MAX_POLL_GAP:
+            self.note(now, "poll_gap", seconds=round(gap, 3), stage=prior.get("work_stage"),
+                      both_online=bool(prior["online"] and sample["online"]))
         if sample["online"] != prior["online"]:
             self.event(now, "reconnected" if sample["online"] else "outage")
         if prior["online"] and sample["online"] and sample["pool_down"] != prior["pool_down"]:
             self.event(now, "pool_disconnected" if sample["pool_down"] else "pool_reconnected")
-        if not sample["online"] or sample["pool_down"] or gap > 12 or gap <= 0 or not sample["ghs"]:
+        if not sample["online"] or sample["pool_down"] or gap > MAX_POLL_GAP or gap <= 0 or not sample["ghs"]:
             self.invalidate()
-        if gap <= 0 or gap > 300:
-            self.event(now, "clock_discontinuity")
-            return
         if self.db is None:
             return
         try:
+            if gap <= 0 or gap > 300:
+                self._interrupt_decisions()
+                self.event(now, "clock_discontinuity")
+                return
             if now - self.last_prune >= 3600:
                 self._prune(now)
             start = prior["at"]
+            self._advance_decisions(start, prior)
             while start < now:
                 slot = int(start // 60) * 60
                 end = min(now, slot + 60)
+                if self._boundaries:
+                    end = min(end, self._boundaries[0][0])
                 if self.live and self.live["start"] < slot:
                     self._flush()
                 if not self.live:
@@ -348,15 +560,23 @@ class OperatingHistory:
                     # Never double count after the system clock moved backward.
                     return
                 row["end"] = end
-                _integrate(row, prior, end - start, gap <= 12)
-                if gap <= 12:
-                    event = _shares(row, prior, sample, end - start, include_counts=end == now)
+                delta = Counter()
+                _integrate(delta, prior, end - start, gap <= MAX_POLL_GAP)
+                if gap <= MAX_POLL_GAP:
+                    event = _shares(delta, prior, sample, end - start, include_counts=end == now)
                     if event and end == now:
                         self.event(now, event)
                         self.invalidate()
                         if self.db is None:
                             return
+                _combine(row, delta)
+                if (end == slot + 60 and now - end <= MAX_POLL_GAP
+                        and sample["os_hour"] is not None and sample["os_hour"] >= 0):
+                    row["os_hour"], row["os_at"] = sample["os_hour"], now
                 self.live = dict(row)
+                if self._boundaries:
+                    self._work.update(_hour_values(delta))
+                    self._advance_decisions(end, prior)
                 start = end
         except (sqlite3.Error, ValueError, TypeError, OverflowError) as exc:
             self._disable(exc)
@@ -375,6 +595,7 @@ class OperatingHistory:
 
     def _clear_checkpoint(self):
         self.streak = 0
+        self._live_proof = None
         self.last_window = None
         self.checkpoint = None
         if self.db and self._saved:
@@ -383,6 +604,11 @@ class OperatingHistory:
                 self._saved = False
             except sqlite3.Error as exc:
                 self._disable(exc)
+
+    def saved_checkpoint(self):
+        """Only return a checkpoint produced by this live writer."""
+        if self.db is not None and self._saved and self._live_proof and not self.error:
+            return self._live_proof.copy()
 
     def qualify(self, now, o, *, eligible, uptime=None, allow_checkpoint=False):
         """Learn only full, stable, balanced windows. Return a matched thermal baseline."""
@@ -423,6 +649,7 @@ class OperatingHistory:
                         self.db.execute("INSERT OR REPLACE INTO checkpoint VALUES (1, ?)",
                                         (json.dumps(proof, allow_nan=False),))
                         self._saved = True
+                        self._live_proof = proof
                 self.db.execute("INSERT OR REPLACE INTO windows VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                 (now, self.context, f, v, *observed, weather, self.streak))
                 self.last_qualified = True
@@ -500,6 +727,8 @@ class OperatingHistory:
             return
         try:
             self._flush()
+            if self._boundaries:
+                self._interrupt_decisions()
         except (sqlite3.Error, ValueError, TypeError) as exc:
             self._disable(exc)
         if self.db is not None:

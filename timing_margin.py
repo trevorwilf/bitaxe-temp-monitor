@@ -104,6 +104,7 @@ class TimingMarginPolicy:
     max_episode_voltage_steps: int = 5
     domain_max_boost_mv: int = 0  # Zero inherits the original probe limit.
     write_settle_seconds: int = 30
+    readback_seconds: int = 30
     diagnostic_window_seconds: int = 60
     qualification_window_seconds: int = 180
     min_recovery_domain_ratio: float = 0.80
@@ -298,6 +299,7 @@ class TimingMarginPolicy:
             domain_max_boost_mv=min(DOMAIN_MAX_BOOST_MV, integer(
                 "hypertune_timing_domain_max_boost_mv", 0)),
             write_settle_seconds=integer("autotune_settle_time", 30),
+            readback_seconds=integer("hypertune_setting_verify_timeout_seconds", 30, 5),
             diagnostic_window_seconds=min(90, integer(
                 "hypertune_timing_diagnostic_window_seconds", 60, 60)),
             qualification_window_seconds=integer(
@@ -593,18 +595,18 @@ class TimingMarginController:
         adaptive = self.sustained_search and self.output_current_policy is not None
         asic = temperature_trend(
             observation, "asic", self.max_temperature_c, self.policy,
-            adaptive=adaptive, pressure=pressure_active, settling=settling,
+            pressure=pressure_active, settling=settling,
             slope_override=asic_slope_override,
         )
         vr = temperature_trend(
             observation, "vr", self.max_vr_temperature_c, self.policy,
-            adaptive=adaptive, pressure=pressure_active, settling=settling,
+            pressure=pressure_active, settling=settling,
             slope_override=vr_slope_override,
         )
         asic_temp = self._finite(asic.temperature_c)
         vr_temp = self._finite(vr.temperature_c)
         asic_guardband, vr_guardband = temperature_guardbands(
-            self.policy, adaptive=adaptive, pressure=pressure_active,
+            self.policy, pressure=pressure_active,
         )
         max_power_fraction = (
             self.policy.cooling_pressure_max_power_fraction
@@ -1061,9 +1063,35 @@ class TimingMarginController:
             return "diagnostic"
         return "qualification"
 
+    def _step_budget(self, trial, now, *, domain=False, restoring=False):
+        """Reserve the HTTP write, measured readback, settling and a complete evaluation."""
+        started = trial.get("started_at_epoch", now)
+        deadline = min(started + STANDARD_MAX_SECONDS, started + self._episode_seconds(trial),
+                       trial.get("deadline_epoch", math.inf))
+        diagnostic = max(60, min(90, self.policy.diagnostic_window_seconds))
+        settling = min(1, self.policy.settling_windows) if restoring else self.policy.settling_windows
+        measurement = diagnostic if domain else max(180, self.policy.qualification_window_seconds)
+        if not domain and settling:
+            measurement += (settling + 1) * diagnostic  # include the regression seed
+        # The write path first fetches the live identity and load. Both
+        # that GET and the subsequent PATCH have a ten second timeout.
+        required = 20 + self.policy.readback_seconds + self.policy.write_settle_seconds + measurement
+        return {"required_seconds": required, "remaining_seconds": max(0, deadline - now),
+                "deadline_epoch": deadline, "fits": started <= now and now + required < deadline}
+
+    def _guard_step(self, observation, now, *, domain=False, restoring=False, comparison=None):
+        budget = self._step_budget(self.active_trial or {}, now, domain=domain, restoring=restoring)
+        if budget["fits"]:
+            return None
+        if self.active_trial:
+            return self.poll_deadline(now=now, observation=observation,
+                                      insufficient=budget, comparison=comparison)
+        return self._decision(True, "hold", None, "No complete voltage evaluation fits the episode.",
+                              step_budget=budget)
+
     def poll_deadline(
         self, *, now: Optional[float] = None, point: Optional[OperatingPoint] = None,
-        observation: Optional[TuningObservation] = None,
+        observation: Optional[TuningObservation] = None, insufficient=None, comparison=None,
     ) -> Optional[TimingMarginDecision]:
         """Expire an episode at sample cadence, including during a long window.
 
@@ -1084,7 +1112,7 @@ class TimingMarginController:
         # recovery or retrying an already measured voltage. Never renew a climb.
         if trial.get("stage") in ("deferred_start", "candidate", "voltage_prepare"):
             deadline = min(deadline, started + STANDARD_MAX_SECONDS)
-        if started <= now < deadline:
+        if started <= now < deadline and insufficient is None:
             return None
         live = observation.point if observation is not None else (point or self.current_point)
         origin_data = trial.get("origin") or live.as_dict()
@@ -1109,9 +1137,16 @@ class TimingMarginController:
                          "origin_point": origin.as_dict(), "origin_voltage_mv": fallback.voltage_mv,
                          "started_at_epoch": now}
         self.phase = TimingMarginPhase.DERATE
+        reason = "Bounded timing episode expired."
+        if insufficient:
+            reason = (f"Next voltage evaluation needs {insufficient['required_seconds']}s with "
+                      f"{insufficient['remaining_seconds']:.1f}s remaining.")
+            if comparison and comparison.get("unmet"):
+                reason += " Unmet checks: " + ", ".join(comparison["unmet"]) + "."
         return self._decision(True, "rollback_derate", fallback,
-                              "Bounded timing episode expired. Lower load and defer renewed diagnosis without learning a hardware fault.",
-                              trial_id=trial.get("trial_id"), budget_expired=True)
+            reason + " Lower load and defer renewed diagnosis without learning a hardware fault.",
+            trial_id=trial.get("trial_id"), budget_expired=True, step_budget=insufficient,
+            comparison=comparison)
 
     def confirm_rollback(self, point: OperatingPoint) -> None:
         target = self.pending_rollback
@@ -1375,6 +1410,9 @@ class TimingMarginController:
             }
             return self._next_derate(observation, signals, now)
 
+        blocked = self._guard_step(observation, now, domain=domain)
+        if blocked:
+            return blocked
         deferred = self.active_trial or {}
         if not deferred:
             self.trial_sequence += 1
@@ -1493,6 +1531,11 @@ class TimingMarginController:
         )
         partial = error_improved or domain_improved or hash_improved
         return successful, partial, {
+            "median_floor_ghs": hash_floor, "median_delta_ghs": current_hash - hash_floor,
+            "unmet": [name for name, passed in (
+                ("domains", domain_healthy), ("errors", error_healthy),
+                ("median hashrate", hash_healthy or kind == "yield_recovery"),
+                ("expected yield", yield_healthy or kind != "yield_recovery")) if not passed],
             "domain_healthy": domain_healthy,
             "error_healthy": error_healthy,
             "hash_healthy": hash_healthy,
@@ -1565,12 +1608,11 @@ class TimingMarginController:
     ) -> TimingMarginDecision:
         floor_key = str(observation.point.frequency_mhz)
         previous_floor = self.learned_floors.get(floor_key) or {}
-        self.learned_floors[floor_key] = {
+        learned = {
             "frequency_mhz": observation.point.frequency_mhz,
-            "voltage_mv": max(
-                observation.point.voltage_mv,
-                int(previous_floor.get("voltage_mv", self.min_voltage)),
-            ),
+            "voltage_mv": observation.point.voltage_mv,
+            "source": trial.get("kind") or "timing_trial",
+            "origin": dict(trial.get("origin") or {}),
             "qualified_at_epoch": now,
             "expires_at_epoch": now
             + self.policy.learned_floor_ttl_seconds,
@@ -1585,6 +1627,11 @@ class TimingMarginController:
             "qualification_seconds": float(trial.get("healthy_seconds", 0)),
             "thermal_history": list(trial.get("thermal_history") or []),
         }
+        # A lower-voltage result cannot re-date, certify or weaken a higher
+        # protection floor. Keep the incident and expiry together.
+        if ((self._finite(previous_floor.get("expires_at_epoch")) or 0) <= now
+                or int(previous_floor.get("voltage_mv", 0)) <= learned["voltage_mv"]):
+            self.learned_floors[floor_key] = learned
         origin_data = trial.get("origin") or {}
         origin = OperatingPoint(
             int(origin_data.get("frequency_mhz", observation.point.frequency_mhz)),
@@ -1647,7 +1694,11 @@ class TimingMarginController:
         confirmations = max(2, int(trial.get("required_confirmations", self.policy.confirmation_windows)))
         settle = self.policy.write_settle_seconds
         diagnostic = max(60, min(90, self.policy.diagnostic_window_seconds))
+        # Reserve the next voltage write. Each later step must fit again
+        # against the original deadline using the actual elapsed time.
         preparation = settle + window + voltage_steps * (settle + diagnostic)
+        if voltage_steps:
+            preparation += 20 + self.policy.readback_seconds
         if voltage_steps and now + preparation >= trial["started_at_epoch"] + STANDARD_MAX_SECONDS:
             return False
         required = preparation + window * confirmations + clock_steps * (settle + diagnostic)
@@ -1743,6 +1794,9 @@ class TimingMarginController:
                 if (not safety["eligible"] or self._pair_rejected(prepare, observation, now)
                         or now >= trial["started_at_epoch"] + STANDARD_MAX_SECONDS):
                     return self._rollback_trial(trial, observation, now, "Voltage preparation blocked by headroom, cooldown or time budget.", safety=safety, reject_pair=False)
+                blocked = self._guard_step(observation, now, domain=True)
+                if blocked:
+                    return blocked
                 trial["prepare_prior_actual_mv"] = actual
                 return self._domain_target(trial, prepare,
                                            "voltage_prepare", now,
@@ -1807,6 +1861,9 @@ class TimingMarginController:
             target = OperatingPoint(observation.point.frequency_mhz, next_voltage)
             safety = self.voltage_safety(observation, next_voltage)
             if safety["eligible"] and not self._pair_rejected(target, observation, now):
+                blocked = self._guard_step(observation, now, domain=True)
+                if blocked:
+                    return blocked
                 trial["attempted_voltages_mv"] = attempted + [next_voltage]
                 trial["prior_rung_actual_mv"] = actual
                 trial["candidate_point"] = target.as_dict()
@@ -1924,6 +1981,9 @@ class TimingMarginController:
                     returned_issue_categories=sorted(returned_issues),
                     baseline_after=returned_snapshot,
                 )
+            blocked = self._guard_step(observation, now, restoring=True)
+            if blocked:
+                return blocked
             trial["return_baseline"] = returned_snapshot
             trial["reproduced_issue_categories"] = reproduced_issues
             trial["aba_verified"] = True
@@ -2181,6 +2241,9 @@ class TimingMarginController:
             next_safety = safety
 
         if can_continue:
+            blocked = self._guard_step(observation, now, comparison=comparison)
+            if blocked:
+                return blocked
             next_point = OperatingPoint(
                 observation.point.frequency_mhz, next_voltage
             )
@@ -2562,6 +2625,9 @@ class TimingMarginController:
         now = time.time()
         self._prune(now)
         active = dict(self.active_trial) if self.active_trial else None
+        if active:
+            active["step_budget"] = self._step_budget(active, now,
+                domain=active.get("kind") == "domain_recovery")
         rejected = [
             {
                 **item,
@@ -2599,7 +2665,12 @@ class TimingMarginController:
             "last_voltage_safety": self.last_safety,
             "last_decision": self.last_decision,
             "learned_voltage_floors": sorted(
-                self.learned_floors.values(),
+                (dict(item,
+                      age_seconds=(max(0, int(now - float(item["qualified_at_epoch"])))
+                                   if self._finite(item.get("qualified_at_epoch")) is not None else None),
+                      remaining_seconds=max(0, math.ceil(float(item["expires_at_epoch"]) - now)),
+                      verified=item.get("aba_verified") is True and item.get("provisional") is False)
+                 for item in self.learned_floors.values()),
                 key=lambda item: int(item.get("frequency_mhz", 0)),
             ),
             "rejected_pairs": sorted(

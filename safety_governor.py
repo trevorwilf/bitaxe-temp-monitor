@@ -36,11 +36,13 @@ def high_fan_duty(policy, speed_pct):
                 and _finite(speed_pct) and speed_pct >= policy.cooling_pressure_fan_pct)
 
 
-def temperature_guardbands(policy, *, adaptive, pressure=False):
-    """Always reserve the last two degrees in sustained search, including at write time."""
-    minimum = 2.0 if adaptive else 0.0
-    asic = max(minimum, policy.temperature_guardband_c)
-    vr = max(minimum, policy.vr_temperature_guardband_c)
+NEAR_LIMIT_C = 2.0
+
+
+def temperature_guardbands(policy, *, pressure=False):
+    """Reserve at least the last two degrees on every rig, including at write time."""
+    asic = max(NEAR_LIMIT_C, policy.temperature_guardband_c)
+    vr = max(NEAR_LIMIT_C, policy.vr_temperature_guardband_c)
     if pressure:
         asic = max(asic, policy.cooling_pressure_temperature_guardband_c)
         vr = max(vr, policy.cooling_pressure_vr_temperature_guardband_c)
@@ -57,8 +59,8 @@ class TemperatureTrend:
     detail: str
 
 
-def temperature_trend(o, sensor, ceiling, policy, *, adaptive, pressure,
-                      settling=False, slope_override=None, allow_missing=False):
+def temperature_trend(o, sensor, ceiling, policy, *, pressure,
+                      settling=False, slope_override=None):
     """Check one sensor against its own live ceiling. Rates are in C/min.
 
     Keep the raw regression for logs and comparisons. A settled step can make
@@ -76,38 +78,35 @@ def temperature_trend(o, sensor, ceiling, policy, *, adaptive, pressure,
         configured = policy.max_vr_temperature_slope_c_per_min
         pressure_limit = policy.cooling_pressure_max_vr_temperature_slope_c_per_min
     slope = measured if slope_override is None else slope_override
-    band, limit = "fixed", configured
-    if adaptive:
-        if (not _finite(temp) or temp < 0 or not _finite(ceiling)
-                or (peak is not None and (not _finite(peak) or peak < 0))):
-            return TemperatureTrend(None, "unknown", None, None, False,
-                                    f"{label} temperature and ceiling are required")
-        if peak is not None:
-            temp = max(temp, peak)
-        room = ceiling - temp
-        if room <= 2:
-            band, limit = "near", 0.25
-        elif room <= 5:
-            band, limit = "warm", 1.0
-        else:
-            band, limit = "cool", None
-        # Preserve deliberately tighter per-device limits.
-        if configured < 0.25:
-            limit = configured
-    if pressure:
-        limit = min(pressure_limit, configured if limit is None else min(configured, limit))
+    if (not _finite(temp) or temp < 0 or not _finite(ceiling)
+            or (peak is not None and (not _finite(peak) or peak < 0))):
+        return TemperatureTrend(None, "unknown", None, None, False,
+                                f"{label} temperature and ceiling are required")
+    if peak is not None:
+        temp = max(temp, peak)
+    room = ceiling - temp
+    if room <= NEAR_LIMIT_C:
+        band, limit = "near", min(configured, 0.25)
+        if pressure:
+            limit = min(pressure_limit, limit)
+    else:
+        # Fan duty changes reserves and step sizes. It cannot turn normal
+        # warming far from a trip into a failed comparison.
+        band = "warm" if room <= 5 else "cool"
+        # Preserve a deliberately stricter operator limit in every band.
+        limit = configured if configured < 0.25 else None
     effective = limit
     if settling:
         # This is a separate runaway check during a voltage transition.
         effective = (policy.settling_max_temperature_slope_c_per_min if sensor == "asic"
                      else policy.settling_max_vr_temperature_slope_c_per_min)
     passed = _finite(slope) and (effective is None or slope <= effective)
-    detail = (f"{label} temperature trend has no fixed cap with more than 5C headroom"
+    detail = (f"{label} temperature trend has no fixed cap with more than {NEAR_LIMIT_C:g}C headroom"
               if effective is None else f"{label} temperature trend must be at or below {effective:.3f}C/min")
-    if not _finite(slope) or (adaptive and not _finite(measured)):
-        passed = allow_missing and slope is None and not adaptive and not pressure
+    if not _finite(slope) or not _finite(measured):
+        passed = False
         detail = f"{label} temperature trend is unavailable"
-    elif adaptive:
+    else:
         # A multi-window regression must not hide a fresh surge. Treat a
         # plateau as settled only away from the last five degrees.
         if effective is not None and measured > effective:

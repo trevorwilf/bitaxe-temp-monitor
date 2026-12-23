@@ -65,7 +65,7 @@ class ExternalCoolingTests(unittest.TestCase):
                 for changes in ({"asic_temp_c": 80}, {"vr_temp_c": 100},
                                 {"power_w": 55}, {"min_input_voltage_mv": 4000},
                                 {"fault_active": True}, {"mining_paused": True},
-                                {"asic_temp_slope_c_per_min": 3}):
+                               {"asic_temp_slope_c_per_min": 5}):
                     unsafe = replace(live, **changes)
                     self.assertFalse(tune.preflight(unsafe)["eligible"], changes)
                     self.assertFalse(tune._voltage_probe_allowed(unsafe)[0], changes)

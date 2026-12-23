@@ -64,6 +64,21 @@
                     <p><b>Miner settings</b> apply to a stopped unit. Per-miner overrides take precedence over global defaults. Removing an override restores inheritance. A running neighbor keeps its own policy.</p>
                     <p><b>Global Settings</b> save controller defaults. Workers reread many settings during operation. A change to the search method or steps can wait for the next tuner start. Changing the effective cooling profile can stop a worker for requalification. Check the log for pending changes.</p>
                 </details>
+                <details id="recovery-tiers">
+                    <summary>Recovery tiers and controller updates</summary>
+                    <p>Each setting belongs to one miner, firmware and hardware configuration. Only continuous healthy time at the same clock and voltage counts. The dashboard shows the current run and the best run since a failure.</p>
+                    <table>
+                        <thead><tr><th>Tier</th><th>Healthy run</th><th>Verified restarts</th><th>Use</th></tr></thead>
+                        <tbody>
+                            <tr><td>Bronze</td><td>30 min</td><td>0</td><td>Park before a controller update</td></tr>
+                            <tr><td>Silver</td><td>2 hours</td><td>1</td><td>Climb after a verified operator restart</td></tr>
+                            <tr><td>Gold</td><td>8 hours</td><td>2</td><td>Preferred over Silver after a clean restart</td></tr>
+                            <tr><td>Platinum</td><td>24 hours, 120 windows, 2 UTC dates</td><td>2</td><td>Eligible for a measured route after a fault</td></tr>
+                        </tbody>
+                    </table>
+                    <p>Platinum also requires full restart qualification. A measured route requires two matching earlier climbs and excludes the failed setting. No tier schedules extra tests or bypasses the live limits.</p>
+                    <p><b>Hold for maintenance</b> lets the comparison finish and holds the baseline. <b>Prepare for update</b> can also reduce the clock or voltage to a proven setting. Only workers with same-boot checkpoint support offer preparation. Check readiness immediately before deployment. <b>Resume comparisons</b> cancels the request.</p>
+                </details>
                 <details id="electrical" open>
                     <summary>Gamma 601 power and current</summary>
                     <p>On AxeOS v2.15.4 the <a rel="noopener" target="_blank" href="https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/device_config.h#L129">Gamma board definition</a> lists 40 W. The <a rel="noopener" target="_blank" href="https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/power/power.c#L6-L17">power estimate</a> uses regulator output power plus a board allowance. It cannot measure a separately powered fan. The <a rel="noopener" target="_blank" href="https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/power/TPS546.c#L30-L42">TPS546 defaults</a> are a 25 A warning and a 30 A fault, measured on the regulator output. The tuner reads samples and leaves the hardware registers alone.</p>
@@ -76,11 +91,10 @@
                 <details id="temperatures">
                     <summary>Temperature limits, heating rate and the Gamma guide</summary>
                     <p><cite>Basic Bitaxe Gamma Overclocking Guide</cite> by Bitaxe and Chill, 7 November 2025, page 13, suggests 65°C ASIC and 75°C regulator for long runs and staying below 70°C and 80°C respectively. These are guide recommendations. Operator trips, firmware protection and this board’s actual behavior can differ.</p>
-                    <p>Gamma 601 sustained search compares each sensor’s higher reading or window peak with its own trip. With a 65°C ASIC trip, 63°C leaves 2°C and 60°C leaves 5°C.</p>
+                    <p>On every miner, the tuner compares the higher of each sensor’s reading and window peak with its own limit. With a 65°C ASIC limit, a peak of 63°C leaves 2°C.</p>
                     <ul>
-                        <li><b>2°C or less remaining</b> holds increases and checks 0.25°C/min for settling.</li>
-                        <li><b>Over 2°C through 5°C</b> permits warming up to 1°C/min.</li>
-                        <li><b>Over 5°C</b> has no ordinary fixed slope cap. A projection that reaches the trip can still block a move.</li>
+                        <li><b>2°C or less remaining</b> holds increases. The default settling check uses 0.25°C/min, or 0.05°C/min at high fan duty.</li>
+                        <li><b>Over 2°C remaining</b> allows ordinary warming even at full fan. A forecast that reaches the limit still blocks a move.</li>
                     </ul>
                     <p>A configured rate below 0.25°C/min tightens every band. Cooling pressure and voltage settling have additional rules. Increasing a trip cannot improve heat removal.</p>
                 </details>

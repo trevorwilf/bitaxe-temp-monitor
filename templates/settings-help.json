@@ -324,6 +324,18 @@
         "detail": "The optimizer takes the larger of this percentage and Efficiency Hash Tolerance, subject to search-specific checks. It can accept a power saving even when ordinary measurement noise makes the reading slightly lower."
       },
       {
+        "key": "hypertune_supply_revision",
+        "title": "Supply revision",
+        "tip": "Increase this miner’s revision after replacing the power supply or changing its power wiring.",
+        "detail": "The controller cannot detect a replacement automatically. A new revision separates recovery routes recorded on different supplies. Use a per-miner override when only one board changes. Power limits are independent."
+      },
+      {
+        "key": "hypertune_recovery_resume_tuning",
+        "title": "Resume tuning after a verified recovery",
+        "tip": "Choose a quick return to tuning or restoration of the strongest qualified output.",
+        "detail": "On selects the fastest proven route to at least 95% of prior sustained work. Off prioritizes the highest qualified floor and holds after verification. Both require compatible history, full safety checks and the configured soak. Ordinary guarded recovery remains available."
+      },
+      {
         "key": "hypertune_maximum_soak_enabled",
         "title": "Harden Maximum Before Efficiency Search",
         "tip": "Holds the current maximum for extended validation before looking for lower power.",
@@ -339,25 +351,25 @@
         "key": "hypertune_temperature_guardband_c",
         "title": "ASIC Temperature Guardband (°C)",
         "tip": "Keeps a buffer below the ASIC trip when testing higher load.",
-        "detail": "Subtract this margin from the ASIC ceiling to estimate the highest temperature for a new trial. Sustained search reserves at least 2°C. Cooling pressure can require a wider buffer."
+        "detail": "Subtract this margin from the ASIC ceiling to estimate the highest temperature for a new trial. Every miner reserves at least 2°C. Cooling pressure can require a wider buffer."
       },
       {
         "key": "hypertune_vr_temperature_guardband_c",
         "title": "VR Temperature Guardband (°C)",
         "tip": "Keeps a separate buffer below the regulator trip for a new trial.",
-        "detail": "Sustained search uses at least 2°C. A hot regulator can block increases even when the ASIC has ample room. High fan demand can widen the buffer further."
+        "detail": "Every miner reserves at least 2°C. A hot regulator can block increases even when the ASIC has ample room. High fan demand can widen the buffer further."
       },
       {
         "key": "hypertune_max_temperature_slope_c_per_min",
         "title": "Max ASIC Temperature Slope (°C/min)",
         "tip": "Checks how fast the ASIC is warming before allowing more load.",
-        "detail": "For sustained search, up to 2°C of headroom uses 0.25°C/min and holds increases. Over 2°C through 5°C uses 1°C/min. Farther away, continued warming must still avoid a projected crossing. A value below 0.25 tightens all bands."
+        "detail": "Within 2°C of the ASIC limit, every miner holds increases and checks settling at up to 0.25°C/min. With more room, a forecast that reaches the limit can still block increases. A value below 0.25 tightens all bands."
       },
       {
         "key": "hypertune_max_vr_temperature_slope_c_per_min",
         "title": "Max VR Temperature Slope (°C/min)",
         "tip": "Checks regulator heating against its own temperature ceiling independently of the ASIC.",
-        "detail": "Sustained search uses the hotter of the measured temperature and window peak. The same 2°C and 5°C bands apply. High fan demand can tighten the check. Voltage transitions use a separate settling limit."
+        "detail": "The tuner compares the higher of the regulator reading and window peak with the regulator limit. The default rate applies within 2°C. A value below 0.25 tightens all bands. Voltage changes have a separate settling check."
       }
     ]
   },
@@ -500,14 +512,14 @@
       {
         "key": "hypertune_cooling_pressure_max_temperature_slope_c_per_min",
         "title": "Pressure Max ASIC Slope (°C/min)",
-        "tip": "Caps ASIC warming in degrees per minute under cooling pressure.",
-        "detail": "The stricter applicable rate wins. A low value can delay a new trial during a small rise that would otherwise pass in the cool band."
+        "tip": "Checks ASIC warming within 2°C of its limit at high fan duty.",
+        "detail": "The stricter of the normal and high-duty limits applies within 2°C. With more room, even a full-speed fan leaves this rate check inactive."
       },
       {
         "key": "hypertune_cooling_pressure_max_vr_temperature_slope_c_per_min",
         "title": "Pressure Max VR Slope (°C/min)",
-        "tip": "Caps regulator warming per minute when fan demand is high.",
-        "detail": "The regulator can continue warming after the ASIC has settled. The controller checks its slope separately and retains the stricter applicable limit."
+        "tip": "Checks regulator warming within 2°C of its limit at high fan duty.",
+        "detail": "The regulator has its own limit. With more than 2°C to spare, this high-duty rate check stays inactive. The tuner still checks for a projected crossing."
       },
       {
         "key": "hypertune_cooling_pressure_max_power_fraction",

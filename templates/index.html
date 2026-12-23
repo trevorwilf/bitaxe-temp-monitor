@@ -134,6 +134,18 @@
             <button type="button" data-period="7d"><span>7 days</span><strong>—</strong><small></small></button>
         </div>
         <div id="pf-summary"></div>
+        <details id="pf-hours" hidden>
+            <summary id="pf-hour-title">Rolling hour</summary>
+            <div class="pf-columns">
+                <article><h3>Latest hour</h3><div id="pf-hour-latest"></div></article>
+                <article><h3>Complete hours over seven days</h3><div id="pf-hour-comparison"></div></article>
+                <article><h3>Time at confirmed clocks</h3><div id="pf-hour-clocks"></div></article>
+            </div>
+            <h3>Hour after each settings request</h3>
+            <div id="pf-decisions" class="pf-scroll" tabindex="0" role="region" aria-label="Latest settings requests and their hourly results"></div>
+            <p class="pf-note">The rolling hour ends on a minute boundary. Useful rate discounts pool disconnections and rejected shares. A record needs 60 minutes of telemetry and continuous share counters with at least one share. Earlier history has no clock breakdown.</p>
+            <p class="pf-note">The comparison uses the latest complete hour on each side of the update. Each request starts its own hour, including later tests and rollbacks. These hours can overlap.</p>
+        </details>
         <div class="pf-grid" id="pf-charts"></div>
         <div id="pf-inspect" class="pf-note" aria-live="polite"></div>
         <div class="pf-columns">
@@ -1606,7 +1618,7 @@
                     <p>Leading Error Warning (%): <input type="number" min="0" step="0.01" id="gs-hypertune_error_warning_pct" value="${escapeHtml(configData.hypertune_error_warning_pct ?? 0.05)}"></p>
                     <p>ASIC Temperature Guardband (°C): <input type="number" min="0" step="0.1" id="gs-hypertune_temperature_guardband_c" value="${escapeHtml(configData.hypertune_temperature_guardband_c ?? 2)}"></p>
                     <p>VR Temperature Guardband (°C): <input type="number" min="0" step="0.1" id="gs-hypertune_vr_temperature_guardband_c" value="${escapeHtml(configData.hypertune_vr_temperature_guardband_c ?? 2)}"></p>
-                    <p>Gamma 601 sustained search checks each sensor separately. Within 2°C of its limit, the tuner holds increases and checks for settling at 0.25°C/min. From over 2°C through 5°C it allows up to 1°C/min. With more room it checks for continued rapid heating. Values below 0.25°C/min here keep a stricter limit in every band.</p>
+                    <p>Every miner uses each sensor’s own limit. Within 2°C, the tuner holds increases and checks for settling at 0.25°C/min, or 0.05°C/min by default at high fan duty. With more room, ordinary warming can pass even at full fan. A projected crossing still blocks increases. Values below 0.25°C/min here keep a stricter limit in every band.</p>
                     <p>Max ASIC Temperature Slope (°C/min): <input type="number" min="0" step="0.01" id="gs-hypertune_max_temperature_slope_c_per_min" value="${escapeHtml(configData.hypertune_max_temperature_slope_c_per_min ?? 0.25)}"></p>
                     <p>Max VR Temperature Slope (°C/min): <input type="number" min="0" step="0.01" id="gs-hypertune_max_vr_temperature_slope_c_per_min" value="${escapeHtml(configData.hypertune_max_vr_temperature_slope_c_per_min ?? 0.25)}"></p>
                     <p>Structured Log Queue: <input type="number" id="gs-hypertune_event_queue_size" value="${escapeHtml(configData.hypertune_event_queue_size ?? 5000)}"></p>
@@ -1617,6 +1629,8 @@
                     <p>Repeated Incident Snapshot Every: <input type="number" min="1" id="gs-hypertune_incident_repeat_snapshot_every" value="${escapeHtml(configData.hypertune_incident_repeat_snapshot_every ?? 12)}"></p>
                     <p>Daily Summary Flush Interval (sec): <input type="number" min="30" id="gs-hypertune_daily_summary_interval_seconds" value="${escapeHtml(configData.hypertune_daily_summary_interval_seconds ?? 300)}"></p>
                     <p>Setting Verify Timeout (sec): <input type="number" id="gs-hypertune_setting_verify_timeout_seconds" value="${escapeHtml(configData.hypertune_setting_verify_timeout_seconds ?? 30)}"></p>
+                    <p>Supply revision <input type="number" min="1" max="1000000" step="1" id="gs-hypertune_supply_revision" value="${escapeHtml(configData.hypertune_supply_revision ?? 1)}"></p>
+                    <label class="flex items-center"><input type="checkbox" id="gs-hypertune_recovery_resume_tuning" ${configData.hypertune_recovery_resume_tuning !== false ? 'checked' : ''}> Resume tuning after a verified recovery</label>
                     <p>Commission Baseline Windows: <input type="number" id="gs-hypertune_commission_baseline_windows" value="${escapeHtml(configData.hypertune_commission_baseline_windows ?? 2)}"></p>
                     <p>Commission Reversible Step (MHz): <input type="number" id="gs-hypertune_commission_frequency_step_mhz" value="${escapeHtml(configData.hypertune_commission_frequency_step_mhz ?? 5)}"></p>
                     <p>Commission Confirmations: <input type="number" id="gs-hypertune_commission_confirmations" value="${escapeHtml(configData.hypertune_commission_confirmations ?? 2)}"></p>
@@ -1797,6 +1811,7 @@
             'hypertune_incident_repeat_snapshot_every',
             'hypertune_daily_summary_interval_seconds',
             'hypertune_setting_verify_timeout_seconds',
+            'hypertune_supply_revision',
             'hypertune_commission_baseline_windows',
             'hypertune_commission_frequency_step_mhz',
             'hypertune_commission_confirmations',
@@ -1937,6 +1952,7 @@
         configData.hypertune_timing_margin_enabled = document.getElementById('gs-hypertune_timing_margin_enabled').checked;
         configData.hypertune_efficiency_enabled = document.getElementById('gs-hypertune_efficiency_enabled').checked;
         configData.hypertune_maximum_soak_enabled = document.getElementById('gs-hypertune_maximum_soak_enabled').checked;
+        configData.hypertune_recovery_resume_tuning = document.getElementById('gs-hypertune_recovery_resume_tuning').checked;
         configData.hypertune_maximum_soak_require_restart_qualification = document.getElementById('gs-hypertune_maximum_soak_require_restart_qualification').checked;
         configData.hypertune_structured_logging_enabled = document.getElementById('gs-hypertune_structured_logging_enabled').checked;
         configData.hypertune_incident_coalescing_enabled = document.getElementById('gs-hypertune_incident_coalescing_enabled').checked;
@@ -1988,6 +2004,8 @@
                     hypertune_daily_summary_enabled: configData.hypertune_daily_summary_enabled,
                     hypertune_daily_summary_interval_seconds: configData.hypertune_daily_summary_interval_seconds,
                     hypertune_setting_verify_timeout_seconds: configData.hypertune_setting_verify_timeout_seconds,
+                    hypertune_supply_revision: configData.hypertune_supply_revision,
+                    hypertune_recovery_resume_tuning: configData.hypertune_recovery_resume_tuning,
                     hypertune_commission_baseline_windows: configData.hypertune_commission_baseline_windows,
                     hypertune_commission_frequency_step_mhz: configData.hypertune_commission_frequency_step_mhz,
                     hypertune_commission_confirmations: configData.hypertune_commission_confirmations,

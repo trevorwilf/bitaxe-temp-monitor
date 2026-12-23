@@ -73,6 +73,17 @@ def miss_wide(c, **changes):
 
 
 class FallbackTests(unittest.TestCase):
+    def test_single_reject_on_voltage_fallback_keeps_the_last_clean_step(self):
+        c = narrow_route(rechecking=True)
+        miss_wide(c)
+        self.assertEqual(c.shorter_target, OperatingPoint(1030, 1280))
+        tick(c, 1025, 1280)
+        self.assertEqual(tick(c, 1030, 1280, rejected_delta=1).point, c.champion)
+        self.assertEqual(c.pending_retest, OperatingPoint(1025, 1280))
+        self.assertEqual(baseline(c).point, OperatingPoint(1025, 1280))
+        self.assertEqual(c.voltage_bridge_origin, OperatingPoint(1020, 1275))
+        self.assertEqual(c.pending_wins, 0)
+
     def test_december_20_replay_uses_the_last_qualified_voltage(self):
         c = narrow_route(rechecking=True)
         d = miss_wide(c)
@@ -262,6 +273,21 @@ class ChangedExperimentTests(unittest.TestCase):
         for f in range(1005, 1000 + step + 1, 5):
             tick(c, f, median_hashrate_ghs=2040, mean_hashrate_ghs=2040, p10_hashrate_ghs=2038)
         return tick(c, 1000)
+
+    def test_single_reject_on_shorter_hold_probe_restarts_from_baseline(self):
+        c = tuner()
+        self.plateau(c)
+        self.flat(c, 25)
+        tick(c, 1000)
+        tick(c, 1000)
+        self.assertEqual(c.shorter_target, OperatingPoint(1020, 1200))
+        for f in (1005, 1010, 1015):
+            tick(c, f)
+        self.assertEqual(tick(c, 1020, rejected_delta=1).point, c.champion)
+        self.assertEqual(c.pending_retest, OperatingPoint(1015, 1200))
+        self.assertEqual(tick(c, 1000).point, OperatingPoint(1005, 1200))
+        self.assertEqual(c.sweep.target, OperatingPoint(1015, 1200))
+        self.assertEqual(c.challenger_kind, "headroom_frequency")
 
     def test_hold_moves_from_wide_to_short_to_a_separate_voltage_test(self):
         c = tuner()

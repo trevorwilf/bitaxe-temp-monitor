@@ -1588,7 +1588,7 @@ class BitaxeAutotuningApp:
         self.log_message(f"Restarting miner at {ip}...", "warning")
 
         def worker():
-            msg = restart_bitaxe(ip)
+            msg = restart_bitaxe(ip, operator=True)
 
             def report():
                 failed = "Error" in msg

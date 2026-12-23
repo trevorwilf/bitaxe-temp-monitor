@@ -10,9 +10,10 @@ import autotune
 import headless
 from capabilities import OutputCurrentPolicy
 from hypertune import OperatingPoint
-from performance import OperatingHistory, history_report
+from performance import OperatingHistory, _rolling_hours, history_report
 from safety_governor import CoolingMonitor, CurrentForecast
 from tests.test_safety_governor import window
+from tests.test_sustained_search import tuner
 
 
 NOW = 1800000000
@@ -123,6 +124,138 @@ class HistoryTests(unittest.TestCase):
         self.log.close()
         self.open(now=NOW + 8 * 86400)
         self.assertEqual(self.log.db.execute("SELECT COUNT(*) FROM minutes").fetchone()[0], 0)
+
+    def test_complete_hour_counts_zero_hash_and_excludes_live_partial_minute(self):
+        for t in range(0, 3600, 5):
+            self.poll(t, t // 5, hashRate=0 if t < 60 else 2100, sharesRejected=int(t >= 10))
+        self.assertIsNone(self.report(3595)["hours"]["best"])
+        self.poll(3600, 720, hashRate=5000, sharesRejected=1)
+        self.poll(3605, 721, hashRate=5000, sharesRejected=1)
+        hours = self.report(3605)["hours"]
+        h = hours["latest"]
+        self.assertEqual(h, hours["best"])
+        self.assertEqual(h, hours["current"])
+        self.assertEqual(h["end"], NOW + 3600)
+        self.assertEqual(h["zero_hash_seconds"], 60)
+        self.assertEqual(h["wall_ghs"], 2065)
+        self.assertEqual(h["useful_ghs"], round(2065 * 720 / 721, 2))
+        self.assertEqual((h["accepted"], h["rejected"]), (720, 1))
+        self.assertIsNone(hours["earlier"])
+        self.assertIsNone(hours["change_ghs"])
+
+    def test_one_bad_interval_or_counter_reset_disqualifies_record(self):
+        for t in range(0, 3601, 5):
+            if t not in (900, 905):
+                self.poll(t, t // 5 if t < 1800 else (t - 1800) // 5)
+        hours = self.report(3600)["hours"]
+        self.assertIsNone(hours["best"])
+        self.assertFalse(hours["latest"]["complete"])
+        self.assertLess(hours["latest"]["counter_coverage_pct"], hours["latest"]["coverage_pct"])
+        self.assertIsNone(hours["latest"]["useful_ghs"])
+        for t in range(3605, 5401, 5):
+            self.poll(t, (t - 1800) // 5)
+        self.assertEqual(self.report(5400)["hours"]["best"]["useful_ghs"], 2000)
+
+    def test_first_poll_after_boundary_has_a_bounded_grace_period(self):
+        for t in range(0, 3656, 5):
+            self.poll(t, t // 5)
+        h = self.report(3662)["hours"]["latest"]
+        self.assertTrue(h["complete"])
+        self.assertEqual(h["end"], NOW + 3600)
+        h = self.report(3668)["hours"]["latest"]
+        self.assertFalse(h["complete"])
+        self.assertEqual(h["end"], NOW + 3660)
+
+    def test_hour_eligibility_checks_unrounded_seconds_and_requires_shares(self):
+        rows = {i * 60: dict(gh=120000, pool_gh=120000, observed=60, counter_seconds=60,
+                             hashing=60, accepted=0) for i in range(60)}
+        self.assertIsNone(_rolling_hours(rows, 3600)["best"])
+        rows[0].update(accepted=5, observed=59.999)
+        self.assertIsNone(_rolling_hours(rows, 3600)["best"])
+        rows[0].update(observed=60, counter_seconds=59.999)
+        self.assertIsNone(_rolling_hours(rows, 3600)["best"])
+
+    def test_compare_complete_old_and_new_hours_without_mixing_or_guessing_clocks(self):
+        rows = {}
+        for i in range(120):
+            gh = 60 * (2000 if i < 60 else 2150)
+            rows[i * 60] = dict(gh=gh, pool_gh=gh, observed=60, counter_seconds=60,
+                                hashing=60, accepted=10)
+            if i >= 60:
+                rows[i * 60].update(tracked=60, clock_1065=50, changing=10)
+        mixed = _rolling_hours(rows, 5400)
+        self.assertEqual(mixed["latest"]["controller"], "mixed")
+        self.assertIsNone(mixed["current"])
+        self.assertEqual(mixed["best"]["useful_ghs"], 2000)
+        hours = _rolling_hours(rows, 7200)
+        self.assertEqual(hours["previous"], hours["earlier"])
+        self.assertEqual(hours["best"], hours["current"])
+        self.assertEqual(hours["change_ghs"], 150)
+        self.assertEqual(hours["latest"]["confirmed_seconds"], {"1065": 3000})
+        self.assertIsNone(hours["earlier"]["confirmed_seconds"])
+        self.assertIsNone(hours["earlier"]["changing_seconds"])
+
+    def test_exact_overlapping_decision_hours_survive_close_and_include_failed_attempts(self):
+        point = OperatingPoint(1065, 1300)
+        for t in range(0, 3621, 5):
+            info = dict(hashRate=1900 if t < 60 else 2200, sharesAccepted=t // 5,
+                        sharesRejected=int(t >= 25), uptimeSeconds=2000 + t)
+            self.log.record(NOW + t, info, 24, changing=5 <= t < 30,
+                            confirmed_clock=1065 if t < 1800 else 1070)
+            if t == 0:
+                self.log.decision(NOW + 2.5, point, dispatched=True)
+            if t == 15:
+                self.log.decision(NOW + 19, point, dispatched=False)
+            if t == 3605:
+                decisions = self.report(t)["hours"]["decisions"]
+                self.assertIsNone(decisions[0]["result"])
+                self.assertTrue(decisions[0]["pending"])
+                self.assertTrue(decisions[1]["result"]["complete"])
+        self.log.close()
+        decisions = self.report(3620)["hours"]["decisions"]
+        second, first = (entry["result"] for entry in decisions)
+        self.assertEqual(first["end"], NOW + 3602.5)
+        self.assertEqual(first["changing_seconds"], 27.5)
+        self.assertEqual(first["confirmed_seconds"], {"1065": 1770, "1070": 1802.5})
+        self.assertEqual(first["wall_ghs"], round(2200 - 300 * 57.5 / 3600, 2))
+        self.assertEqual(first["rejected"], 1)
+        self.assertEqual(second["changing_seconds"], 11)
+        self.assertEqual(second["wall_ghs"], round(2200 - 300 * 41 / 3600, 2))
+        self.assertEqual(second["accepted"], 720)
+        self.assertFalse(self.log._boundaries)
+
+    def test_restarting_cannot_complete_a_pending_decision_or_extend_missing_samples(self):
+        self.poll(0)
+        self.log.decision(NOW + 1, OperatingPoint(1065, 1300), dispatched=True)
+        self.poll(5, 1)
+        self.log.close()
+        self.open(now=NOW + 15)
+        self.assertFalse(self.report(15)["hours"]["decisions"][0]["pending"])
+        for t in range(15, 3611, 5):
+            self.poll(t, t // 5)
+        hours = self.report(3610)["hours"]
+        self.assertIsNone(hours["decisions"][0]["result"])
+        self.assertIsNone(hours["best"])
+
+    def test_history_reads_an_earlier_database_without_migrating_it(self):
+        self.poll(0)
+        self.poll(5, 1)
+        self.log.db.execute("DROP TABLE decision_hours")
+        self.assertEqual(self.report(5)["hours"]["decisions"], [])
+        self.assertIsNone(self.log.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='decision_hours'").fetchone())
+
+    def test_only_qualified_and_measured_settings_get_clock_credit(self):
+        c = tuner()
+        info = dict(frequency=1000, actualFrequency=1000, coreVoltage=1200, coreVoltageActual=1200)
+        self.assertIsNone(autotune._confirmed_clock(c, info))
+        c.maximum_champion = c.champion
+        self.assertEqual(autotune._confirmed_clock(c, info), 1000)
+        for changes in (dict(actualFrequency=None), dict(coreVoltage=1195),
+                        dict(actualFrequency=985), dict(frequency=1005), dict(coreVoltageActual=900)):
+            self.assertIsNone(autotune._confirmed_clock(c, dict(info, **changes)))
+        c.voltage_bridge_origin = OperatingPoint(1000, 1195)
+        self.assertIsNone(autotune._confirmed_clock(c, info))
 
     def qualify(self, i, **kwargs):
         return self.log.qualify(NOW + 180*i, healthy(**kwargs), eligible=True, uptime=4000 + i*180,

@@ -543,6 +543,23 @@ only while difficulty and pool selection are comparable. Both are estimates.
 Use pool records for credited work. A reboot, switch or counter reset can
 reduce coverage. Minute summaries are retained for seven days.
 
+**Rolling hour** reports the latest 60 minutes ending on a closed minute,
+the preceding hour and the best useful rate in the retained week. Each record
+needs 3,600 seconds of hashrate and share counter coverage and at least one
+share. A measured zero counts. A missing sample interval cannot set a record.
+The comparison uses the latest complete hours recorded before and since
+this update and excludes hours spanning both versions. The earlier records
+have no breakdown by clock. The shorter verified-point measurements remain
+separate from these hourly results.
+
+The same panel shows the latest 40 settings requests. Each starts an independent
+60-minute measurement at request time. It includes subsequent trials, failed
+requests, settling, recovery and rollbacks. These hours can overlap. Changing
+time covers observed readback and settling. A clock gets credit only while
+hashing at a qualified profile with matching registers and sensors, outside
+settling, recovery and temporary voltage climbs. Interrupted hours cannot
+set records. The worker continues its usual observation windows throughout.
+
 Important local evidence includes:
 
 | Path | Contents |
@@ -916,10 +933,9 @@ During the fixed-voltage
 climb below `min_freq`, the controller can accept an ASIC trend up to 0.25 °C/min
 when the regulator stays flat. It can also recognize a single whole-degree
 regulator rise followed by at least 60 seconds of flat readings if the ASIC
-trend stays at or below 0.15 °C/min. This second case requires every other
-preflight check to pass. A regulator trend failure in the preceding window
-prevents consecutive exceptions. The raw measurements still govern profile
-qualification, recovery and voltage changes.
+trend stays at or below 0.15 °C/min. These additional checks govern only the
+larger step. A cool rig can still take its normal step when preflight passes.
+A failed forecast blocks both step sizes.
 
 Both cases require the full window to stay below 45 °C ASIC, 55 °C regulator
 and 30 W, with more than 20 °C and 30 °C of respective thermal headroom
@@ -959,24 +975,26 @@ a 5 MHz fine step, voltage steps of at most 5 mV, and 180-second qualification
 windows with five-second samples. The search method and its step sizes are
 bound to a session. A policy change requires fresh qualification.
 
-The startup ramp, frequency comparisons, recheck countdown and voltage
-qualification use the same temperature bands. The controller subtracts each
-sensor's **peak** in the window from that miner's live ceiling. It evaluates
+On every supported miner the startup ramp, frequency comparisons, recheck
+countdown and voltage qualification use the same temperature bands. This
+applies with automatic cooling, manual full fan and external cooling. The
+controller subtracts each sensor's **peak** in the window from that miner's
+live ceiling. It evaluates
 the ASIC and regulator separately. The rates below are rising trends in °C
 per minute over the measurement window.
 
 | Room below the sensor's limit | Normal trend limit | Action |
 |---|---|---|
 | More than 5 °C | No fixed rate | Ordinary warming and settled jumps can count toward a climb. |
-| More than 2 °C through 5 °C | 1 °C/min | Hold if continued warming could reach the limit before the next full check. |
-| 2 °C or less | 0.25 °C/min | Check for settling while holding further increases. |
+| More than 2 °C through 5 °C | No fixed rate | Use the full trend to check for a projected crossing. |
+| 2 °C or less | 0.25 °C/min, or 0.05 °C/min at high fan duty | Check for settling while holding further increases. |
 
 The controller projects continued warming across the window and post-write
 settling delay. In the cool band it uses the smaller positive rise from the
 full window and the last minute, so a plateau after a regulator step does not
 look like continued heating. With insufficient recent evidence it uses the
 full trend. The dashboard shows the last trend limits beside the measured
-rates. **Cool** means no fixed slope cap for that sensor.
+rates. **No fixed cap** means the forecast still applies to that sensor.
 
 Configured rates below 0.25 °C/min remain stricter in every band. Rapid
 heating at comparable power, hard trips, cooling pressure and the separate
@@ -1014,6 +1032,13 @@ rejected share or override an electrical limit.
   A second rejection, a counter reset or a gap in those counters ends the
   attempt. The retry is shared across the comparison, confirmations and
   final verification. It never counts as a win.
+- During the ordinary wait at a qualified profile, one confirmed stale share
+  can also be discarded without losing the earlier eligible windows. The
+  replacement must pass the usual hold checks with accepted work and zero
+  rejections. A second rejection during the same wait, a gap or reset in
+  the counters, a fault or an interruption clears progress. A timing warning
+  still blocks a direct frequency increase. The shorter retry wait and chip
+  caution retain their stricter rules.
 - An unclassified or invalid share cannot earn a retry at the same setting.
   On a clock climb, a single rejection can still allow a shorter comparison.
   If all other checks pass, including the configured maximum hardware error
@@ -1033,6 +1058,21 @@ rejected share or override an electrical limit.
   configured maximum can trigger a separate voltage trial at the lower
   clock. Voltage gains remain provisional until a clock gain is confirmed.
   Timing recovery, failed-pair cooldowns and hard protections retain priority.
+- A timing-only stop during an active voltage climb can trigger one shorter
+  comparison at the previous clean step. It must be at least 15 MHz above
+  the baseline and preserve mean, median and lower-tail work within measured
+  noise. The tuner returns to the baseline and requires new comparisons and
+  a verified ascent before promotion.
+- The worker remembers up to 32 recent misses for this miner. Two timing
+  stops at the same step from the same baseline, or two error regressions
+  during the same voltage reduction, can defer a single repeat. Both must
+  be within six hours and within 3 °C ASIC and 5 °C regulator temperature
+  of the present baseline. A clock retry can use a separate voltage trial
+  only with fresh evidence and normal headroom checks. Otherwise it can try
+  a shorter route or stay at baseline. Skipping a voltage reduction still
+  requires profile confirmation. A clean pass, a controller reset or a policy
+  change clears the relevant history. These temporary hints never change
+  voltage floors or contribute a win.
 - The tuner favors comparisons **15–25 MHz apart** when a 5 or 10 MHz
   gain could be lost in normal variation. It can test one voltage step to
   a previously verified minimum on a retry, or on the first attempt if
@@ -1368,8 +1408,8 @@ controller:
 | `hypertune_cooling_pressure_extra_confirmations` | `1` | Additional A-B-A/probe and final qualification evidence |
 | `hypertune_cooling_pressure_temperature_guardband_c` | `6.0` | Required ASIC limit headroom under pressure |
 | `hypertune_cooling_pressure_vr_temperature_guardband_c` | `10.0` | Required regulator limit headroom under pressure |
-| `hypertune_cooling_pressure_max_temperature_slope_c_per_min` | `0.05` | Maximum ASIC temperature trend under pressure |
-| `hypertune_cooling_pressure_max_vr_temperature_slope_c_per_min` | `0.05` | Maximum regulator temperature trend under pressure |
+| `hypertune_cooling_pressure_max_temperature_slope_c_per_min` | `0.05` | High-duty ASIC trend limit within 2 °C of its ceiling |
+| `hypertune_cooling_pressure_max_vr_temperature_slope_c_per_min` | `0.05` | High-duty regulator trend limit within 2 °C of its ceiling |
 | `hypertune_cooling_pressure_max_power_fraction` | `0.95` | Trial ceiling under cooling pressure. A 44 W power budget gives 41.8 W at the default fraction. |
 | `hypertune_cooling_pressure_min_fan_rpm` | `500` | Tachometer floor proving the high fan command produces rotation |
 
@@ -1512,7 +1552,9 @@ Each candidate is evaluated as an A-B-A sequence:
 
 1. Measure the current champion profile (A).
 2. Apply and measure one challenger profile (B).
-3. Return to and remeasure the champion (A).
+3. Return to and remeasure the champion (A). Recheck its eligibility before
+   repeating a trial or promoting a challenger. A failed return check
+   discards the comparison and its pending wins.
 4. Compare B with the drift-adjusted A reference using the larger of the configured
    noise floor and the observed median-absolute-deviation noise.
 5. Repeat a winning challenger in independent trials before promotion.
@@ -1533,9 +1575,10 @@ input-voltage reserve, and a healthy fan tachometer. AxeOS fan duty is the outpu
 its ASIC-temperature PID, so duty is cooling demand rather than an independent
 hardware temperature limit. At 90% or higher duty, the optimizer enters adaptive
 cooling pressure: it limits upward moves to 5 MHz/5 mV, requires another confirmation,
-and tightens ASIC, VR, slope, power, and fan-tach gates. High duty alone therefore
-does not strand a healthy, thermally flat miner, while direct evidence of inadequate
-cooling still blocks the experiment.
+and tightens temperature reserves, power and fan-tach checks. The high-duty
+trend limit applies only within 2 °C of the relevant sensor's ceiling. For
+example, a regulator peaking at 23 °C against an 80 °C limit can warm at
+0.125 °C/min without failing the trend check even with a 100% fan command.
 
 After the maximum profile passes its qualification windows, the optimizer anchors a
 hashrate floor to that measured maximum. It then tests lower voltage first and lower
@@ -1609,20 +1652,22 @@ test when the tuning controller is running at an accreditable profile.
 
 After a real crash, the conservative factory/configured recovery profile remains the
 only boot target. Once safe recovery, cooldown, and automatic recommissioning have
-passed, the controller may choose the highest-throughput hardened profile that:
+passed, the controller can choose among hardened profiles. An eligible profile
 
-- belongs to the same MAC, firmware-capability fingerprint, and cooling profile;
-- is not the exact point attributed to the crash;
-- is below the current adaptive recovery cap and configured voltage limit;
-- has fresh evidence and enough recent consecutive healthy windows; and
+- belongs to the same MAC, firmware-capability fingerprint, and cooling profile
+- differs from the exact point attributed to the crash
+- is below the current adaptive recovery cap and configured voltage limit
+- has fresh evidence and enough recent consecutive healthy windows
 - contains the current modeled outdoor temperature inside its recorded range **after**
   the configured guardband is removed from both edges.
 
-Restoration never jumps directly from the recovery floor. It prepares VCORE in bounded
-steps before increasing clock, approaches the target in configured clock steps, and
-still passes every timing-margin, thermal, power, input-voltage, capability, and
-adaptive recovery authorization gate. Failure at any stage leaves the ordinary safe
-recovery/optimizer path authoritative.
+The [recovery planner](./QUICK_RECOVERY.md) compares routes measured on the same
+miner on two or more prior boots. **Resume tuning** prefers the fastest eligible
+route reaching 95% of the previous complete hour. **Restore output** prefers the
+highest qualified floor. The worker checks one step at a time against the current
+timing, thermal, power, voltage and recovery limits. It verifies the readback and
+collects fresh evidence before proceeding. Without a matching route the normal
+guarded restore remains available. Neither goal changes restart testing.
 
 The active ledger is summarized in the dashboard and `GET /api/autotune/status`. A
 single miner's durable ledger is also available, including when its worker is stopped,
@@ -1633,6 +1678,8 @@ from:
 | Setting | Default | Purpose |
 |---|---:|---|
 | `hardened_profiles_enabled` | `true` | Records and accredits exact per-device profiles |
+| `hypertune_recovery_resume_tuning` | `true` | Resume comparisons after recovery verification. Disable to hold a restored profile. |
+| `hypertune_supply_revision` | `1` | Increase the per-device override after a supply or wiring change to separate measurements. |
 | `hardened_profile_min_eligible_windows` | `120` | Clean settled windows required after the latest failure |
 | `hardened_profile_min_recent_eligible_windows` | `3` | Consecutive clean windows required immediately before trust/test/restore |
 | `hardened_profile_soak_hours` | `24` | Required longest continuous clean run |
@@ -1757,8 +1804,8 @@ Important optimizer settings are available in **Global Settings**:
 | `hypertune_error_warning_pct` | `0.05` | Leading error-rate increase used in trial diagnosis |
 | `hypertune_temperature_guardband_c` | `2.0` | ASIC headroom reserved before exploration |
 | `hypertune_vr_temperature_guardband_c` | `2.0` | Regulator headroom reserved before exploration |
-| `hypertune_max_temperature_slope_c_per_min` | `0.25` | Fixed ASIC trend limit outside sustained search. Values below 0.25 tighten all search bands. |
-| `hypertune_max_vr_temperature_slope_c_per_min` | `0.25` | Fixed VR trend limit outside sustained search. Values below 0.25 tighten all search bands. |
+| `hypertune_max_temperature_slope_c_per_min` | `0.25` | ASIC trend limit within 2 °C of its ceiling. Values below 0.25 tighten all bands. |
+| `hypertune_max_vr_temperature_slope_c_per_min` | `0.25` | VR trend limit within 2 °C of its ceiling. Values below 0.25 tighten all bands. |
 | `hypertune_structured_logging_enabled` | `true` | Enables session/event/sample/incident evidence |
 | `headless_autostart_autotune` | `false` | Starts enabled miner workers when the headless controller launches; intended for explicitly configured unattended deployments |
 | `hypertune_capture_active_samples` | `false` | Persist every 5-second poll in active mode; the incident ring is always maintained |
@@ -1795,6 +1842,42 @@ Use Active for a larger ramp. Two healthy readbacks must confirm the requested
 settings and sensor response before saving startup settings. A failed increase
 can be reversed only if it is still the current request. Readback verifies
 that reversal too.
+
+### Maintenance and tuning history
+
+On the performance dashboard, **Hold for maintenance** requests a pause in new
+comparisons on one Active worker. Let the current trial return to its baseline.
+Check the measured settings, pending readback, safety status and resume checkpoint
+before planned maintenance. A hold is local to the worker. It does not restart a
+device, change its saved mode or suppress protection. Use **Resume comparisons**
+to release it. The API accepts a Boolean `enabled` in a JSON object at
+`PATCH /api/autotune/maintenance/<device_id>`.
+
+**Prepare for update** also allows the selected worker to park at a proven
+setting. It can reduce clock or voltage by up to 5 MHz or 5 mV per verified
+step. It waits for a saved checkpoint and two fresh reconnect checks. Readiness
+expires after 12 seconds without renewal. Use **Resume comparisons** to cancel.
+The controller can still reduce load or stop mining for protection.
+
+The dashboard shows Bronze, Silver, Gold and Platinum for each miner's exact
+settings. Bronze starts at 30 continuous eligible minutes. Silver and Gold add
+verified restarts for a guarded climb after an operator restart. Platinum
+reserves the measured shortcut after faults for fully qualified settings.
+See [qualification and controller updates](QUICK_RECOVERY.md#qualification-tiers)
+for all thresholds, release checks and the limitations on shared controllers.
+
+The dashboard separates settling from stable work and distinguishes API outages
+from gaps between online polls. Matched comparisons use complete disjoint UTC
+hours with mean ASIC temperatures within 5 °C and mean regulator temperatures
+within 7 °C. An individual decision's following hour can overlap other decisions.
+The matching AxeOS sample, when available, includes the sample time.
+
+For offline analysis, [replay_tuning.py](./replay_tuning.py) reads a chronological
+single-miner JSONL trace of controller windows. Use `--hours` for matching saved
+dashboard reports and `--history` for a closed SQLite snapshot from the same
+miner. It separates later voltage qualifications from confirmed clock promotions.
+A missing window leaves the outcome unknown. Estimates of another attempt use
+the measured duration and rate, and carry no qualification credit.
 
 -----
 

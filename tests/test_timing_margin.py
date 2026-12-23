@@ -138,25 +138,37 @@ class BoundedDomainEpisodeTests(unittest.TestCase):
                 self.assertEqual(tuner.learned_floors["895"]["qualification_seconds"], 360)
                 self.assertEqual(attempts, list(range(origin + 5, 1226, 5)))
 
-    def test_recorded_930_1200_warming_defers_without_pair_failure(self):
+    def test_recorded_930_1200_warming_with_headroom_allows_probe(self):
         tuner = controller()
         recorded = observation(frequency=930, voltage=1200, actual_voltage=1193.167,
                                hashrate=1429.5, expected=1897.2, error=0.0207,
                                temp=52.878, vr_temp=64.528, vr_slope=0.483844,
                                power=31.941, input_mv=5179.687)
-        deferred = self.tick(tuner, recorded, 0)
+        probe = self.tick(tuner, recorded, 0)
+        self.assertEqual(probe.point, OperatingPoint(930, 1205))
+        self.assertFalse(tuner.rejected_pairs)
+
+    def defer_for_operator_limit(self, tuner):
+        # Keep exercising deferred episodes under an explicit, tighter limit.
+        tuner.policy = replace(tuner.policy, max_vr_temperature_slope_c_per_min=0.1)
+        warm = observation(vr_slope=0.5)
+        deferred = self.tick(tuner, warm, 0)
         self.assertEqual(deferred.action, "deferred")
         self.assertIsNone(deferred.point)
         self.assertFalse(tuner.rejected_pairs)
         self.assertEqual(tuner.requested_window_kind(), "diagnostic")
-        resumed = self.tick(tuner, replace(recorded, vr_temp_slope_c_per_min=0), 60)
-        self.assertEqual(resumed.point, OperatingPoint(930, 1205))
+        return warm
+
+    def test_explicit_operator_limit_defers_without_pair_failure(self):
+        tuner = controller()
+        warm = self.defer_for_operator_limit(tuner)
+        resumed = self.tick(tuner, replace(warm, vr_temp_slope_c_per_min=0), 60)
+        self.assertEqual(resumed.point, OperatingPoint(895, 1180))
         self.assertEqual(tuner.active_trial["started_at_epoch"], BASE_TIME)
 
     def test_warming_cannot_defer_forever_or_learn_a_timing_failure(self):
         tuner = controller()
-        warm = observation(vr_slope=0.5)
-        self.tick(tuner, warm, 0)
+        warm = self.defer_for_operator_limit(tuner)
         expired = self.tick(tuner, warm, 1200)
         self.assertEqual(expired.action, "rollback_derate")
         self.assertFalse(tuner.rejected_pairs)
@@ -295,7 +307,7 @@ class BoundedDomainEpisodeTests(unittest.TestCase):
             path = os.path.join(directory, "timing.json")
             context = {"fingerprint": "same-fw", "cooling_profile": "fan-a"}
             tuner = controller(store_path=path, device_context=context)
-            self.tick(tuner, observation(vr_slope=0.5), 0)
+            self.defer_for_operator_limit(tuner)
             restored = controller(store_path=path, device_context=context)
             self.assertEqual(restored.active_trial["stage"], "deferred_start")
             self.assertEqual(restored.active_trial["attempted_voltages_mv"], [])
@@ -365,7 +377,7 @@ class BoundedDomainEpisodeTests(unittest.TestCase):
 
     def test_sample_deadline_expires_deferred_without_qualification_window(self):
         tuner = controller()
-        self.tick(tuner, observation(vr_slope=0.5), 0)
+        self.defer_for_operator_limit(tuner)
         self.assertIsNone(tuner.poll_deadline(now=BASE_TIME + 1199))
         expired = tuner.poll_deadline(now=BASE_TIME + 1200, point=OperatingPoint(895, 1175))
         self.assertEqual(expired.point, OperatingPoint(890, 1175))
@@ -439,7 +451,7 @@ class BoundedDomainEpisodeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "timing.json")
             tuner = controller(store_path=path)
-            self.tick(tuner, observation(vr_slope=0.5), 0)
+            self.defer_for_operator_limit(tuner)
             for index, expected in enumerate((300, 1200)):
                 when = BASE_TIME + 1200 + 1800 * index
                 if index:
@@ -474,7 +486,7 @@ class BoundedDomainEpisodeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "timing.json")
             tuner = controller(store_path=path)
-            self.tick(tuner, observation(vr_slope=0.5), 0)
+            self.defer_for_operator_limit(tuner)
             expired = tuner.poll_deadline(now=BASE_TIME + 1200, point=OperatingPoint(895, 1175))
             restored = controller(store_path=path)
             self.assertEqual(restored.pending_rollback, expired.point)
@@ -534,7 +546,7 @@ class BoundedDomainEpisodeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "timing.json")
             tuner = controller(store_path=path)
-            self.tick(tuner, observation(vr_slope=0.5), 0)
+            self.defer_for_operator_limit(tuner)
             with patch("timing_margin.time.time", return_value=BASE_TIME + 1201):
                 restored = controller(store_path=path)
             self.assertEqual(restored.active_trial["stage"], "deferred_start")
@@ -737,6 +749,7 @@ class ExtendedDomainRecoveryTests(unittest.TestCase):
 class TimingMarginDiagnosisTests(unittest.TestCase):
     def test_voltage_probe_settles_before_strict_multi_window_thermal_gate(self):
         policy = TimingMarginPolicy(
+            max_temperature_slope_c_per_min=0.05,
             settling_windows=2,
             confirmation_windows=1,
             aba_verification_enabled=False,

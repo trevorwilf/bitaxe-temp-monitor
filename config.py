@@ -836,6 +836,8 @@ def get_default_config():
         "hypertune_efficiency_enabled": True,
         # Opt-in, per-board staged frequency comparisons for verified Gamma 601s.
         "hypertune_sustained_search_enabled": False,
+        "hypertune_recovery_resume_tuning": True,
+        "hypertune_supply_revision": 1,
         "hypertune_cooling_profile": "default",
         "hypertune_coarse_frequency_step_mhz": 25,
         "hypertune_voltage_step_mv": 5,
@@ -1090,6 +1092,7 @@ def _new_miner(miner_type, ip, nickname="", mac=""):
 
 
 _INTEGER_SETTINGS = {
+    "hypertune_supply_revision": (1, 1000000),
     "voltage_step": (1, 1000),
     "frequency_step": (1, 1000),
     "monitor_interval": (1, 3600),
@@ -1231,6 +1234,7 @@ _FLOAT_SETTINGS = {
     "recovery_environment_cooler_margin_c": (0.0, 30.0),
 }
 _BOOLEAN_SETTINGS = {
+    "hypertune_recovery_resume_tuning",
     "fan_telemetry_enabled",
     "enforce_safe_pairing",
     "daily_reset_enabled",

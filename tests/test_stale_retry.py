@@ -70,6 +70,12 @@ class ShareReasonTests(unittest.TestCase):
             self.assertIsNone(o.share_counts)
             self.assertEqual(o.rejected_delta, 1)
 
+    def test_stale_counter_cannot_span_missing_or_reversed_poll_times(self):
+        for ts in (None, 95, 94, 109):
+            rows = raw_window()
+            rows[20]["ts"] = ts
+            self.assertEqual(autotune._window_share_counters(rows), (None, None))
+
 
 def fresh(c, f, v=1200, *, stale=False, **changes):
     """A full 28-accept window. Advance the simulated AxeOS counters once per call."""
@@ -88,6 +94,67 @@ def voltage_trial():
     fresh(c, 1000)
     assert c.pending_wins == 1 and c.challenger == OperatingPoint(1000, 1205)
     return c
+
+
+class HoldReplacementTests(unittest.TestCase):
+    def holding(self, windows=3):
+        c = tuner()
+        c.phase, c.maximum_champion = TunePhase.HOLD, c.champion
+        for _ in range(windows):
+            fresh(c, 1000)
+        self.assertEqual(c.recheck_windows, windows)
+        return c
+
+    def test_discard_one_stale_then_require_the_missing_clean_window(self):
+        c = self.holding(5)
+        visits = c._profile(c.champion).visits
+        self.assertFalse(fresh(c, 1000, stale=True).changed)
+        self.assertEqual(c.recheck_windows, 5)
+        self.assertTrue(c.status()["sustained_search"]["hold_replacement_pending"])
+        self.assertEqual(c._profile(c.champion).visits, visits)
+        self.assertEqual(fresh(c, 1000).point, OperatingPoint(1005, 1200))
+        self.assertFalse(c.status()["sustained_search"]["hold_replacement_pending"])
+        self.assertEqual(c.pending_wins, 0)
+
+    def test_timing_warning_hold_still_requires_a_separate_voltage_test(self):
+        c = self.holding(5)
+        self.assertFalse(fresh(c, 1000, stale=True, error_pct=0.624).changed)
+        self.assertEqual(c.recheck_windows, 5)
+        self.assertEqual(fresh(c, 1000, error_pct=0.51).point, OperatingPoint(1000, 1205))
+        self.assertEqual(c.challenger_kind, "max_voltage")
+
+    def test_hold_rejects_require_exact_continuous_counters_and_healthy_data(self):
+        for invalid in (dict(stale_delta=None), dict(rejected_delta=2), dict(share_counts=None),
+                        dict(share_counts=ShareCounters(50, 1, 1)), dict(accepted_delta=0),
+                        dict(share_counts=ShareCounters(112, 2, 1)), dict(error_pct=1.1),
+                        dict(fault_active=True), dict(output_current_max_a=25), dict(peak_power_w=40),
+                        dict(collapsed_domain_indexes=(1,)), dict(window_kind="diagnostic")):
+            for replacement in (False, True):
+                with self.subTest(invalid=invalid, replacement=replacement):
+                    c = self.holding()
+                    if replacement:
+                        fresh(c, 1000, stale=True)
+                    self.assertFalse(fresh(c, 1000, stale=not replacement, **invalid).changed)
+                    self.assertEqual(c.recheck_windows, 0)
+                    self.assertFalse(c.status()["sustained_search"]["hold_replacement_pending"])
+
+    def test_second_stale_or_interruption_discards_the_saved_wait(self):
+        c = self.holding()
+        fresh(c, 1000, stale=True, stale_delta=0)
+        self.assertEqual(c.recheck_windows, 0)
+        for between in (0, 1):
+            c = self.holding()
+            fresh(c, 1000, stale=True)
+            if between:
+                fresh(c, 1000)
+            self.assertFalse(fresh(c, 1000, stale=True).changed)
+            self.assertEqual(c.recheck_windows, 0)
+        c = self.holding()
+        fresh(c, 1000, stale=True)
+        c.observe(sample(1000), can_optimize=False)
+        self.assertEqual(c.recheck_windows, 0)
+        fresh(c, 1000)
+        self.assertEqual(c.recheck_windows, 1)
 
 
 class StaleRetryTests(unittest.TestCase):

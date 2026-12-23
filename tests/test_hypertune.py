@@ -904,11 +904,11 @@ class VoltageAndEfficiencyTests(unittest.TestCase):
         self.assertEqual(next_decision.point, OperatingPoint(995, 1200))
         self.assertIn("hash", next_decision.reason)
 
-    def test_temperature_slope_pauses_exploration(self):
+    def test_projected_temperature_crossing_pauses_exploration(self):
         tune = controller()
         champion = OperatingPoint(1000, 1200)
         decision = tune.observe(
-            observation(champion, 2000, temp_slope=0.5),
+            observation(champion, 2000, temp=67, temp_slope=1),
             can_optimize=True,
         )
         self.assertIsNone(decision.point)

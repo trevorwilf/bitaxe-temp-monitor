@@ -18,11 +18,13 @@ import os
 import tempfile
 import threading
 import time
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 from capabilities import OutputCurrentPolicy, resolve_output_current_policy
+from profile_tiers import RANK, tier_status
 
 
 REGISTRY_VERSION = 1
@@ -310,6 +312,8 @@ class HardenedProfileRegistry:
                 if output_current_policy is not None else None
             ),
         }
+        if device_context.get("supply_revision", 1) != 1:
+            payload["supply_revision"] = device_context["supply_revision"]
         canonical = json.dumps(
             payload, sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode("utf-8")
@@ -329,6 +333,11 @@ class HardenedProfileRegistry:
             self.output_current_policy = policy
             self.context_id = self._context_id(self.device_context, self.cooling_profile, policy)
             self._ensure_context()
+
+    def rebind_supply(self, revision):
+        with self._lock:
+            self.device_context["supply_revision"] = revision
+            self.rebind_current(self.output_current_policy)
 
     def update_policy(self, policy: HardeningPolicy) -> None:
         with self._lock:
@@ -1553,6 +1562,36 @@ class HardenedProfileRegistry:
             request = self._context().get("restore_request")
             return _json_safe(dict(request)) if isinstance(request, dict) else None
 
+    def preview_restore_profiles(
+        self,
+        *,
+        outdoor_temperature_c: Optional[float],
+        runtime_max_frequency_mhz: int,
+        max_voltage_mv: int,
+        now: float,
+    ) -> list[dict]:
+        """Evaluate offline alternatives without creating or updating a restore request."""
+        with self._lock:
+            if not self.policy.enabled or not self.policy.restore_enabled or self.last_error:
+                return []
+            context = self.data["contexts"][self.context_id]
+            request = context.get("restore_request") or {}
+            failed = request.get("failed_point") if request.get("status") not in {
+                "completed", "cancelled"
+            } else None
+            results = []
+            for entry in context["profiles"].values():
+                if failed and _same_point(entry["point"], failed):
+                    continue
+                # Eligibility refresh and performance calculation both cache results.
+                profile = deepcopy(entry)
+                if self._profile_selectable(
+                    profile, outdoor_temperature_c, runtime_max_frequency_mhz,
+                    max_voltage_mv, now,
+                )[0]:
+                    results.append(self._profile_summary(profile, now))
+            return results
+
     def choose_restore_target(
         self,
         *,
@@ -1560,6 +1599,7 @@ class HardenedProfileRegistry:
         runtime_max_frequency_mhz: int,
         max_voltage_mv: int,
         now: Optional[float] = None,
+        preferred_point=None,
     ) -> Optional[dict]:
         now = time.time() if now is None else float(now)
         if not self.policy.enabled or not self.policy.restore_enabled:
@@ -1621,9 +1661,9 @@ class HardenedProfileRegistry:
                 self._save(now)
                 return None
 
-            _, _, _, selected, selection_reason = max(
-                candidates, key=lambda item: item[:3]
-            )
+            # A measured route can rank only independently selectable profiles.
+            _, _, _, selected, selection_reason = max(candidates, key=lambda item: (
+                bool(preferred_point and _same_point(item[3]["point"], preferred_point)), *item[:3]))
             summary = self._profile_summary(selected, now)
             target = {
                 "point": dict(selected["point"]),
@@ -1654,6 +1694,11 @@ class HardenedProfileRegistry:
         )
         if LEVEL_RANK.get(profile.get("level"), 0) < required_rank:
             return False, f"level {profile.get('level')} is below required level"
+        return self._restore_checks(profile, outdoor_temperature_c, runtime_max_frequency_mhz,
+                                    max_voltage_mv, now)
+
+    def _restore_checks(self, profile, outdoor_temperature_c, runtime_max_frequency_mhz,
+                        max_voltage_mv, now, *, arriving=False):
         point = profile["point"]
         if int(point["frequency_mhz"]) > int(runtime_max_frequency_mhz):
             return False, "profile exceeds the active recovery frequency cap"
@@ -1671,7 +1716,7 @@ class HardenedProfileRegistry:
             return False, "restart test is pending"
         if profile.get("recovery_tests", {}).get("pending"):
             return False, "recovery test is pending"
-        if (
+        if (not arriving and
             int(
                 profile.get("evidence", {}).get(
                     "consecutive_eligible_windows", 0
@@ -1701,6 +1746,53 @@ class HardenedProfileRegistry:
             f"{profile.get('level')} profile matches the current device context "
             "and guarded modeled-weather envelope",
         )
+
+    def tier_target(self, current, *, purpose, outdoor, cap, max_mv, now, exact=None, minimum=None):
+        """A planned update may only park lower. A clean climb may only rise.
+
+        Never called to select a destination after a fault. Returning a
+        candidate never authorizes a write.
+        """
+        if (purpose not in {"park", "clean"} or not self.policy.enabled or self.last_error
+                or (purpose == "clean" and not self.policy.restore_enabled)):
+            return None
+        with self._lock:
+            current = _point_dict(current)
+            if self.verification_active(current):
+                return None
+            eligible = []
+            for profile in self._context()["profiles"].values():
+                point = profile["point"]
+                if exact and not _same_point(point, exact):
+                    continue
+                f, v = point["frequency_mhz"], point["voltage_mv"]
+                if f > cap or v > max_mv or (minimum and (f < minimum[0] or v < minimum[1])):
+                    continue
+                self._refresh_level(profile, now)
+                tier = tier_status(profile, self.policy, now)
+                rank = RANK[tier["name"]]
+                if not rank or self.verification_active(point):
+                    continue
+                same = _same_point(current, point)
+                if purpose == "park":
+                    if f > current["frequency_mhz"] or v > current["voltage_mv"]:
+                        continue
+                else:
+                    if rank < RANK["silver"] or f < current["frequency_mhz"] or v < current["voltage_mv"]:
+                        continue
+                    if not exact and f == current["frequency_mhz"]:
+                        continue
+                    if not self._restore_checks(profile, outdoor, cap, max_mv, now,
+                                                arriving=bool(exact and same))[0]:
+                        continue
+                floor = _number(self._performance_summary(profile).get("recovery_hashrate_floor_ghs"))
+                if not floor or floor <= 0:
+                    continue
+                score = (same, floor, rank, f) if purpose == "park" else (rank, floor, f)
+                eligible.append((score, profile))
+            if eligible:
+                return self._profile_summary(max(eligible, key=lambda pair: pair[0])[1], now)
+            return None
 
     def next_restore_point(
         self,
@@ -1897,6 +1989,7 @@ class HardenedProfileRegistry:
         return {
             "point": dict(profile.get("point") or {}),
             "level": profile.get("level", "unobserved"),
+            "tier": tier_status(profile, self.policy, now),
             "level_reasons": list(profile.get("level_reasons", [])),
             "recovery_eligible": (
                 LEVEL_RANK.get(profile.get("level"), 0)
@@ -2073,6 +2166,7 @@ class HardenedProfileRegistry:
                 for level in LEVELS
             }
             best = profiles[0] if profiles else None
+            tiers = [p for p in profiles if p["tier"]["name"] != "unrated"]
             return {
                 "enabled": self.policy.enabled,
                 "path": os.path.basename(self.path) if self.path else None,
@@ -2086,6 +2180,10 @@ class HardenedProfileRegistry:
                 "counts_by_level": counts,
                 "current_profile": current,
                 "best_profile": best,
+                "tier_counts": {name: sum(p["tier"]["name"] == name for p in tiers)
+                                for name in RANK if name != "unrated"},
+                "tier_profiles": [{k: p[k] for k in ("point", "level", "tier", "performance")}
+                                  for p in tiers[:12]],
                 "profiles": profiles if include_profiles else [],
                 "restore_request": _json_safe(
                     self._context().get("restore_request")

@@ -378,6 +378,9 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(interruptions)
         self.assertEqual(self.writes[23:29], [(f, 1250) for f in (1050, 1055, 1060, 1050, 1055, 1060)])
         self.assertTrue(any("Rollback verified at 1050MHz" in m for m in self.messages))
+        self.assertEqual(self.writes[27:32], [(f, 1250) for f in (1055, 1060, 1065, 1070, 1050)])
+        self.assertTrue(any("Restarting interrupted comparison" in m and "1070 MHz" in m
+                            for m in self.messages))
 
     def test_reconnect_checks_baseline_instead_of_adopting_intermediate_clock(self):
         outages = []
@@ -391,6 +394,18 @@ class WorkerTests(unittest.TestCase):
         self._run_comparisons(158, on_poll=disconnect)
         self.assertEqual(len(outages), 5)
         self.assertEqual(self.writes[:4], [(f, 1250) for f in (1050, 1055, 1060, 1050)])
+        self.assertTrue(any("Rollback verified at 1050MHz" in m for m in self.messages))
+
+    def test_online_poll_gap_cancels_partial_ascent_and_requires_measured_return(self):
+        delayed = []
+        def pause():
+            if len(self.writes) == 3 and not delayed:
+                delayed.append(self.now)
+                self.now += 15
+        self._run_comparisons(180, on_poll=pause)
+        self.assertEqual(len(delayed), 1)
+        self.assertEqual(self.writes[:5], [(f, 1250) for f in (1050, 1055, 1060, 1050, 1055)])
+        self.assertTrue(any("Polling gap during comparison" in m for m in self.messages))
         self.assertTrue(any("Rollback verified at 1050MHz" in m for m in self.messages))
 
     def test_lost_acknowledgement_and_stuck_rollback_never_authorize_higher_clock(self):
@@ -455,20 +470,35 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.thermal_window(rise=0.08, tick=19), [(825, 1175)], self.messages[-5:])
         self.assertTrue(any("regulator temperature step settled" in m for m in self.messages))
 
-    def test_recent_tick_still_holds_for_settling(self):
-        self.assertEqual(self.thermal_window(tick=26), [])
+    def test_manual_full_fan_allows_a_fine_step_with_cool_rising_sensors(self):
+        self.miner["policy_overrides"]["fan_telemetry_enabled"] = True
+        self.info.update(fanspeed=100, fanrpm=6000, autofanspeed=0)
+        self.assertEqual(self.thermal_window(tick=18, rise=0.125), [(805, 1175)])
 
-    def test_ongoing_regulator_warming_blocks_a_cool_bridge(self):
+    def test_manual_full_fan_still_needs_tachometer_and_headroom(self):
+        self.miner["policy_overrides"]["fan_telemetry_enabled"] = True
+        self.info.update(fanspeed=100, fanrpm=100, autofanspeed=0)
+        self.assertEqual(self.thermal_window(tick=18, rise=0.125), [])
+
+    def test_manual_full_fan_still_needs_regulator_reserve(self):
+        self.miner["policy_overrides"]["fan_telemetry_enabled"] = True
+        self.info.update(fanspeed=100, fanrpm=6000, autofanspeed=0)
+        self.assertEqual(self.thermal_window(vr=80, tick=18), [])
+
+    def test_recent_tick_allows_only_a_fine_step(self):
+        self.assertEqual(self.thermal_window(tick=26), [(805, 1175)])
+
+    def test_ongoing_regulator_warming_allows_a_fine_step_when_cool(self):
         def another_tick(i):
             if i >= 22:
                 self.info["vrTemp"] += 1
-        self.assertEqual(self.thermal_window(tick=11, extra=another_tick), [])
+        self.assertEqual(self.thermal_window(tick=11, extra=another_tick), [(805, 1175)])
 
-    def test_cool_bridge_rejects_continuous_heat(self):
-        self.assertEqual(self.thermal_window(rise=0.40), [])
+    def test_cool_bridge_allows_continuous_warming(self):
+        self.assertEqual(self.thermal_window(rise=0.40), [(805, 1175)])
 
-    def test_cool_bridge_rejects_simultaneous_warming(self):
-        self.assertEqual(self.thermal_window(rise=0.2, tick=18), [])
+    def test_cool_bridge_allows_simultaneous_warming(self):
+        self.assertEqual(self.thermal_window(rise=0.2, tick=18), [(805, 1175)])
 
     def test_cool_bridge_respects_stricter_user_trend(self):
         self.cfg["hypertune_max_vr_temperature_slope_c_per_min"] = 0.1
@@ -476,40 +506,48 @@ class WorkerTests(unittest.TestCase):
 
     def test_cool_bridge_respects_small_step_limit(self):
         self.miner["policy_overrides"]["hypertune_bridge_frequency_step_mhz"] = 5
-        self.assertEqual(self.thermal_window(tick=18), [])
+        self.assertEqual(self.thermal_window(tick=18), [(805, 1175)])
 
     def test_cool_bridge_preserves_warm_threshold(self):
         self.assertEqual(self.thermal_window(asic=46, rise=0.2), [(805, 1175)])
 
-    def test_cool_bridge_does_not_waive_warm_vr_hold(self):
-        self.assertEqual(self.thermal_window(vr=55, tick=18), [])
+    def test_cool_bridge_preserves_regulator_reserve_for_fast_steps(self):
+        self.assertEqual(self.thermal_window(vr=55, tick=18), [(805, 1175)])
+
+    def test_cool_bridge_respects_fast_step_current_reserve(self):
+        self.info.update(current=19600)
+        self.assertEqual(self.thermal_window(tick=18), [(805, 1175)])
 
     def test_cool_bridge_does_not_waive_current_forecast(self):
-        self.info.update(current=19600)
+        self.info.update(current=24600)
         self.assertEqual(self.thermal_window(tick=18), [])
 
-    def test_cool_bridge_does_not_waive_errors(self):
+    def test_cool_bridge_respects_fast_step_error_limit(self):
         self.info.update(errorPercentage=0.6)
-        self.assertEqual(self.thermal_window(tick=18), [])
+        self.assertEqual(self.thermal_window(tick=18), [(805, 1175)])
+
+    def test_cool_bridge_does_not_waive_errors(self):
+        self.info.update(errorPercentage=1.1)
+        self.assertFalse(any(f > 800 for f, v in self.thermal_window(tick=18)))
 
     def test_cool_bridge_uses_the_whole_power_window(self):
         def spike(i):
             self.info["power"] = 31 if i == 8 else 26
-        self.assertEqual(self.thermal_window(tick=18, extra=spike), [])
+        self.assertEqual(self.thermal_window(tick=18, extra=spike), [(805, 1175)])
 
-    def test_cool_bridge_rejects_accelerating_tail(self):
+    def test_cool_bridge_does_not_accelerate_on_a_warming_tail(self):
         def heat(i):
             if i > 30:
                 self.info["temp"] += (i - 30) * 0.10
-        self.assertEqual(self.thermal_window(tick=18, extra=heat), [])
+        self.assertEqual(self.thermal_window(tick=18, extra=heat), [(805, 1175)])
 
-    def test_no_second_exception_for_repeated_regulator_rises(self):
+    def test_repeated_settled_regulator_ticks_need_no_preflight_exception(self):
         self.info.update(temp=30, vrTemp=24)
         def two_ticks(remaining):
             i = 72 - remaining
             self.info.update(vrTemp=24 + int(i >= 18) + int(i >= 54))
         self.run_polls(72, on_poll=two_ticks)
-        self.assertEqual(self.writes, [(800, 1175), (825, 1175)], self.messages[-6:])
+        self.assertEqual(self.writes, [(800, 1175), (825, 1175), (850, 1175)], self.messages[-6:])
 
     def test_plateau_cannot_be_converted_to_an_upward_voltage_write(self):
         redirect = dict(allowed=True, redirected=True, point=OperatingPoint(800, 1180),
@@ -528,7 +566,7 @@ class WorkerTests(unittest.TestCase):
         def warning(monitor, *_):
             monitor.warning = "Check airflow"
         with patch.object(autotune.CoolingMonitor, "compare", warning):
-            self.assertEqual(self.thermal_window(tick=18), [])
+            self.assertEqual(self.thermal_window(tick=18), [(805, 1175)])
 
     def test_synthetic_ramp_reaches_floor_without_voltage_increases(self):
         def track(frequency, voltage):
@@ -582,6 +620,99 @@ class WorkerTests(unittest.TestCase):
         self.writes.clear()
         self.cfg["recovery_safe_start_enabled"] = True
 
+    def test_operator_reboot_can_use_silver_only_after_restart_and_destination_soaks(self):
+        self._run_operator_climb(outage=True)
+
+    def test_operator_reboot_between_two_successful_polls_still_needs_verification(self):
+        self._run_operator_climb(outage=False)
+
+    def _run_operator_climb(self, *, outage):
+        from tests.test_recovery_planner import qualify
+        start = self.now
+        snapshots = []
+        self.cfg.update(hardened_profile_post_restart_soak_seconds=180,
+                        hardened_profile_recovery_soak_seconds=360,
+                        hardened_profile_require_weather_match=False)
+        if outage:
+            self.read = lambda: None if start + 30 <= self.now < start + 40 else self.info.copy()
+        target = OperatingPoint(1055, 1250)
+
+        def poll():
+            if self.now == start + 25:
+                registry = next(iter(autotune._active_hardened_registries.values()))
+                qualify(registry, target, 2100, restart=False)
+                profile = registry._profile(target)
+                profile["evidence"].update(since_failure_longest_streak_seconds=7200,
+                    consecutive_eligible_windows=3, last_eligible_at_epoch=start - 100)
+                profile["restart_tests"]["history"] = [dict(outcome="passed",
+                    completed_at_epoch=start - 120, test_id="silver", point=target.as_dict())]
+                autotune._register_planned_restart(self.miner["ip"], operator=True)
+            if self.now >= start + 40:
+                self.info["uptimeSeconds"] = self.now - start - 29
+            for meta in autotune._active_device_metadata.values():
+                stage = meta.get("clean_restart", {})
+                if stage.get("tier") and (not snapshots or stage != snapshots[-1][1]):
+                    snapshots.append((self.now - start, stage))
+
+        self._run_comparisons(145, on_poll=poll, reject_final=False)
+        self.assertEqual([s["action"] for _, s in snapshots], ["climbing", "verifying", "completed"])
+        self.assertGreaterEqual(snapshots[0][0], 40 + 180)
+        self.assertEqual(snapshots[-1][1]["healthy_seconds"], 360)
+        self.assertEqual(self.writes, [(1050, 1250), (1055, 1250)])
+        self.assertFalse(self.restarts)
+
+    def _prepare_controller(self, count, *, disrupt=False):
+        from prepare_update import checked
+        results = []
+
+        def observe():
+            for key, controller in tuple(autotune._active_hypertune_controllers.items()):
+                if not autotune._active_device_metadata[key].get("telemetry"):
+                    continue
+                if not controller.handoff.requested:
+                    autotune.request_maintenance(key, True, prepare_update=True)
+                h = controller.handoff.status()
+                if h["ready"] or results:
+                    state = next(iter(autotune.get_hypertune_status().values()))
+                    results.append((checked(state, self.now, h["validator"]), h))
+                    if disrupt:
+                        self.info["errorPercentage"] = .73
+
+        self._run_comparisons(count, on_poll=observe, reject_final=False)
+        self.assertTrue(results)
+        self.assertTrue(results[0][0])
+        self.assertFalse(self.restarts)
+        return results
+
+    def test_bronze_parking_and_actual_replacement_worker_keep_the_same_boot(self):
+        from prepare_update import reattached
+        candidate = {"point": OperatingPoint(1045, 1250).as_dict(), "tier": {"name": "bronze"}}
+        with patch.object(autotune.HardenedProfileRegistry, "tier_target", return_value=candidate):
+            ready, before = self._prepare_controller(180)[-1]
+        self.assertTrue(ready)
+        self.assertEqual(before["tier"], "bronze")
+        self.assertEqual(self.writes, [(1050, 1250), (1045, 1250)])
+        self.now += 20
+        self.info["uptimeSeconds"] += 20
+        confirmations = []
+
+        def verify(_):
+            for state in autotune.get_hypertune_status().values():
+                if state.get("telemetry"):
+                    confirmations.append(reattached(state, before, self.now))
+
+        self.run_polls(3, on_poll=verify)
+        self.assertTrue(confirmations and all(confirmations))
+        self.assertEqual(self.writes, [(1050, 1250), (1045, 1250)])
+        self.assertFalse(self.restarts)
+
+    def test_ordinary_checkpoint_handoff_is_revoked_on_high_errors(self):
+        results = self._prepare_controller(120, disrupt=True)
+        self.assertEqual(results[0][1]["tier"], "checkpoint")
+        self.assertFalse(results[-1][0])
+        self.assertIn("error", results[-1][1]["reason"].lower())
+        self.assertEqual(self.writes, [(1050, 1250)])
+
     def test_live_checkpoint_skips_write_but_keeps_healthy_soak(self):
         self.seed_checkpoint()
         self.cfg["recovery_startup_soak_seconds"] = 360
@@ -596,6 +727,62 @@ class WorkerTests(unittest.TestCase):
         self.run_polls(3)
         self.assertEqual(self.writes, [(800, 1175)])
         self.assertTrue(any("Checkpoint rejected" in m for m in self.messages))
+
+    def test_marginal_checkpoint_rate_gets_one_verified_poll_and_full_soak(self):
+        self.seed_checkpoint()
+        self.cfg["recovery_startup_soak_seconds"] = 360
+        self.info.update(hashRate=1900)
+        def fresh(remaining):
+            self.info.update(hashRate=2130, uptimeSeconds=self.info["uptimeSeconds"] + 5)
+        self.run_polls(37, on_poll=fresh)
+        self.assertEqual(self.writes, [], self.messages[-8:])
+        self.assertEqual(sum("Checking one fresh poll" in msg for msg in self.messages), 1)
+        self.assertTrue(any("Verified live checkpoint" in msg for msg in self.messages))
+        self.assertFalse(any("startup health soak verified" in msg for msg in self.messages))
+        self.assertFalse(self.restarts)
+
+    def test_two_low_checkpoint_readings_revert_to_safe_start(self):
+        self.seed_checkpoint()
+        self.info.update(hashRate=1900)
+        def fresh(remaining):
+            self.info["uptimeSeconds"] += 5
+        self.run_polls(4, on_poll=fresh)
+        self.assertEqual(self.writes, [(800, 1175)])
+        self.assertEqual(sum("Checking one fresh poll" in msg for msg in self.messages), 1)
+        self.assertTrue(any("live hashrate below checkpoint minimum" in msg for msg in self.messages))
+
+    def test_checkpoint_retry_rechecks_health_even_if_work_recovers(self):
+        self.seed_checkpoint()
+        self.info.update(hashRate=1900)
+        def fresh(remaining):
+            if remaining == 3:
+                self.info.update(hashRate=2130, errorPercentage=0.6, uptimeSeconds=self.info["uptimeSeconds"] + 5)
+        self.run_polls(4, on_poll=fresh)
+        self.assertEqual(self.writes, [(800, 1175)])
+        self.assertTrue(any("outside the checkpoint limit" in msg for msg in self.messages))
+
+    def test_checkpoint_retry_rejects_a_reset(self):
+        self.seed_checkpoint()
+        self.info.update(hashRate=1900)
+        def fresh(remaining):
+            self.info.update(hashRate=2130, uptimeSeconds=1)
+        self.run_polls(4, on_poll=fresh)
+        self.assertEqual(self.writes, [(800, 1175)])
+        self.assertTrue(any("lacked fresh telemetry" in msg for msg in self.messages))
+
+    def test_marginal_hash_and_hot_regulator_do_not_get_a_retry(self):
+        self.seed_checkpoint()
+        self.info.update(hashRate=1900, vrTemp=68)
+        self.run_polls(3)
+        self.assertEqual(self.writes, [(800, 1175)])
+        self.assertFalse(any("Checking one fresh poll" in msg for msg in self.messages))
+
+    def test_substantial_hash_loss_never_gets_a_checkpoint_retry(self):
+        self.seed_checkpoint()
+        self.info.update(hashRate=1700)
+        self.run_polls(3)
+        self.assertEqual(self.writes, [(800, 1175)])
+        self.assertFalse(any("Checking one fresh poll" in msg for msg in self.messages))
 
     def test_live_checkpoint_rejected_on_device_reset(self):
         self.seed_checkpoint()

@@ -222,6 +222,126 @@ class SustainedSearchTests(unittest.TestCase):
         self.assertEqual(tick(c, 1000).point, OperatingPoint(1000, 1205))
         self.assertEqual(c.challenger_kind, "max_voltage")
 
+    def bridge_ascent(self, stop=1085):
+        c = tuner()
+        c.reset(OperatingPoint(1065, 1295), "qualified voltage bridge")
+        c.voltage_bridge_origin = OperatingPoint(1065, 1290)
+        c.down_exhausted = True
+        for f in range(1065, stop, 5):
+            self.assertEqual(tick(c, f, 1295).point, OperatingPoint(f + 5, 1295))
+        return c
+
+    def test_timing_stop_on_bridge_requires_fresh_pairs_and_final_ascent(self):
+        c = self.bridge_ascent()
+        base, target = c.champion, OperatingPoint(1080, 1295)
+        stop = tick(c, 1085, 1295, error_pct=0.646)
+        self.assertEqual(stop.point, base)
+        self.assertEqual(c.pending_retest, target)
+        self.assertIn("0.646%", stop.reason)
+        self.assertIsNone(c.reference_before)
+        self.assertEqual(c.pending_wins, 0)
+        for attempt in range(3):
+            for f in range(1065, 1081, 5):
+                self.assertEqual(c.champion, base)
+                d = tick(c, f, 1295)
+                if f < 1080:
+                    self.assertEqual(d.point, OperatingPoint(f + 5, 1295))
+                    self.assertEqual(c.sweep.target, target)
+                    self.assertEqual(c.sweep.promoting, attempt == 2)
+                elif attempt < 2:
+                    self.assertEqual(d.point, base)
+        self.assertTrue(d.details["promoted"])
+        self.assertEqual(c.champion, target)
+        self.assertIsNone(c.shorter_target)
+        self.assertIsNone(c.voltage_bridge_origin)
+
+    def test_timing_retest_is_bounded_and_skips_short_or_weak_routes(self):
+        c = self.bridge_ascent(1090)
+        tick(c, 1090, 1295, error_pct=0.947)
+        self.assertEqual(c.pending_retest, OperatingPoint(1085, 1295))
+        for f in range(1065, 1085, 5):
+            tick(c, f, 1295)
+        self.assertEqual(tick(c, 1085, 1295, error_pct=0.552).point, c.champion)
+        self.assertIsNone(c.pending_retest)
+        self.assertIsNone(c.shorter_target)
+        self.assertEqual(c.last_frequency_rejection.point, OperatingPoint(1085, 1295))
+        for stop, changes in ((1080, {}), (1085, dict(error_pct=1.01)),
+                              (1085, dict(accepted_delta=0)), (1085, dict(rejected_delta=2)),
+                              (1085, dict(peak_power_w=40)), (1085, dict(output_current_max_a=25)),
+                              (1085, dict(p10_hashrate_ghs=1750)), (1085, dict(mean_hashrate_ghs=1900)),
+                              (1085, dict(fault_active=True)), (1085, dict(asic_telemetry_complete=False))):
+            with self.subTest(stop=stop, changes=changes):
+                c = self.bridge_ascent(stop)
+                self.assertEqual(tick(c, stop, 1295, **{"error_pct": 0.6, **changes}).point,
+                                 c.champion)
+                self.assertIsNone(c.pending_retest)
+
+    def test_timing_retest_checks_work_at_the_proposed_clock(self):
+        # All steps are within the ascent guards. Only the last clean
+        # step regresses beyond the 16.7 GH/s measurement noise.
+        for weak in (dict(mean_hashrate_ghs=2135, median_hashrate_ghs=2135, p10_hashrate_ghs=2100),
+                     dict(mean_hashrate_ghs=2155), dict(median_hashrate_ghs=2155),
+                     dict(p10_hashrate_ghs=2153)):
+            with self.subTest(weak=weak):
+                c = self.bridge_ascent(1080)
+                self.assertEqual(tick(c, 1080, 1295, **weak).point, OperatingPoint(1085, 1295))
+                self.assertEqual(tick(c, 1085, 1295, error_pct=0.65).point, c.champion)
+                self.assertIsNone(c.pending_retest)
+                self.assertIsNone(c.shorter_target)
+                self.assertEqual(c.last_frequency_rejection.point, OperatingPoint(1085, 1295))
+
+    def test_timing_retest_tolerates_noise_but_never_credits_the_intermediate_step(self):
+        c = self.bridge_ascent(1080)
+        tick(c, 1080, 1295, mean_hashrate_ghs=2156, median_hashrate_ghs=2156,
+             p10_hashrate_ghs=2154)
+        tick(c, 1085, 1295, error_pct=0.65)
+        self.assertEqual(c.pending_retest, OperatingPoint(1080, 1295))
+        self.assertEqual(tick(c, 1065, 1295).point, OperatingPoint(1070, 1295))
+        self.assertEqual(c.pending_wins, 0)
+        self.assertIsNone(c.challenger_observation)
+
+    def test_timing_retest_rechecks_limits_and_preserves_rollback(self):
+        for change in (dict(cap=1075), dict(target=2190), dict(error_pct=0.51),
+                       dict(rejected_delta=1), dict(accepted_delta=0), dict(peak_power_w=40)):
+            with self.subTest(change=change):
+                c = self.bridge_ascent()
+                tick(c, 1085, 1295, error_pct=0.51)
+                self.assertIsNotNone(c.pending_retest)
+                self.assertFalse(tick(c, 1065, 1295, **change).changed)
+                self.assertIsNone(c.sweep)
+                self.assertIsNone(c.pending_retest)
+                self.assertIsNone(c.shorter_target)
+                self.assertEqual(c.interrupt_search("guard"), OperatingPoint(1065, 1290))
+
+    def test_unproductive_timing_retest_returns_to_original_voltage(self):
+        c = self.bridge_ascent()
+        tick(c, 1085, 1295, error_pct=0.646)
+        for f in (1065, 1070, 1075):
+            self.assertEqual(tick(c, f, 1295).point, OperatingPoint(f + 5, 1295))
+        result = tick(c, 1080, 1295, median_hashrate_ghs=2160, mean_hashrate_ghs=2160,
+                      p10_hashrate_ghs=2158)
+        self.assertEqual(result.point, OperatingPoint(1065, 1295))
+        rollback = tick(c, 1065, 1295)
+        self.assertEqual(rollback.point, OperatingPoint(1065, 1290))
+        self.assertEqual(c.phase, TunePhase.MAX_CONFIRM)
+        self.assertIsNone(c.shorter_target)
+        self.assertIsNone(c.voltage_bridge_origin)
+        self.assertEqual(c.pending_wins, 0)
+
+    def test_timing_retest_never_bypasses_chip_caution_or_recovery(self):
+        c = self.bridge_ascent()
+        c.chip_caution = {"frequency_mhz": 1080, "voltage_mv": 1295}
+        self.assertEqual(tick(c, 1085, 1295, error_pct=0.6).point, c.champion)
+        self.assertIsNone(c.pending_retest)
+        c = self.bridge_ascent()
+        tick(c, 1085, 1295, error_pct=0.6)
+        tick(c, 1065, 1295)
+        self.assertEqual(c.sweep.target, OperatingPoint(1080, 1295))
+        self.assertFalse(c.observe(sample(1070, 1295), can_optimize=False).changed)
+        self.assertIsNone(c.sweep)
+        self.assertIsNone(c.shorter_target)
+        self.assertEqual(c.champion, OperatingPoint(1065, 1290))
+
     def test_single_reject_only_retries_a_shorter_route_on_clean_evidence(self):
         for warning in (dict(rejected_delta=1), dict(rejected_delta=1, error_pct=0.6)):
             c = tuner()
