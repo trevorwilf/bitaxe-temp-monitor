@@ -135,6 +135,21 @@ class SustainedSearchTests(unittest.TestCase):
         self.assertEqual(tick(c, 1000, error_pct=0.6).point, OperatingPoint(1000, 1205))
         self.assertEqual(c.challenger_kind, "max_voltage")
 
+    def test_reduced_headroom_on_return_retests_a_shorter_clock_from_scratch(self):
+        c = tuner()
+        for f in list(range(1000, 1026, 5)) * 2:
+            tick(c, f)
+        self.assertEqual(c.pending_wins, 1)
+        d = tick(c, 1000, power_w=37.4, peak_power_w=38.7)
+        self.assertFalse(d.changed)
+        self.assertEqual(c.pending_retest, OperatingPoint(1020, 1200))
+        self.assertFalse(c.pending_wins)
+        self.assertEqual(tick(c, 1000).point, OperatingPoint(1005, 1200))
+        self.assertEqual(c.sweep.target, OperatingPoint(1020, 1200))
+        self.assertFalse(c.sweep.promoting)
+        self.assertEqual(tick(c, 1005, output_current_max_a=26).point, c.champion)
+        self.assertIsNone(c.sweep)
+
     def test_noise_larger_than_one_step_does_not_end_search(self):
         c = tuner()
         # 10.2 GH/s per increment. Each comparison needs more than 16 GH/s.

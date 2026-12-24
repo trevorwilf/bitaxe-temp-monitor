@@ -24,7 +24,7 @@ from typing import Dict, Optional
 from capabilities import clock_matches
 from hypertune import OperatingPoint, TuningObservation
 from safety_governor import (
-    PRESSURE_FRACTION, PROBE_FRACTION, high_fan_duty, power_fractions,
+    PRESSURE_FRACTION, PROBE_FRACTION, high_fan_duty, power_fractions, verified_manual_full_fan,
     CurrentForecast, temperature_guardbands, temperature_trend,
 )
 
@@ -583,7 +583,7 @@ class TimingMarginController:
             gates.append({"name": name, "passed": bool(passed), "detail": detail})
 
         cooling_pressure = self._cooling_pressure(observation)
-        pressure_active = bool(cooling_pressure["active"])
+        pressure_active = cooling_pressure["high_duty"]
         candidate_voltage = int(
             candidate_voltage_mv
             if candidate_voltage_mv is not None
@@ -748,10 +748,12 @@ class TimingMarginController:
 
     def _cooling_pressure(self, observation: TuningObservation) -> dict:
         fan = self._finite(observation.fan_speed_pct)
-        active = high_fan_duty(self.policy, fan)
+        high_duty = high_fan_duty(self.policy, fan)
+        fixed = verified_manual_full_fan(self.policy, observation, self.max_temperature_c, self.max_vr_temperature_c)
+        active = high_duty and not fixed
         voltage_step = self.policy.voltage_step_mv
         confirmations = self.policy.confirmation_windows
-        if active:
+        if high_duty:
             voltage_step = max(
                 1,
                 min(
@@ -759,9 +761,12 @@ class TimingMarginController:
                     self.policy.cooling_pressure_voltage_step_mv,
                 ),
             )
+        if active:
             confirmations += self.policy.cooling_pressure_extra_confirmations
         return {
             "active": active,
+            "high_duty": high_duty,
+            "manual_full_fan": fixed,
             "fan_telemetry_enabled": self.policy.fan_telemetry_enabled,
             "fan_speed_pct": self._round(fan, 3),
             "fan_auto": observation.fan_auto,
@@ -2196,12 +2201,10 @@ class TimingMarginController:
         origin_voltage = origin.voltage_mv
         current_boost = observation.point.voltage_mv - origin_voltage
         current_pressure = self._cooling_pressure(observation)
-        pressure_during_trial = bool(
-            (trial.get("cooling_pressure") or {}).get("active")
-            or current_pressure["active"]
-        )
+        initial_pressure = trial.get("cooling_pressure") or {}
+        pressure_during_trial = bool(initial_pressure.get("active") or current_pressure["active"])
         voltage_step = self.policy.voltage_step_mv
-        if pressure_during_trial:
+        if initial_pressure.get("high_duty", initial_pressure.get("active")) or current_pressure["high_duty"]:
             voltage_step = max(
                 1,
                 min(
@@ -2209,6 +2212,7 @@ class TimingMarginController:
                     self.policy.cooling_pressure_voltage_step_mv,
                 ),
             )
+        if pressure_during_trial:
             trial["required_confirmations"] = max(
                 int(
                     trial.get(

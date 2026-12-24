@@ -168,7 +168,7 @@
         view.measuredMv = fresh && !state.pending_readback ? state.telemetry.actual_voltage_mv : null;
         view.fanDisabled = state.cooling_pressure?.fan_telemetry_enabled === false ||
             state.policy_overrides?.fan_telemetry_enabled === false;
-        view.underPressure = state.cooling_pressure?.active;
+        view.underPressure = state.cooling_pressure?.high_duty ?? state.cooling_pressure?.active;
         view.blocked = !fresh ? 'Waiting for fresh telemetry.' :
             state.load_guard?.reason || state.recovery?.hold || state.emergency_pause?.attempts ||
             state.telemetry.recovery || state.telemetry.pool_disconnected ? 'Waiting for recovery and live mining.' :

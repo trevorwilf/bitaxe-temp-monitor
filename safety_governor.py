@@ -49,6 +49,29 @@ def temperature_guardbands(policy, *, pressure=False):
     return asic, vr
 
 
+def verified_manual_full_fan(policy, observation, max_temp, max_vr_temp):
+    """A fixed fan command is not feedback about cooling demand.
+
+    The minimum RPM is populated only for uninterrupted, fully manual
+    100% windows. Keep all high-duty thermal and power reserves in force.
+    """
+    o = observation
+    rpm = o.manual_full_fan_min_rpm
+    if (not policy.fan_telemetry_enabled or not o.valid or o.fan_auto is not False
+            or o.fan_speed_pct != 100 or not _finite(rpm) or rpm <= 0
+            or rpm < policy.cooling_pressure_min_fan_rpm
+            or not _finite(o.fan_rpm) or o.fan_rpm < rpm):
+        return False
+    asic, vr = temperature_guardbands(policy, pressure=True)
+
+    def cool(measured, peak, limit, reserve):
+        return (all(_finite(x) for x in (measured, peak, limit))
+                and 0 < min(measured, peak) and max(measured, peak) < limit - reserve)
+
+    return (cool(o.asic_temp_c, o.peak_asic_temp_c, max_temp, asic)
+            and (max_vr_temp is None or cool(o.vr_temp_c, o.peak_vr_temp_c, max_vr_temp, vr)))
+
+
 @dataclass(frozen=True)
 class TemperatureTrend:
     temperature_c: float | None

@@ -41,7 +41,7 @@ from typing import Dict, Iterable, List, NamedTuple, Optional, Tuple
 from capabilities import OutputCurrentPolicy, clock_matches
 from handoff import UpdateHandoff
 from safety_governor import (
-    PRESSURE_FRACTION, PROBE_FRACTION, high_fan_duty, power_fractions,
+    PRESSURE_FRACTION, PROBE_FRACTION, high_fan_duty, power_fractions, verified_manual_full_fan,
     CurrentForecast, measured_step, projected_power_w, temperature_guardbands, temperature_trend,
 )
 
@@ -168,6 +168,16 @@ class TuningObservation:
     # Set only for continuous counters with an exact rejection breakdown.
     stale_delta: Optional[int] = None
     share_counts: Optional[ShareCounters] = None
+    # Raw totals do not need a firmware-specific breakdown of stale shares.
+    # Only populated for an uninterrupted window of measured 602 telemetry.
+    work_totals: Optional[Tuple[int, int]] = None
+    manual_full_fan_min_rpm: Optional[float] = None
+
+    def work_follows(self, earlier: "TuningObservation") -> bool:
+        """Reject a reset or rejected work between windows, including settling."""
+        return bool(self.work_totals and earlier.work_totals and (self.accepted_delta or 0) > 0
+                    and self.work_totals[0] - self.accepted_delta >= earlier.work_totals[0]
+                    and self.work_totals[1] == earlier.work_totals[1] and self.rejected_delta == 0)
 
     def continuous_shares(self, earlier: Optional[ShareCounters]) -> bool:
         """Detect rejects and resets between two windows, even during a settling delay."""
@@ -948,6 +958,12 @@ class HypertuneController:
         target_hashrate_cap: Optional[float] = None,
     ) -> TuneDecision:
         blocked = not can_optimize or not self.policy.enabled or observation.window_kind != "qualification"
+        if blocked and self.gamma602_search and (
+                self.role != TrialRole.CHAMPION or self.pending_candidate or self.comparison_retry
+                or self._voltage_climb_active()):
+            reason = "602 comparison interrupted before the next qualified measurement"
+            self.interrupt_search(reason)
+            return self._hold(reason)
         current_ok = self._current_headroom_available(observation)
         if self.pending_retest and (blocked or not current_ok):
             # Recovery and diagnostics retain control. Never revive a comparison
@@ -956,7 +972,7 @@ class HypertuneController:
             return self._hold("Shorter comparison canceled while optimization is unavailable")
         if (self.consistent_gains or self.voltage_target_mhz is not None or self.stale_retry_counts
                 or self.clock_pairs or self.shorter_target) and (
-                blocked or not self.sustained_search
+                blocked or not self.staged_search
                 or (not current_ok and not (self.sweep and observation.point == self.challenger))):
             # An interruption breaks the sequence. The governor owns any
             # immediate retreat, and the next search starts at the tested point.
@@ -998,7 +1014,7 @@ class HypertuneController:
             if retry is not None:
                 return retry
         if (observation.valid and observation.median_hashrate_ghs > 0
-                and not (self.sustained_search and observation.rejected_delta)):
+                and not (self.staged_search and observation.rejected_delta)):
             self._profile(observation.point).add(
                 observation, self.policy.max_profile_observations
             )
@@ -1035,6 +1051,8 @@ class HypertuneController:
 
         if self.role == TrialRole.CHALLENGER:
             if observation.point != self.challenger:
+                if self.gamma602_search:
+                    return self._defer_602(observation, "unexpected settings during a trial")
                 return self._resynchronize(
                     observation.point,
                     "observed settings did not match the scheduled challenger",
@@ -1106,6 +1124,8 @@ class HypertuneController:
             self.phase = TunePhase.MAXIMIZE
             self.search_step_mhz = self.policy.min_frequency_step_mhz
             return self._next_maximum_trial(observation, runtime_max, target_hashrate_cap)
+        if self.phase == TunePhase.HOLD and self.gamma602_search:
+            return self._recheck_602(observation, runtime_max, target_hashrate_cap)
         if self.phase == TunePhase.HOLD and self.sustained_search:
             return self._recheck_maximum(observation, runtime_max, target_hashrate_cap)
         return self._hold("qualified profile hold")
@@ -1115,6 +1135,88 @@ class HypertuneController:
         # Only the registered single-chip Gamma supplies verified output amps.
         return (self.policy.sustained_search_enabled and self.output_current_policy is not None
                 and self.policy.min_frequency_step_mhz == 5 and self.policy.voltage_step_mv <= 5)
+
+    @property
+    def gamma602_search(self):
+        """The registered 602 has board watts but no validated current units."""
+        return (self.context.get("capability_id") == "bitaxe-gamma-600"
+                and str(self.context.get("board_version")) == "602"
+                and str(self.context.get("asic_model")).upper() == "BM1370"
+                and self.context.get("asic_count") == 1 and self.context.get("firmware_major") == 2
+                and self.output_current_policy is None and self.policy.min_frequency_step_mhz == 5)
+
+    @property
+    def staged_search(self):
+        return self.sustained_search or self.gamma602_search
+
+    @property
+    def gamma602_trial_watts(self):
+        return self.max_power * min(self.policy.voltage_probe_max_power_fraction,
+                                    self.policy.cooling_pressure_max_power_fraction)
+
+    def _defer_602(self, o, reason, *, next_span=None):
+        """Keep a temporary setback out of maximum qualification and voltage diagnosis."""
+        anchor = self.voltage_bridge_origin or self.champion
+        if self.sweep and self.sweep.last_clean and anchor == self.champion:
+            # A clean intermediate is a possible destination, never a win.
+            next_span = self.sweep.last_clean.point.frequency_mhz - anchor.frequency_mhz
+        self.audit.append(("search_deferred", o.point, {"cause": reason, "wins": self.pending_wins}))
+        misses, comparison = self.recheck_misses, self.last_comparison
+        self.reset(anchor, reason)
+        if next_span and next_span >= 5:
+            self.search_step_mhz = min(next_span, self.search_step_mhz)
+        self.last_comparison = comparison
+        self.phase = TunePhase.HOLD
+        self.recheck_misses = misses + 1
+        if o.point != anchor:
+            if o.point.frequency_mhz < anchor.frequency_mhz or o.point.voltage_mv < anchor.voltage_mv:
+                return self._resynchronize(o.point, "Lower settings observed during 602 rollback")
+            return self._change(anchor, f"{reason}. Returning to the tested baseline before rechecking")
+        return self._hold(f"{reason}. Waiting for clean windows before rechecking")
+
+    def _recheck_602(self, o, runtime_max, target):
+        if (not self._sweep_ready(o, timing=True) or o.point.frequency_mhz >= runtime_max
+                or (target and target > 0 and o.median_hashrate_ghs >= target)
+                or (self._hold_reference is not None and not o.work_follows(self._hold_reference))):
+            self._reset_hold_wait()
+            return self._hold("602 recheck waiting for continuous work and measured headroom")
+        # A moderate error rate qualifies only for timing diagnosis. The normal
+        # frequency gate still requires errors at or below half the limit.
+        timing = o.error_pct > self.max_error_pct * 0.5
+        if timing:
+            next_mv = min(self._voltage_climb_ceiling(),
+                          o.point.voltage_mv + self._cooling_pressure(o)["voltage_step_mv"])
+            if (next_mv <= o.point.voltage_mv or not self._voltage_step_safe(o)[0]
+                    or not self._projected_headroom(o, o.point.frequency_mhz + 5, next_mv)):
+                self._reset_hold_wait()
+                return self._hold("602 elevated errors. No headroom for a separate voltage trial")
+        span = self._sweep_span(o, self.search_step_mhz, runtime_max, target)
+        if not span and not self._next_voltage_floor(o, runtime_max, target):
+            self._reset_hold_wait()
+            return self._hold("602 recheck waiting for a step within the clock, voltage and power limits")
+        if span and not timing:
+            self._hold_span = min(self._hold_span or span, span)
+        self._hold_reference = o
+        # Errors can oscillate just above and below half the limit. Require
+        # a full clean run for clock increases, or a repeated warning that is
+        # still present now for a voltage-only diagnosis.
+        required = self.recheck_required
+        self._hold_warnings.append(timing)
+        while len(self._hold_warnings) > required:
+            self._hold_warnings.popleft()
+        self.recheck_windows = len(self._hold_warnings)
+        if self.recheck_windows < required:
+            kind = "voltage" if timing else "clock"
+            return self._hold(f"602 {kind} recheck: {self.recheck_windows}/{required} eligible windows")
+        warnings = sum(self._hold_warnings)
+        if warnings and (not timing or 2 * warnings < required):
+            return self._hold("Waiting for a clean 602 clock baseline or a sustained timing warning")
+        if self._hold_span:
+            self.search_step_mhz = min(self.search_step_mhz, self._hold_span)
+        self._reset_hold_wait()
+        self._reset_frequency_frontier(keep_step=True)
+        self.phase = TunePhase.MAXIMIZE
+        return self._next_maximum_trial(o, runtime_max, target)
 
     def _failed_replacement(self, scope, point, o, continuous):
         cause = ("repeated_reject" if o.rejected_delta else
@@ -1207,13 +1309,23 @@ class HypertuneController:
 
     def _sweep_measurements_valid(self, o, *, timing):
         """Validate the measurements. A reject separately disqualifies every ascent."""
+        if self.gamma602_search:
+            hardware_ok = (o.work_totals is not None and o.asic_telemetry_complete
+                           and o.peak_power_w is not None and o.peak_power_w < self.gamma602_trial_watts
+                           and o.peak_asic_temp_c is not None and o.peak_vr_temp_c is not None)
+        else:
+            cooling = self._cooling_pressure(o)
+            hardware_ok = (self.sustained_search and not cooling["active"]
+                           and (not cooling["high_duty"] or (o.peak_power_w is not None
+                                and o.peak_power_w < self.max_power * self.policy.cooling_pressure_max_power_fraction))
+                           and o.output_current_slope_a_per_min is not None
+                           and math.isfinite(o.output_current_slope_a_per_min))
         return bool(
-            self.sustained_search and self.frontier_adoption is None
+            hardware_ok and self.frontier_adoption is None
             and self._probe_measurements_valid(o, timing=timing)
-            and not self._cooling_pressure(o)["active"]
             and all(x is not None and math.isfinite(x) for x in (
                 o.asic_temp_slope_c_per_min, o.vr_temp_slope_c_per_min,
-                o.output_current_slope_a_per_min, o.power_slope_w_per_min,
+                o.power_slope_w_per_min,
                 o.power_w, o.peak_power_w, o.mean_hashrate_ghs, o.p10_hashrate_ghs,
                 o.expected_hashrate_ghs,
             ))
@@ -1226,11 +1338,16 @@ class HypertuneController:
         )
 
     def _projected_headroom(self, o, frequency, voltage):
-        amps = self.current_forecast.for_window(o, frequency, voltage)
         watts = projected_power_w(o.peak_power_w, o.point.frequency_mhz, o.point.voltage_mv,
                                   frequency, voltage, o.power_slope_w_per_min)
+        if self.gamma602_search:
+            return watts is not None and watts < self.gamma602_trial_watts
+        amps = self.current_forecast.for_window(o, frequency, voltage)
+        budget = self.max_power
+        if high_fan_duty(self.policy, o.fan_speed_pct):
+            budget *= self.policy.cooling_pressure_max_power_fraction
         return (amps is not None and amps < self.output_current_policy.warning_a
-                and watts is not None and watts < self.max_power)
+                and watts is not None and watts < budget)
 
     def _next_voltage_floor(self, o, runtime_max, target):
         """A reachable learned or configured floor can justify a separate voltage trial."""
@@ -1262,6 +1379,8 @@ class HypertuneController:
         f = o.point.frequency_mhz
         v = o.point.voltage_mv if voltage is None else voltage
         limit = self.chip_step(OperatingPoint(f, v), min(wanted, 25, runtime_max - f))
+        if self.gamma602_search and self._cooling_pressure(o)["active"]:
+            limit = min(limit, 5)
         if target and target > 0:
             # Do not use a wider trial to leap past an operator's hashrate cap.
             limit = min(limit, math.floor(f * (target / o.expected_hashrate_ghs - 1) + 1e-6))
@@ -1467,11 +1586,18 @@ class HypertuneController:
     def _advance_sweep(self, o, runtime_max, target):
         sweep = self.sweep
         anchor = self.reference_before
-        if (not self.sustained_search or sweep.target.frequency_mhz > runtime_max
+
+        def stop(reason):
+            return self._defer_602(o, reason) if self.gamma602_search else self._cancel_sweep(reason)
+
+        if (not self.staged_search or sweep.target.frequency_mhz > runtime_max
                 or o.point.voltage_mv != self.champion.voltage_mv
                 or o.actual_frequency_mhz < sweep.previous_clock + 0.5):
-            return self._cancel_sweep("clock readback, policy or runtime limit changed")
+            return stop("clock readback, policy or runtime limit changed")
         if not self._sweep_ready(o):
+            if self.gamma602_search:
+                failed = self.preflight(o)["failed_gates"]
+                return stop(", ".join(sorted(failed)) or "602 step lacked clean work or stable telemetry")
             valid = self._sweep_measurements_valid(o, timing=True)
             can_retest = (valid and sweep.last_clean is not None
                           and o.mean_hashrate_ghs >= anchor.mean_hashrate_ghs * 0.98
@@ -1499,13 +1625,20 @@ class HypertuneController:
                 return self._hold("Waiting one window for the regulator to settle at this clock")
             failed = self.preflight(o)["failed_gates"]
             return self._cancel_sweep(", ".join(sorted(failed)) or "incomplete or unstable window")
+        if self.gamma602_search and (
+                self.maintenance or not o.work_follows(sweep.last_clean or anchor)
+                or (target and target > 0 and o.expected_hashrate_ghs > target)
+                or self._efficiency_floor(o.point.frequency_mhz) > o.point.voltage_mv
+                or (sweep.target.frequency_mhz - anchor.point.frequency_mhz > 5
+                    and self._cooling_pressure(o)["active"])):
+            return stop("602 work, cooling or operating constraints changed")
         if (o.mean_hashrate_ghs < anchor.mean_hashrate_ghs * 0.98
                 or o.p10_hashrate_ghs < anchor.p10_hashrate_ghs * 0.96):
-            return self._cancel_sweep("delivered hashrate deteriorated")
+            return stop("delivered hashrate deteriorated")
         self._note_trial_result(anchor, o.point, missed=False)
         if o.point != sweep.target:
             if not self._sweep_span(o, 5, runtime_max, target):
-                return self._cancel_sweep("insufficient headroom for the next step")
+                return stop("insufficient headroom for the next step")
             sweep.previous_clock = o.actual_frequency_mhz
             sweep.last_clean = o
             sweep.waited = False
@@ -1515,17 +1648,20 @@ class HypertuneController:
                 f"Verified {o.point.frequency_mhz} MHz, stepping toward {sweep.target.frequency_mhz} MHz "
                 f"at fixed {o.point.voltage_mv} mV",
             )
-        self.sweep = None
         if sweep.promoting:
             if (o.median_hashrate_ghs < anchor.median_hashrate_ghs * 0.995
                     or o.p10_hashrate_ghs < anchor.p10_hashrate_ghs * 0.98):
-                return self._cancel_sweep("final ascent did not sustain the baseline")
+                return stop("final ascent did not sustain the baseline")
+            self.sweep = None
             return self._promote(o.point, self.challenger_kind, "win", self.active_trial_id,
                                  "Repeated comparison confirmed and final ascent verified", applied=True)
+        self.sweep = None
         return None
 
     @property
     def recheck_required(self):
+        if self.gamma602_search:
+            return max(self.policy.qualification_windows, 6 * 2 ** min(2, max(0, self.recheck_misses - 1)))
         if self.performance_retry and not self.chip_caution and self.sustained_search:
             # Only the unchanged baseline can supply these fresh clean windows.
             return max(self.policy.qualification_windows, 3 if self.recheck_misses < 2 else 6)
@@ -1541,6 +1677,9 @@ class HypertuneController:
             self.audit.append(("replacement_failed", self.champion,
                                {"scope": "hold", "cause": "interruption"}))
         self.recheck_windows = 0
+        self._hold_reference = None
+        self._hold_span = None
+        self._hold_warnings = deque()
         self._hold_counts = None
         self._hold_stale_used = False
         self._hold_replacement_pending = False
@@ -1658,12 +1797,13 @@ class HypertuneController:
 
     def _probe_measurements_valid(self, o, *, timing):
         return bool(
-            self.output_current_policy and self._eligible(o)[0]
+            (self.gamma602_search or (self.output_current_policy
+             and 0 < (o.output_current_max_a or 0) < self.output_current_policy.warning_a))
+            and self._eligible(o)[0]
             and (o.window_duration_seconds or 0) >= 175 and (o.sample_count or 0) >= 35
             and not o.collapsed_domain_indexes and (o.domain_min_max_ratio or 0) >= 0.8
             and (o.expected_yield_ratio or 0) >= 0.95
             and o.error_pct is not None and 0 <= o.error_pct <= self.max_error_pct * (1 if timing else 0.5)
-            and 0 < (o.output_current_max_a or 0) < self.output_current_policy.warning_a
             and abs(o.actual_frequency_mhz - o.point.frequency_mhz) <= 5
             and abs(o.actual_voltage_mv - o.point.voltage_mv) <= 30
         )
@@ -1721,6 +1861,14 @@ class HypertuneController:
             "waiting_for_fresh_reference": self._waiting_reference,
             "paired_deltas_ghs": list(self.paired_deltas),
             "headroom_probe_pending": self.headroom_probe_pending,
+            "gamma602_search": {
+                "enabled": self.gamma602_search,
+                "trial_watts": self.gamma602_trial_watts if self.gamma602_search else None,
+                "retry": self.gamma602_search and self.comparison_retry,
+                "warning_windows": sum(self._hold_warnings),
+                "recheck_span_mhz": (self._hold_span or self.search_step_mhz
+                                     if self.gamma602_search and self.phase == TunePhase.HOLD else None),
+            },
             "sustained_search": {
                 "enabled": self.sustained_search,
                 "chip_caution": self.chip_caution if self.sustained_search else None,
@@ -1728,6 +1876,7 @@ class HypertuneController:
                 "retest_mhz": self.pending_retest.frequency_mhz if self.pending_retest else None,
                 "consistent_gains": self.consistent_gains,
                 "clock_pairs": len(self.clock_pairs),
+                "clock_pairs_required": self._clock_pair_count,
                 "historical_target": (OperatingPoint(*self.confirmed_points[0]).as_dict()
                                       if self.sustained_search and self.confirmed_points else None),
                 "shorter_target": self.shorter_target.as_dict() if self.shorter_target else None,
@@ -1768,7 +1917,9 @@ class HypertuneController:
 
     def _cooling_pressure(self, observation: TuningObservation) -> dict:
         fan = observation.fan_speed_pct
-        active = high_fan_duty(self.policy, fan)
+        high_duty = high_fan_duty(self.policy, fan)
+        fixed = verified_manual_full_fan(self.policy, observation, self.max_temperature, self.max_vr_temperature)
+        active = high_duty and not fixed
         frequency_step = self.search_step_mhz
         if self.output_current_policy is not None:
             frequency_step = measured_step(
@@ -1781,7 +1932,7 @@ class HypertuneController:
         voltage_step = self.policy.voltage_step_mv
         confirmations = self.policy.challenger_confirmations
         qualification_windows = self.policy.qualification_windows
-        if active:
+        if high_duty:
             frequency_step = max(
                 self.policy.min_frequency_step_mhz,
                 min(
@@ -1796,12 +1947,19 @@ class HypertuneController:
                     self.policy.cooling_pressure_voltage_step_mv,
                 ),
             )
+        if self.gamma602_search:
+            frequency_step = min(5, frequency_step)
+            voltage_step = min(5, voltage_step)
+            confirmations = max(2, confirmations)
+        if active:
             confirmations += self.policy.cooling_pressure_extra_confirmations
             qualification_windows += (
                 self.policy.cooling_pressure_extra_confirmations
             )
         return {
             "active": active,
+            "manual_full_fan": fixed,
+            "high_duty": high_duty,
             "fan_telemetry_enabled": self.policy.fan_telemetry_enabled,
             "fan_speed_pct": _rounded_or_none(fan),
             "fan_auto": observation.fan_auto,
@@ -1873,7 +2031,7 @@ class HypertuneController:
         gates = []
         cooling_pressure = self._cooling_pressure(observation)
         self.last_cooling_pressure = cooling_pressure
-        pressure_active = bool(cooling_pressure["active"])
+        pressure_active = cooling_pressure["high_duty"]
         asic_guardband, vr_guardband = temperature_guardbands(
             self.policy, pressure=pressure_active,
         )
@@ -1886,6 +2044,9 @@ class HypertuneController:
             if pressure_active
             else self.policy.voltage_probe_max_power_fraction
         )
+        if self.gamma602_search:
+            max_power_fraction = min(self.policy.voltage_probe_max_power_fraction,
+                                     self.policy.cooling_pressure_max_power_fraction)
 
         def gate(name: str, passed: bool, detail: str) -> None:
             gates.append({"name": name, "passed": bool(passed), "detail": detail})
@@ -2084,8 +2245,14 @@ class HypertuneController:
             and candidate.p10_hashrate_ghs >= 0.96 * c["reference_p10_ghs"]
         )
 
+    @property
+    def _clock_pair_count(self):
+        # A 5 MHz Gamma gain is about 10 GH/s. Five adjacent comparisons
+        # resolve it at the observed 602 window noise of roughly 15 GH/s.
+        return 5 if self.gamma602_search else 3
+
     def _paired_clock_check(self, before, candidate, after, kind, outcome, detail):
-        """Let a set of three small clock comparisons earn one confirmation.
+        """Let a fixed set of small clock comparisons earn one confirmation.
 
         Keep strong individual wins. Once a set is open, no member can win
         alone or replace an earlier observation. A gap invalidates the set.
@@ -2094,7 +2261,25 @@ class HypertuneController:
         c = self.last_comparison
         if self.paired_deltas or not 0 < step <= 10:
             return outcome, detail
-        if (not candidate.continuous_shares(before.share_counts)
+        noise = c["noise_requirement_ghs"]
+        mean_gain = candidate.mean_hashrate_ghs - (before.mean_hashrate_ghs + after.mean_hashrate_ghs) / 2
+        minimum = before.expected_hashrate_ghs * step / before.point.frequency_mhz * 0.5
+        if self.gamma602_search:
+            # Never pool losses or let one large gain rescue a weak set.
+            # The 602 uses the full comparison noise, including baseline drift.
+            if outcome == "win" and not self.clock_pairs:
+                return outcome, detail
+            if (kind != "max_frequency" or (outcome != "win" and not c.get("inconclusive"))
+                    or c["delta_ghs"] < minimum or mean_gain < minimum or c["p10_delta_ghs"] < 0
+                    or not candidate.work_follows(before) or not after.work_follows(candidate)
+                    or not all(self._sweep_ready(o) for o in (before, candidate, after))):
+                partial = bool(self.clock_pairs)
+                self.clock_pairs.clear()
+                if partial and outcome == "win":
+                    c.update(inconclusive=True, failed_metric="paired_gain")
+                    return "reject", "Incomplete 602 set cannot count as a confirmation"
+                return outcome, detail
+        elif (not candidate.continuous_shares(before.share_counts)
                 or not after.continuous_shares(candidate.share_counts)
                 or not self._performance_miss(before, candidate, after)):
             if not self.clock_pairs:
@@ -2104,8 +2289,6 @@ class HypertuneController:
             self.last_rejection_unsafe = True
             c["inconclusive"] = False
             return "reject", "Small clock comparison interrupted or no longer qualified"
-        noise = c["noise_requirement_ghs"]
-        mean_gain = candidate.mean_hashrate_ghs - (before.mean_hashrate_ghs + after.mean_hashrate_ghs) / 2
         if outcome == "win" and not self.clock_pairs and mean_gain > 0.75 * noise:
             return outcome, detail
         if (c["delta_ghs"] < -noise or mean_gain < -noise
@@ -2115,35 +2298,42 @@ class HypertuneController:
             c["inconclusive"] = False
             return "reject", detail if outcome == "reject" else "Mean work fell despite a higher median"
 
-        typical_noise = statistics.median(_window_median_noise_ghs(x) for x in (before, candidate, after))
+        typical_noise = (noise if self.gamma602_search else
+                         statistics.median(_window_median_noise_ghs(x) for x in (before, candidate, after)))
         self.clock_pairs.append(ClockPair(c["delta_ghs"], mean_gain, c["p10_delta_ghs"], typical_noise))
         n = len(self.clock_pairs)
         c.update(clock_pairs=n, inconclusive=False)
         self.consistent_gains = 0
-        if n < 3:
-            return "remeasure", f"Small clock comparison {n}/3 measured. Gathering another complete pair"
+        if n < self._clock_pair_count:
+            if self.gamma602_search:
+                c.pop("failed_metric", None)
+            return "remeasure", (f"Small clock comparison {n}/{self._clock_pair_count} measured. "
+                                 "Gathering another complete pair")
 
         pairs, self.clock_pairs = self.clock_pairs, []
-        typical = statistics.median(p.noise for p in pairs)
+        typical = (max(p.noise for p in pairs) if self.gamma602_search
+                   else statistics.median(p.noise for p in pairs))
         # Adjacent A-B-A comparisons share an A window. Both interior A
         # windows count twice. Retain the noise floor and observed spread.
         # Mean work carries more weight, with a separate median and tail gate.
         scores = [(p.median + 2 * p.mean) / 3 for p in pairs]
-        minimum = before.expected_hashrate_ghs * step / before.point.frequency_mhz * 0.5
         threshold = max(minimum, before.median_hashrate_ghs * self.policy.noise_floor_pct / 100,
                         typical * math.sqrt(2 * n - 0.5) / n, statistics.stdev(scores) / math.sqrt(n))
         gain = statistics.mean(p.median for p in pairs)
         work = statistics.mean(p.mean for p in pairs)
         tail = statistics.mean(p.tail for p in pairs)
-        score = statistics.mean(scores)
+        score = statistics.median(scores) if self.gamma602_search else statistics.mean(scores)
         consistent = sum(p.median > 0 and p.mean > 0 for p in pairs)
         c.update(paired_gain_ghs=gain, paired_work_ghs=work, paired_tail_ghs=tail,
                  paired_score_ghs=score, paired_threshold_ghs=threshold)
         if (consistent >= 2 and gain > minimum and work > minimum and score > threshold
                 and tail >= (0 if step == 5 else -0.5 * threshold)):
-            return "win", (f"Three paired comparisons scored {score:.1f} GH/s "
+            c.pop("failed_metric", None)
+            return "win", (f"{n} paired comparisons scored {score:.1f} GH/s "
                            f"above {threshold:.1f} GH/s uncertainty. One confirmation earned")
-        return "reject", "Three paired comparisons did not establish a sustained clock gain"
+        if self.gamma602_search:
+            c.update(inconclusive=True, failed_metric="paired_gain")
+        return "reject", f"{n} paired comparisons did not establish a sustained clock gain"
 
     def _performance_miss(self, before, candidate, after):
         """Permit a different experiment only after an intact, healthy A-B-A."""
@@ -2225,13 +2415,41 @@ class HypertuneController:
             self.active_trial_id = None
             return decision
 
-        if (self._staged_trial(kind, point)
-                and (not self._sweep_ready(after) or point.frequency_mhz > runtime_max
-                     or self._sweep_span(after, point.frequency_mhz - self.champion.frequency_mhz,
-                                         runtime_max, target_hashrate_cap)
-                     < point.frequency_mhz - self.champion.frequency_mhz)):
-            decision = self._cancel_sweep("baseline no longer supports another ascent")
-            return self._hold(decision.reason)
+        if self.gamma602_search and kind in ("max_frequency", "max_voltage"):
+            if (not candidate.work_follows(before) or not after.work_follows(candidate)
+                    or not self._sweep_ready(after, timing=True)
+                    or not self._sweep_ready(candidate, timing=True)
+                    or point.frequency_mhz > runtime_max):
+                return self._defer_602(after, "Work or telemetry interrupted the comparison")
+            if kind == "max_voltage" and candidate.error_pct > self.max_error_pct * 0.5:
+                return self._defer_602(after, "602 voltage trial did not clear the timing warning")
+            if kind == "max_voltage" and (
+                    not self._voltage_step_safe(after)[0]
+                    or point.voltage_mv > self._voltage_climb_ceiling()
+                    or not self._projected_headroom(candidate, point.frequency_mhz + 5, point.voltage_mv)):
+                return self._defer_602(after, "Voltage trial no longer leaves clock headroom")
+        if self._staged_trial(kind, point):
+            distance = point.frequency_mhz - self.champion.frequency_mhz
+            span = (self._sweep_span(after, distance, runtime_max, target_hashrate_cap)
+                    if self._sweep_ready(after) and point.frequency_mhz <= runtime_max else 0)
+            if span < distance:
+                # A small rise in baseline load can rule out the original
+                # endpoint. Keep only the shorter distance, never prior wins.
+                reason = "Baseline no longer supports another ascent"
+                shorter = (span > 0 and not self.maintenance and not self._voltage_climb_active()
+                           and (self.gamma602_search or not (self.chip_caution or self.shorter_target)))
+                if shorter:
+                    reason += f". Rechecking up to +{span} MHz with fresh evidence"
+                if self.gamma602_search:
+                    return self._defer_602(after, reason, next_span=span if shorter else None)
+                retest = None
+                if shorter:
+                    retest = OperatingPoint(self.champion.frequency_mhz + span, self.champion.voltage_mv)
+                decision = self._cancel_sweep(reason, retest=retest)
+                if retest:
+                    self._retest_counts = after.share_counts
+                    self.shorter_target = retest
+                return self._hold(decision.reason)
         outcome, detail = self._compare(before, candidate, after, kind)
 
         def record_comparison(result):
@@ -2271,6 +2489,10 @@ class HypertuneController:
                 decision.details.update(completed_trial_id=completed_trial_id, comparison=self.last_comparison)
                 return decision
         key = (point, kind)
+        if self.gamma602_search and kind == "max_voltage" and outcome == "win":
+            # Voltage alone is never a new maximum. Require a verified clock gain.
+            outcome = "bridge"
+            self.last_comparison["outcome"] = outcome
         if self.sustained_search and kind == "max_voltage":
             target = self.voltage_target_mhz
             if (not self._voltage_step_safe(after)[0] or not self._sweep_ready(candidate, timing=True)
@@ -2290,6 +2512,24 @@ class HypertuneController:
                 outcome = "bridge"
                 self.last_comparison.update(outcome=outcome)
         record_comparison(outcome)
+        if self.gamma602_search and kind == "max_frequency" and outcome == "reject":
+            comparison = self.last_comparison
+            if (self.last_rejection_unsafe or comparison.get("actual_point_changed") is False
+                    or comparison.get("failed_metric") == "rejected_work"):
+                return self._defer_602(after, detail)
+            if comparison.get("inconclusive"):
+                if self.comparison_retry:
+                    span = point.frequency_mhz - self.champion.frequency_mhz
+                    return self._defer_602(after, "Two inconclusive comparisons at the same clock",
+                                           next_span=span - 5 if span > 10 else None)
+                # Even a preceding win cannot carry through a noisy comparison.
+                self._clear_comparison_evidence()
+                self.comparison_retry = True
+                self.challenger = self.challenger_kind = self.active_trial_id = None
+                self.audit.append(("noise_retry", point, {"cause": comparison.get("failed_metric", "median_gain")}))
+                decision = self._hold("Waiting for a fresh baseline to retry an inconclusive 602 trial")
+                decision.details.update(completed_trial_id=completed_trial_id, comparison=comparison)
+                return decision
         extra = self.consistent_gains == 3 and self.pending_wins == 1
         if (outcome == "reject" and self.sustained_search and (not self.comparison_retry or extra)
                 and not self.paired_deltas and self.last_comparison.get("inconclusive")):
@@ -2304,7 +2544,7 @@ class HypertuneController:
         # One independent low-anchor comparison before a long soak. A weak
         # lower tail, a reject, or a failed protection check is never noise.
         if (outcome == "reject" and kind == "max_frequency"
-                and self.policy.maximum_soak_enabled and not self.sustained_search
+                and self.policy.maximum_soak_enabled and not self.staged_search
                 and not self.chip_caution and not self.last_rejection_unsafe
                 and not self.pending_wins and self.champion not in self._soak_rechecked
                 and self.champion.frequency_mhz <= self.min_frequency + self.policy.min_frequency_step_mhz
@@ -2546,7 +2786,9 @@ class HypertuneController:
                 or candidate.p10_hashrate_ghs < self._profile(self.maximum_champion).p10_hashrate_ghs
             ):
                 return result("reject", "fixed-voltage probe did not improve the previous qualified maximum")
-            if delta > noise and p10_delta >= -noise and not self.paired_deltas:
+            mean_gain = candidate.mean_hashrate_ghs - (before.mean_hashrate_ghs + after.mean_hashrate_ghs) / 2
+            if (delta > noise and p10_delta >= -noise and not self.paired_deltas
+                    and (not self.gamma602_search or kind != "max_frequency" or mean_gain > 0)):
                 return result(
                     "win",
                     f"challenger improved robust hashrate by {delta:.1f} GH/s "
@@ -2557,7 +2799,7 @@ class HypertuneController:
             # Never discount observed scatter, drift, or an impaired lower tail.
             step = candidate.point.frequency_mhz - before.point.frequency_mhz
             floor = reference_hash * self.policy.noise_floor_pct / 100
-            if (kind in {"max_frequency", "headroom_frequency"} and not self.clock_pairs
+            if (kind in {"max_frequency", "headroom_frequency"} and not self.clock_pairs and not self.gamma602_search
                     and before.point == after.point and 0 < step <= self.policy.min_frequency_step_mhz
                     and candidate.point.voltage_mv == before.point.voltage_mv
                     and delta > 0 and p10_delta >= 0 and noise <= floor
@@ -2611,9 +2853,11 @@ class HypertuneController:
                 "noise requirement; " + (f"lower tail fell {abs(p10_delta):.1f} GH/s"
                                         if p10_delta < -noise else "marginal gain was not reproducible"),
                 failed_metric="lower_tail" if p10_delta < -noise else "median_gain",
-                inconclusive=bool(self.sustained_search and p10_delta >= -noise
-                                  and ((self._staged_trial(kind, candidate.point) and 0 < delta <= noise)
-                                       or (kind == "max_voltage" and -2 * noise <= delta < -noise))),
+                inconclusive=bool(p10_delta >= -noise and (
+                    (self.gamma602_search and kind == "max_frequency" and delta >= -noise and mean_gain >= -noise)
+                    or (self.sustained_search and (
+                        (self._staged_trial(kind, candidate.point) and 0 < delta <= noise)
+                        or (kind == "max_voltage" and -2 * noise <= delta < -noise))))),
             )
 
         maximum_stats = (
@@ -2740,9 +2984,9 @@ class HypertuneController:
                 self.search_direction = direction
                 if self.voltage_bridge_origin:
                     self.frequency_gain_after_bridge = True
-                    if self.sustained_search:
+                    if self.staged_search:
                         self.voltage_bridge_origin = None
-                self._reset_frequency_frontier(keep_step=not self.sustained_search)
+                self._reset_frequency_frontier(keep_step=not self.staged_search)
             elif kind == "max_voltage":
                 if outcome == "bridge":
                     if not self._voltage_climb_active():
@@ -2838,7 +3082,7 @@ class HypertuneController:
         self.last_cooling_pressure = cooling_pressure
 
         champion_stats = self._profile(self.champion)
-        cap_margin = 0.0 if self.sustained_search else champion_stats.noise_abs_ghs(self.policy)
+        cap_margin = 0.0 if self.staged_search else champion_stats.noise_abs_ghs(self.policy)
         if (
             target_hashrate_cap is not None
             and target_hashrate_cap > 0
@@ -2849,7 +3093,16 @@ class HypertuneController:
             )
 
         required_floor = wider = None
-        if self.sustained_search and not self.up_exhausted and self._sweep_ready(reference, timing=True):
+        if self.gamma602_search and not self.up_exhausted:
+            if not self._sweep_ready(reference, timing=True):
+                return self._hold("602 trial needs a complete, healthy window with accepted work")
+            if self._voltage_climb_active() and reference.error_pct > self.max_error_pct * 0.5:
+                return self._defer_602(reference, "602 timing warning returned after voltage preparation")
+            if self.champion.frequency_mhz + 5 > runtime_max:
+                if runtime_max < self.configured_max_frequency:
+                    return self._defer_602(reference, "Temporary recovery ceiling reached")
+                return self._enter_max_confirmation("configured clock ceiling reached")
+        if self.staged_search and not self.up_exhausted and self._sweep_ready(reference, timing=True):
             required_floor = self._next_voltage_floor(reference, runtime_max, target_hashrate_cap)
             # After a plateau, avoid repeating a 5-10 MHz comparison that is
             # smaller than ordinary variation when a verified floor opens a
@@ -2863,17 +3116,21 @@ class HypertuneController:
                     required_floor = plan.voltage_mv
             if required_floor or reference.error_pct > self.max_error_pct * 0.5:
                 if not required_floor and not self._sweep_span(reference, 5, runtime_max, target_hashrate_cap):
+                    if self.gamma602_search:
+                        return self._defer_602(reference, "No headroom for a clock increase")
                     return self._enter_max_confirmation("no room for a clock increase after a voltage trial")
                 self.up_exhausted = self.down_exhausted = True
         if not self.up_exhausted:
             self.search_direction = 1
-            if self.sustained_search:
+            if self.staged_search:
                 if not self._sweep_ready(reference):
                     return self._hold("Waiting for a complete, stable four-domain window with accepted shares")
                 safe_step = self._sweep_span(
                     reference, self.search_step_mhz, runtime_max, target_hashrate_cap,
                 )
                 if not safe_step:
+                    if self.gamma602_search:
+                        return self._defer_602(reference, "No 5 MHz step fits the current limits")
                     return self._enter_max_confirmation(
                         "no further clock step fits the measured current, power, voltage and clock limits"
                     )
@@ -2918,7 +3175,7 @@ class HypertuneController:
             self.up_exhausted = True
             self.search_direction = -1
 
-        if not self.down_exhausted and not self.sustained_search:
+        if not self.down_exhausted and not self.staged_search:
             step = self.policy.min_frequency_step_mhz
             candidate = OperatingPoint(
                 max(self.min_frequency, self.champion.frequency_mhz - step),
@@ -2995,6 +3252,8 @@ class HypertuneController:
             self.last_reason = voltage_reason
             skipped_probe_reason = voltage_reason
 
+        if self.gamma602_search and not self.last_frequency_rejection:
+            return self._defer_602(reference, "No measured clock loss to qualify a maximum")
         if self._voltage_climb_active():
             return self._enter_max_confirmation(
                 f"{self.last_reason}; the voltage climb produced no reproducible "
@@ -3019,7 +3278,7 @@ class HypertuneController:
     def _voltage_climb_ceiling(self) -> int:
         ceiling = self.max_voltage
         budget = int(self.policy.max_voltage_climb_mv or 0)
-        if budget > 0 and (self._voltage_climb_active() or self.sustained_search):
+        if budget > 0 and (self._voltage_climb_active() or self.staged_search):
             origin = self.voltage_bridge_origin if self._voltage_climb_active() else self.champion
             ceiling = min(ceiling, origin.voltage_mv + budget)
         return ceiling
@@ -3054,7 +3313,7 @@ class HypertuneController:
         ):
             return False, "voltage probe prohibited without a VR temperature trend"
         pressure = self._cooling_pressure(reference)
-        if self.sustained_search:
+        if self.staged_search:
             if not self._sweep_ready(reference, timing=True):
                 return False, "voltage probe needs a complete four-domain window with accepted shares"
             if not self._projected_headroom(reference, reference.point.frequency_mhz,
@@ -3067,7 +3326,7 @@ class HypertuneController:
                 return False, "voltage probe prohibited by predicted regulator current"
         max_power_fraction = (
             self.policy.cooling_pressure_max_power_fraction
-            if pressure["active"]
+            if pressure["high_duty"]
             else self.policy.voltage_probe_max_power_fraction
         )
         if (
@@ -3203,6 +3462,8 @@ class HypertuneController:
         )
         profile = self._profile(self.champion)
         floor = profile.robust_hashrate_ghs - profile.noise_abs_ghs(self.policy)
+        if self.gamma602_search and not self.frontier_adoption and not self._sweep_ready(observation):
+            return self._defer_602(observation, "Maximum confirmation needs a clean 602 baseline")
         if not eligible or observation.median_hashrate_ghs < floor:
             self.performance_retry = None
             self.confirm_windows = 0
@@ -3233,7 +3494,7 @@ class HypertuneController:
         self.hashrate_floor_ghs = maximum.robust_hashrate_ghs - max(
             maximum.noise_abs_ghs(self.policy), tolerance
         )
-        if self.sustained_search:
+        if self.staged_search:
             # Noise must not turn into permission to trade away sustained work.
             self.hashrate_floor_ghs = max(self.hashrate_floor_ghs, maximum.robust_hashrate_ghs * 0.995)
         self.store.promote(
@@ -3427,7 +3688,7 @@ class HypertuneController:
                         "testing lower voltage under the qualified hashrate floor",
                     )
             self.efficiency_voltage_exhausted = True
-        if not self.efficiency_frequency_exhausted and not self.sustained_search:
+        if not self.efficiency_frequency_exhausted and not self.staged_search:
             lower_frequency = max(
                 self.min_frequency,
                 self.champion.frequency_mhz
@@ -3493,7 +3754,7 @@ class HypertuneController:
         )
 
     def _staged_trial(self, kind, point):
-        return (self.sustained_search and kind in {"max_frequency", "headroom_frequency"}
+        return (self.staged_search and kind in {"max_frequency", "headroom_frequency"}
                 and self.policy.min_frequency_step_mhz == 5
                 and point.voltage_mv == self.champion.voltage_mv
                 and point.frequency_mhz > self.champion.frequency_mhz)

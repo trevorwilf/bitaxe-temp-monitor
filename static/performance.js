@@ -293,8 +293,16 @@
         if (state.last_comparison?.failed_metric) row(control, 'Comparison missed',
             clean(state.last_comparison.failed_metric) + ' · lower tail ' +
             number(state.last_comparison.p10_delta_ghs, 1, ' GH/s'));
+        if (state.cooling_pressure?.manual_full_fan) {
+            row(control, 'Cooling', 'Verified manual 100% fan');
+        }
         const search = state.sustained_search;
-        if (search?.enabled) {
+        const gamma602 = state.gamma602_search;
+        if (gamma602?.enabled) {
+            row(control, '602 clock comparison', '5 MHz steps · ' + number(gamma602.trial_watts, 2, ' W trial limit'));
+            if (gamma602.retry) add(control, 'p', 'Repeating an inconclusive trial with fresh measurements.');
+        }
+        if (search && (search.enabled || gamma602?.enabled)) {
             if (search.historical_target && !search.chip_caution) {
                 row(control, 'Previously confirmed on this miner', point(search.historical_target));
             }
@@ -312,7 +320,8 @@
                 row(control, 'Shorter comparison', point(search.shorter_target));
             }
             if (search.clock_pairs > 0) {
-                row(control, 'Paired measurements for one gain', search.clock_pairs + ' / 3');
+                row(control, 'Paired measurements for one gain',
+                    search.clock_pairs + ' / ' + (search.clock_pairs_required || 3));
             }
             if (search.next_experiment) {
                 row(control, 'Next eligible test', clean(search.next_experiment));
@@ -335,11 +344,16 @@
                     }
                 }
             } else if (state.phase === 'hold' && state.role === 'champion') {
-                row(control, 'Stable windows for recheck', search.recheck_windows + ' / ' + search.required_windows);
+                row(control, 'Eligible windows for recheck', search.recheck_windows + ' / ' + search.required_windows);
+                if (gamma602?.warning_windows) {
+                    row(control, 'Windows with elevated errors', gamma602.warning_windows);
+                } else if (gamma602?.recheck_span_mhz != null) {
+                    row(control, 'Next comparison up to', number(gamma602.recheck_span_mhz, 0, ' MHz'));
+                }
                 if (search.hold_replacement_pending) {
                     add(control, 'p', 'One stale share skipped. Waiting for a clean replacement window.');
                 }
-            } else {
+            } else if (search.enabled) {
                 row(control, 'Sustained search', 'Enabled');
             }
         }

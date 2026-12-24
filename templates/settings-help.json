@@ -471,7 +471,7 @@
         "key": "hypertune_cooling_pressure_enabled",
         "title": "Use Adaptive Cooling-Pressure Steps",
         "tip": "Switches to smaller, more closely checked trials when fan demand is high.",
-        "detail": "High demand means the cooling system may have less capacity left. This mode requires usable fan telemetry and can restrict trials below either temperature trip."
+        "detail": "On all supported miners, verified manual 100% operation with healthy RPM and temperature headroom keeps normal confirmation counts. High-duty step limits, temperature reserves and power limits still apply. Automatic or uncertain high fan demand keeps the extra checks."
       },
       {
         "key": "hypertune_cooling_pressure_fan_pct",

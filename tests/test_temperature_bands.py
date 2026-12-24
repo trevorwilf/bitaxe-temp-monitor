@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from dataclasses import replace
 
 import autotune
 from capabilities import OutputCurrentPolicy
@@ -12,6 +13,50 @@ from tests.test_timing_margin import controller as timing_controller
 
 
 class TemperatureBandTests(unittest.TestCase):
+    def test_verified_manual_fan_rule_is_shared_across_hardware_and_timing(self):
+        for c in (controller(confirmations=2), tuner(fan_telemetry_enabled=True), timing_controller()):
+            o = sample(1000, fan_auto=False, fan_speed_pct=100, fan_rpm=9100,
+                       manual_full_fan_min_rpm=9000, peak_asic_temp_c=46, peak_vr_temp_c=52)
+            timing = hasattr(c.policy, "confirmation_windows")
+            key = "confirmation_windows" if timing else "challenger_confirmations"
+            p = c._cooling_pressure(o)
+            self.assertTrue(p["manual_full_fan"])
+            self.assertTrue(p["high_duty"])
+            self.assertFalse(p["active"])
+            self.assertEqual(p[key], getattr(c.policy, key))
+            for field, value in (("fan_auto", True), ("fan_auto", None), ("fan_rpm", 0),
+                                 ("manual_full_fan_min_rpm", 499), ("manual_full_fan_min_rpm", None),
+                                 ("peak_asic_temp_c", 65), ("peak_vr_temp_c", 89)):
+                original = getattr(o, field)
+                setattr(o, field, value)
+                pressure = c._cooling_pressure(o)
+                self.assertTrue(pressure["active"], field)
+                self.assertFalse(pressure["manual_full_fan"])
+                self.assertGreater(pressure[key], p[key])
+                setattr(o, field, original)
+            c.policy = replace(c.policy, fan_telemetry_enabled=False)
+            self.assertFalse(c._cooling_pressure(o)["manual_full_fan"])
+
+    def test_only_uninterrupted_manual_samples_can_verify_full_speed(self):
+        rows = [dict(ts=5 * i, fan_auto=False, fan_speed=100, fan_rpm=9000 + i) for i in range(36)]
+        self.assertEqual(autotune._manual_full_fan_min_rpm(rows), 9000)
+        for field, value in (("ts", 300), ("fan_speed", 99), ("fan_rpm", 0),
+                             ("fan_auto", True), ("fan_auto", None), ("fan_rpm", None)):
+            mixed = rows.copy()
+            mixed[12] = {**rows[12], field: value}
+            self.assertIsNone(autotune._manual_full_fan_min_rpm(mixed))
+
+    def test_601_manual_full_fan_allows_staging_with_current_guard_intact(self):
+        c = tuner(fan_telemetry_enabled=True)
+        kwargs = dict(fan_auto=False, fan_speed_pct=100, fan_rpm=9100, manual_full_fan_min_rpm=9000,
+                      peak_asic_temp_c=46, peak_vr_temp_c=52)
+        first = c.observe(sample(1000, **kwargs), can_optimize=True)
+        self.assertEqual(first.point.frequency_mhz, 1005)
+        self.assertEqual(c.sweep.target.frequency_mhz, 1025)
+        veto = c.observe(sample(1005, output_current_max_a=26, **kwargs), can_optimize=True)
+        self.assertEqual(veto.point, c.champion)
+        self.assertIsNone(c.sweep)
+
     def setUp(self):
         self.c = tuner()
         self.c.max_temperature, self.c.max_vr_temperature = 65, 89

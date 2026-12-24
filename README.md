@@ -34,7 +34,7 @@ cooperating state machines. Recovery always has authority over optimization.
 | **Maximum first, efficiency second** | Finds and qualifies the local throughput maximum, hardens it, then lowers voltage/frequency only within a statistical non-inferiority floor. |
 | **Domain-aware timing-margin diagnosis** | Treats high ASIC errors, weak/collapsed domains, and poor expected yield as possible low-VCORE indicators when thermal and electrical headroom support a bounded voltage test. |
 | **Settling-aware A-B-A-B VCORE trials** | Separates post-voltage thermal settling from steady-state regression, preserves immediate hard-safety gates, returns to the original VCORE to reproduce the symptom, and restores the candidate before learning a voltage floor. |
-| **Adaptive cooling-pressure policy** | High fan duty causes smaller 5 MHz/5 mV steps, stronger guardbands, and more confirmation; fan percentage alone does not permanently block exploration. |
+| **Adaptive cooling-pressure policy** | High fan duty keeps smaller steps and stronger guardbands. A verified manual 100% fan with thermal headroom keeps normal confirmation counts across supported miners. |
 | **Reachable-frontier handoff** | Stops endless below-floor bridge loops by allowing a healthy point below the desired range to qualify as today's reachable maximum after repeated fresh failures immediately above it. |
 | **Fault-aware crash recovery** | Handles regulator-off signatures, confirmed zero hash, fan faults, input undervoltage, firmware faults, API loss, and unexpected uptime resets with bounded restart budgets and verified recovery soaks. |
 | **Router-outage discrimination** | A daily router/API interruption is not called a Bitaxe crash unless reconnect telemetry proves that miner uptime actually reset. |
@@ -967,6 +967,53 @@ divider result and still checks that a requested change moved in the right
 direction. Neither the PLL field nor an HTTP acknowledgement proves productive
 hashing. Qualifying windows check delivered work and individual domains.
 
+#### Manual full-speed cooling on all supported miners
+
+The frequency and timing controllers check every poll for a manual 100%
+command and healthy RPM. They require an uninterrupted window and temperature
+peaks inside the high-duty guardbands. Verified manual cooling keeps the
+ordinary confirmation count and allows staged comparisons on eligible boards.
+An automatic fan, mixed readings or missing proof at high duty retain the
+extra confirmation requirement. The high-duty power, temperature, tachometer
+and individual step limits still apply. This policy never changes a fan setting.
+
+#### Gamma 602 clock search
+
+Active mode selects this search automatically for a registered single-chip
+BM1370 board 602 with AxeOS 2.x and a 5 MHz fine step. Use 180-second windows
+with five-second samples. The controller compares the original baseline with
+a target up to 25 MHz higher, then returns to the baseline. Every upward write
+is a separate 5 MHz step at fixed voltage. Each step requires fresh readback,
+continuous accepted work, no rejects, balanced domains and thermal and
+electrical headroom. A voltage trial runs separately and is limited to 5 mV.
+
+The 602 uses measured board watts and input voltage. It never assumes 601
+regulator current units. The lower of the two configured trial fractions
+limits peak and projected power. A 28 W budget at 95% gives a 26.6 W trial
+ceiling. The projection reserves another 0.5 W and positive power drift.
+
+At least two wins and a verified final climb are required for promotion.
+If a 5 or 10 MHz gain is smaller than the measured noise, five consecutive
+baseline–trial–baseline comparisons can earn one win. Each must improve
+both mean and median hashrate by at least half the expected gain and preserve
+the lower tail. The combined score must clear the noise and variation checks.
+Rejected work, gaps or a change of target discard partial evidence.
+
+An inconclusive result gets one fresh retry. Repeated uncertainty or an
+interrupted step returns the miner to its tested baseline. If the return
+window supports only a shorter distance, the tuner remembers that distance
+and starts a fresh comparison after the hold. A clean intermediate clock
+is only a possible future target. Earlier 602 maximum qualifications retain
+their history and are re-evaluated under the new rules before a long hold.
+
+Successive deferrals require 6, 12 or 24 eligible windows, subject to the
+configured minimum. Clock trials require errors at or below half the error
+limit. If at least half the windows and the latest reading exceed that
+threshold while remaining within the limit, the tuner can test voltage
+alone at the same clock. The test requires voltage and power headroom.
+The tuner returns to baseline if the warning persists. Higher errors
+remain subject to the existing recovery controls.
+
 #### Optional sustained search for the Gamma 601
 
 Set `hypertune_sustained_search_enabled` to `true` in this miner's policy
@@ -974,6 +1021,10 @@ overrides and restart the worker. Use Active mode, verified regulator current,
 a 5 MHz fine step, voltage steps of at most 5 mV, and 180-second qualification
 windows with five-second samples. The search method and its step sizes are
 bound to a session. A policy change requires fresh qualification.
+
+If a return window no longer supports the original clock target but a
+shorter comparison still fits, the 601 can retest that distance after
+a fresh baseline. The shorter trial starts with zero wins.
 
 On every supported miner the startup ramp, frequency comparisons, recheck
 countdown and voltage qualification use the same temperature bands. This

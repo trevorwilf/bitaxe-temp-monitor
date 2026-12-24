@@ -2260,6 +2260,39 @@ def _capture_regulator_fault_evidence(bitaxe_ip):
     return evidence
 
 
+def _gamma602_trial_denial(info, core_voltage, frequency, limits):
+    """Additional checks for Active 602 trials after the shared device checks."""
+    live_frequency = _coerce_float(info.get("frequency"))
+    live_voltage = _coerce_float(info.get("coreVoltage"))
+    if not live_frequency or not live_voltage:
+        return "602 requested settings missing"
+    if frequency <= live_frequency and core_voltage <= live_voltage:
+        return None
+    # No verified regulator current units on the 602. Validate the actual
+    # load and the single proposed step again from the pre-PATCH sample.
+    if (frequency - live_frequency > 5 or core_voltage - live_voltage > 5
+            or (frequency != live_frequency and core_voltage != live_voltage)):
+        return "602 exploration requires a single 5 MHz or 5 mV step"
+    if pool_disconnected(info) or not _setting_matches(info, live_frequency, live_voltage, measured=True):
+        return "602 pool or measured setting is no longer valid"
+    minimum_rpm = limits.get("minimum_fan_rpm")
+    if minimum_rpm is not None and (_coerce_float(info.get("fanrpm")) or 0) < minimum_rpm:
+        return "602 fan tachometer is below the configured minimum"
+    error = _coerce_float(_get_first(info, ("errorPercentage", "error_percentage")))
+    if error is None or not 0 <= error <= limits["error_limit"]:
+        return "602 live hardware error rate is unavailable or above the limit"
+    watts = _coerce_float(info.get("power"))
+    peak = _coerce_float(limits.get("window_peak_w"))
+    slope = _coerce_float(limits.get("power_slope"))
+    if not watts or watts <= 0 or not peak or peak <= 0 or slope is None:
+        return "602 power evidence is incomplete"
+    projected = projected_power_w(max(watts, peak), live_frequency, live_voltage,
+                                  frequency, core_voltage, slope)
+    if projected is None or projected >= limits["power_budget_w"]:
+        return "projected 602 board power lacks headroom below the trial budget"
+    return None
+
+
 def apply_system_settings(bitaxe_ip, core_voltage, frequency, *,
                           output_current_policy=None, expected_mac=None,
                           expected_context_fingerprint=None, safety_limits=None,
@@ -2292,6 +2325,8 @@ def apply_system_settings(bitaxe_ip, core_voltage, frequency, *,
         ):
             return False, f"{bitaxe_ip} -> Refusing to raise either setting during rollback"
         denied = _upward_write_denial(live_info, core_voltage, frequency, output_current_policy, safety_limits)
+        if not denied and (safety_limits or {}).get("gamma602_trial"):
+            denied = _gamma602_trial_denial(live_info, core_voltage, frequency, safety_limits)
         if denied:
             return False, f"{bitaxe_ip} -> Error setting system settings: {denied}"
         if stop_event is not None and stop_event.is_set():
@@ -3025,6 +3060,46 @@ def _window_share_counters(samples):
     return last.stale - samples[0]["share_counts"].stale, last
 
 
+def _gamma602_window(samples, observation, policy):
+    """Require uninterrupted measured evidence without assuming stale reason support."""
+    last = last_ts = None
+    for s in samples:
+        ts = _coerce_float(s.get("ts"))
+        totals = (s.get("shares_accepted"), s.get("shares_rejected"))
+        if (ts is None or (last_ts is not None and not 0 < ts - last_ts <= MAX_POLL_GAP)
+                or any(type(n) is not int or n < 0 for n in totals)
+                or (last and (totals[0] < last[0] or totals[1] < last[1]))
+                or any((_coerce_float(s.get(k)) or 0) <= 0 for k in (
+                    "input_voltage_mv", "power", "asic_temp", "vr_temp", "expected_hashrate",
+                    "frequency", "core_voltage"))
+                or abs(s["frequency"] - observation.point.frequency_mhz) > 5
+                or abs(s["core_voltage"] - observation.point.voltage_mv) > 30):
+            return
+        if policy.fan_telemetry_enabled:
+            speed = _coerce_float(s.get("fan_speed"))
+            rpm = _coerce_float(s.get("fan_rpm"))
+            if (speed is None or not 0 <= speed <= 100 or rpm is None
+                    or rpm <= 0 or rpm < policy.cooling_pressure_min_fan_rpm):
+                return
+        last, last_ts = totals, ts
+    observation.work_totals = last
+
+
+def _manual_full_fan_min_rpm(samples):
+    """A majority vote or an average cannot prove continuous manual cooling."""
+    previous = lowest = None
+    for s in samples:
+        timestamp = _coerce_float(s.get("ts"))
+        rpm = _coerce_float(s.get("fan_rpm"))
+        if (s.get("fan_auto") is not False or s.get("fan_speed") != 100
+                or rpm is None or rpm <= 0 or timestamp is None
+                or (previous is not None and not 0 < timestamp - previous <= MAX_POLL_GAP)):
+            return None
+        previous = timestamp
+        lowest = rpm if lowest is None else min(lowest, rpm)
+    return lowest if len(samples) >= 2 else None
+
+
 def _summarize_observation(samples):
     """
     Summarize an observation window of samples.
@@ -3326,6 +3401,7 @@ def _summarize_observation(samples):
         "avg_fan_speed": avg_fan_speed,
         "avg_fan_rpm": avg_fan_rpm,
         "fan_auto": fan_auto,
+        "manual_full_fan_min_rpm": _manual_full_fan_min_rpm(samples),
         "avg_domains": avg_domains,
         "p10_domains": p10_domains,
         "domain_near_zero_ratios": domain_near_zero_ratios,
@@ -3370,16 +3446,17 @@ def _summarize_observation(samples):
     }
 
 
-def _optimizer_criteria(settings):
+def _optimizer_criteria(settings, *, gamma602=False):
     """Keep fault and soak history separate from the power limits used to win."""
     fractions = power_fractions(settings)
+    version = OPTIMIZER_CRITERIA_VERSION + ("/602-staged-v1" if gamma602 else "")
     if fractions == power_fractions({}):
-        return OPTIMIZER_CRITERIA_VERSION
-    return (f"{OPTIMIZER_CRITERIA_VERSION}/power="
+        return version
+    return (f"{version}/power="
             f"{fractions[PROBE_FRACTION]},{fractions[PRESSURE_FRACTION]}")
 
 
-def _hardened_maximum_resumable(qualification, settings=None) -> bool:
+def _hardened_maximum_resumable(qualification, settings=None, *, gamma602=False) -> bool:
     """True when a durable maximum was qualified under the current criteria.
 
     A maximum stamped by an older optimizer (different win test or voltage
@@ -3390,7 +3467,7 @@ def _hardened_maximum_resumable(qualification, settings=None) -> bool:
         return False
     return (
         str(qualification.get("criteria_version") or "")
-        == _optimizer_criteria(settings or {})
+        == _optimizer_criteria(settings or {}, gamma602=gamma602)
     )
 
 
@@ -3452,6 +3529,7 @@ def _build_tuning_observation(stats, requested_frequency, requested_voltage):
         fan_speed_pct=_coerce_float(stats.get("avg_fan_speed")),
         fan_rpm=_coerce_float(stats.get("avg_fan_rpm")),
         fan_auto=stats.get("fan_auto"),
+        manual_full_fan_min_rpm=stats.get("manual_full_fan_min_rpm"),
         domain_spread_ratio=_coerce_float(stats.get("domain_spread_ratio")),
         domain_hashrates_ghs=(
             tuple(
@@ -4853,7 +4931,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         request_started = time.monotonic()
         exploring = hypertune_mode == "active" and source in {
             "active", "safety_recovery_or_legacy", "timing_margin", "hardened_recovery_restore"}
-        asic_reserve, vr_reserve = temperature_guardbands(optimizer.policy) if exploring else (0, 0)
+        trial_602 = optimizer.gamma602_search and source == "active"
+        asic_reserve, vr_reserve = temperature_guardbands(
+            optimizer.policy, pressure=trial_602 and optimizer.policy.fan_telemetry_enabled
+        ) if exploring else (0, 0)
         write_evidence = {}
         history.invalidate()
         track_crash = source == "crash_recovery" and current_policy and hypertune_mode in {"active", "commission"}
@@ -4875,7 +4956,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             expected_mac=normalized_mac,
             expected_context_fingerprint=capability_assessment.context.get("fingerprint"),
             expected_before=(OperatingPoint(int(current_frequency), int(current_voltage))
-                             if source in {"hardened_recovery_restore", "maintenance_park"} else None),
+                             if trial_602 or source in {"hardened_recovery_restore", "maintenance_park"} else None),
             reduction_only=(
                 source in {"timing_episode_deadline", "instantaneous_safety", "crash_recovery", "maintenance_park"}
                 or (source == "timing_margin" and frequency < current_frequency and core_voltage <= current_voltage)
@@ -4886,7 +4967,12 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                            "current_forecast": optimizer.current_forecast,
                            "window_peak_a": window_peak_a if exploring else None,
                            "current_slope": window_slope_a if exploring else None,
-                           "power_budget_w": max_watts if optimizer.sustained_search else None,
+                           "gamma602_trial": trial_602,
+                           "error_limit": optimizer.max_error_pct,
+                           "minimum_fan_rpm": (max(1, optimizer.policy.cooling_pressure_min_fan_rpm)
+                                               if trial_602 and optimizer.policy.fan_telemetry_enabled else None),
+                           "power_budget_w": (optimizer.gamma602_trial_watts if trial_602
+                                              else max_watts if optimizer.sustained_search else None),
                            "extended_budget": max_watts > GAMMA_REFERENCE_W,
                            "staged_step": exploring and optimizer.sustained_search and current_frequency >= min_freq,
                            "window_peak_w": window_peak_w if exploring else None,
@@ -5300,7 +5386,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     observation_window_kind = "qualification"
     binding_cooling_profile = config.get("hypertune_cooling_profile", "default")
     search_policy = {"hypertune_sustained_search_enabled": optimizer.policy.sustained_search_enabled}
-    if optimizer.policy.sustained_search_enabled:
+    if optimizer.policy.sustained_search_enabled or optimizer.gamma602_search:
         search_policy["frequency_step"] = optimizer.policy.min_frequency_step_mhz
         search_policy["hypertune_voltage_step_mv"] = optimizer.policy.voltage_step_mv
     search_change_logged = False
@@ -5417,9 +5503,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
 
     def _interrupt_comparison(reason, *, failed_command=False):
         """Break the whole comparison, including earlier wins, across a gap."""
-        if controller is optimizer and optimizer.sustained_search:
+        if controller is optimizer and optimizer.staged_search:
             optimizer.interrupt_hold_wait()
-        if (hypertune_mode != "active" or controller is not optimizer or not optimizer.sustained_search
+        if (hypertune_mode != "active" or controller is not optimizer or not optimizer.staged_search
                 or (optimizer.role == TrialRole.CHAMPION and not optimizer.pending_candidate
                     and not optimizer.voltage_bridge_origin and not failed_command)):
             return False
@@ -6829,8 +6915,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 if isinstance(fan_auto_raw, bool):
                     fan_auto_read = fan_auto_raw
                 else:
-                    fan_auto_number = _coerce_int(fan_auto_raw)
-                    if fan_auto_number is not None:
+                    fan_auto_number = _coerce_float(fan_auto_raw)
+                    if fan_auto_number in (0, 1):
                         fan_auto_read = bool(fan_auto_number)
             fan_stall_warning = (
                 config.get("fan_telemetry_enabled", True)
@@ -6851,7 +6937,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     now, current=None if pool_offline and current_assessment and not current_assessment.valid
                     else current_assessment, temp=temp, vr_temp=vr_temp,
                     max_temp=max_temp, max_vr_temp=max_vr_temp,
-                    power=power_value, power_budget=max_watts if optimizer.sustained_search else None,
+                    power=power_value, power_budget=max_watts if optimizer.staged_search else None,
                 )
                 heating = cooling_monitor.sample(
                     now, (reported_frequency, reported_voltage), temp, vr_temp_value, power_value,
@@ -7348,6 +7434,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             tuning_observation = _build_tuning_observation(
                 stats, current_frequency, current_voltage
             )
+            if optimizer.gamma602_search and controller is optimizer and hypertune_mode == "active":
+                _gamma602_window(samples_list, tuning_observation, optimizer.policy)
             if optimizer.sustained_search and not tuning_observation.asic_telemetry_complete:
                 tuning_observation.valid = False
             tuning_observation.mining_paused = _active_telemetry_flag(
@@ -7357,7 +7445,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 _active_telemetry_flag(info.get(key))
                 for key in ("power_fault", "powerFault", "hardware_fault", "hardwareFault", "asicFault", "overheat_mode")
             )
-            cooling_pressure_active = high_fan_duty(optimizer.policy, avg_fan_speed)
+            cooling = optimizer._cooling_pressure(tuning_observation)
+            cooling_pressure_active = cooling["active"]
+            high_duty = cooling["high_duty"]
             pressure_frequency_step = max(
                 1,
                 _coerce_int(
@@ -7380,12 +7470,12 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             )
             adaptive_frequency_step = (
                 min(frequency_step, pressure_frequency_step)
-                if cooling_pressure_active
+                if high_duty
                 else frequency_step
             )
             adaptive_voltage_step = (
                 min(voltage_step, pressure_voltage_step)
-                if cooling_pressure_active
+                if high_duty
                 else voltage_step
             )
             fractions = power_fractions(config)
@@ -7393,7 +7483,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             timing_power_fraction = fractions[PROBE_FRACTION]
             voltage_power_fraction = (
                 pressure_power_fraction
-                if cooling_pressure_active
+                if high_duty
                 else timing_power_fraction
             )
             window_id = (
@@ -7410,7 +7500,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             preflight = optimizer.preflight(tuning_observation)
             # Legacy and bridge moves must use the same peak, forecast and
             # fan checks as comparisons, even at 100% manual duty.
-            cooling_pressure_direct_headroom = not cooling_pressure_active or not {
+            cooling_pressure_direct_headroom = not high_duty or not {
                 "asic_temperature_guardband", "vr_temperature_guardband",
                 "asic_temperature_trend", "vr_temperature_trend",
                 "power_guardband", "fan_physical_health",
@@ -7786,7 +7876,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 and hardening_observation.get("eligible")
                 and hardened_accreditation.get("optimizer_current")
                 and _hardened_maximum_resumable(
-                    hardened_qualifications.get("maximum"), config
+                    hardened_qualifications.get("maximum"), config, gamma602=optimizer.gamma602_search
                 )
             ):
                 resumed = optimizer.resume_hardened_maximum(
@@ -8386,7 +8476,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         outdoor=_coerce_float(current_environment.get("temperature_c")) if current_environment.get("valid") else None,
                         cap=effective_max_frequency, max_mv=max_volt, now=now, minimum=(min_freq, min_volt))
                 route_step = adaptive_frequency_step
-                if current_policy and not cooling_pressure_active and current_frequency < min_freq and route_ready:
+                if current_policy and not high_duty and current_frequency < min_freq and route_ready:
                     route_step = measured_step(tuning_observation, fine=adaptive_frequency_step,
                         coarse=min(optimizer.policy.coarse_frequency_step_mhz,
                                    _coerce_int(config.get("hypertune_bridge_frequency_step_mhz")) or frequency_step),
@@ -8521,7 +8611,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 settled_tick = False
                 if (hypertune_mode == "active" and current_frequency < min_freq
                         and can_optimize_now and not error_recovery_mode and not tier_list
-                        and not cooling_pressure_active and current_voltage >= min_volt
+                        and not high_duty and current_voltage >= min_volt
                         and effective_max_frequency >= max_freq
                         and timing_margin.bridge_clear(tuning_observation.point, bridge_limit, now)
                         and timing_margin.active_trial is None and timing_margin.derating is None):
@@ -9261,7 +9351,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                     max(safety_min_voltage, candidate_voltage),
                                 )
                                 if (
-                                    cooling_pressure_active
+                                    high_duty
                                     and candidate_voltage
                                     > current_voltage + adaptive_voltage_step
                                 ):
@@ -9742,7 +9832,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                             if run_logger is not None
                             else ""
                         ),
-                        criteria_version=_optimizer_criteria(config),
+                        criteria_version=_optimizer_criteria(config, gamma602=optimizer.gamma602_search),
                         now=now,
                     )
             decision_details = (
