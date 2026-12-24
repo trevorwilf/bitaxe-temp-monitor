@@ -2138,6 +2138,14 @@ def _setting_reference(info):
             ("frequency", "coreVoltage", "actualFrequency", "coreVoltageActual")}
 
 
+def _measured_motion(prior, measured_before, target, reading, minimum):
+    """Require a directional response on each requested change."""
+    if prior is None or measured_before is None or prior <= 0 or measured_before <= 0:
+        return False
+    movement = (reading - measured_before) * (1 if target > prior else -1)
+    return target == prior or movement >= max(minimum, abs(target - prior) * 0.35)
+
+
 def _setting_matches(info, frequency, voltage, *, measured=False, previous=None):
     """Check requested registers and optionally corroborate them with sensors."""
     if not isinstance(info, dict):
@@ -2160,12 +2168,65 @@ def _setting_matches(info, frequency, voltage, *, measured=False, previous=None)
             ):
                 prior = _coerce_float(previous.get(key))
                 measured_before = _coerce_float(previous.get(sensor))
-                if prior is None or measured_before is None or prior <= 0 or measured_before <= 0:
-                    return False
-                movement = (reading - measured_before) * (1 if target > prior else -1)
-                if target != prior and movement < max(minimum, abs(target - prior) * 0.35):
+                if not _measured_motion(prior, measured_before, target, reading, minimum):
                     return False
     return True
+
+
+class _BootRollbackProof:
+    """Requalify the exact safe pair after a Gamma startup-clock observation.
+
+    ESP-Miner v2.15.4 initializes actualFrequency to 50 MHz even when
+    frequency still holds the pre-boot request. A downshift from that
+    transient reading cannot demonstrate reversal of the old request.
+    Keep ordinary movement checks for all other references and axes.
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.start = self.last = None
+
+    def observe(self, info, reference, target, *, safe_pair, policy, current_policy,
+                expected_ghs, limits, now, poll_seconds):
+        """Return None for an inapplicable/failed check, False while gathering proof."""
+        f, v = target.frequency_mhz, target.voltage_mv
+        ref = reference or {}
+        prior_f = _coerce_float(ref.get("frequency"))
+        prior_v = _coerce_float(ref.get("coreVoltage"))
+        measured_v = _coerce_float(ref.get("coreVoltageActual"))
+        actual_v = _coerce_float(info.get("coreVoltageActual"))
+        if (not current_policy or not policy.enabled or not supports_extended_limits(info)
+                or (f, v) != safe_pair or ref.get("actualFrequency") != 50
+                or not prior_f or not 50 < f < prior_f
+                or not prior_v or prior_v < v
+                or not _setting_matches(info, f, v, measured=True)
+                or not _measured_motion(prior_v, measured_v, v, actual_v, 1.0)
+                or _upward_write_denial(info, v, f, current_policy, limits, verify_load=True)
+                or not evaluate_recovery_health(info, expected_ghs, f, v, policy, current_policy)[0]):
+            self.reset()
+            return None
+        uptime, accepted, rejected = (info.get(k) for k in
+                                      ("uptimeSeconds", "sharesAccepted", "sharesRejected"))
+        if (not all(type(n) is int and n >= 0 for n in (uptime, accepted, rejected))
+                or not uptime or (_coerce_float(info.get("power")) or 0) <= 0):
+            self.reset()
+            return None
+        key = (f, v, prior_f, prior_v, measured_v)
+        if self.last is not None:
+            last_at, last_up, last_accepted, last_rejected, old_key = self.last
+            if (key != old_key or not 0 < now - last_at <= 1.75 * poll_seconds
+                    or not 0 < uptime - last_up <= 2 * poll_seconds
+                    or abs((uptime - last_up) - (now - last_at)) > 2
+                    or accepted < last_accepted or rejected != last_rejected):
+                self.reset()
+        self.last = (now, uptime, accepted, rejected, key)
+        if self.start is None:
+            self.start = (now, uptime, accepted)
+        since, first_up, first_accepted = self.start
+        return (min(now - since, uptime - first_up) >= max(120, policy.verify_seconds)
+                and accepted > first_accepted)
 
 
 def _confirmed_clock(optimizer, info):
@@ -4859,6 +4920,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     window_status = {}
     last_adjustment = ""
     rollback_retry = RollbackRetry()
+    boot_rollback = _BootRollbackProof()
     pending_setting_verification = None
     last_setting_info = _setting_reference(startup_system_info)
     setting_verify_timeout = max(
@@ -5746,6 +5808,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                               or now < recovery_tracker.cooldown_until or auto_recommission_pending
                               or error_recovery_mode)
             if not isinstance(info, dict):
+                boot_rollback.reset()
                 history.record(now, None, None, recovery=recovering, restarting=restart_started_at is not None)
                 routes.poll(now, None)
                 clean_climb.cancel("Connection lost")
@@ -5999,6 +6062,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             planned_reboot = intent is not None
             unexpected_reboot = reconnect_status.rebooted and not planned_reboot
             if reconnect_status.rebooted:
+                boot_rollback.reset()
                 clean_climb.cancel("A new miner boot replaced the previous recovery")
                 history.invalidate()
                 if unexpected_reboot:
@@ -7024,6 +7088,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                               or temp_sensor_fault or vr_sensor_fault or power_sensor_fault
                               or power_consumption >= hard_max_watts or input_undervoltage)
                 if urgent:
+                    boot_rollback.reset()
                     # A fast thermal event can outrun multiple small clock
                     # steps. Request the recovery load now, without raising
                     # either axis or waiting for another window.
@@ -7183,9 +7248,32 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                            and current_voltage <= rollback.voltage_mv)
                 if not reached and valid_point and not timing_margin.rollback_reference:
                     timing_margin.require_reduction(rollback, reference=last_setting_info)
-                if reached and _setting_matches(info, current_frequency, current_voltage, measured=True,
-                                                previous=timing_margin.rollback_reference):
+                verified = reached and _setting_matches(
+                    info, current_frequency, current_voltage, measured=True,
+                    previous=timing_margin.rollback_reference)
+                boot_verified = None
+                if (not verified and reached and not recovery_tracker.hold and not emergency.attempts
+                        and (current_frequency, current_voltage) == (recovery_frequency, recovery_voltage)):
+                    boot_verified = boot_rollback.observe(
+                        info, timing_margin.rollback_reference, rollback,
+                        safe_pair=recovery_tracker.effective_safe_point(), policy=recovery_tracker.policy,
+                        current_policy=current_policy, expected_ghs=recovery_expected_hashrate,
+                        limits={"max_temp": max_temp, "max_vr_temp": max_vr_temp,
+                                "hard_max_watts": min(max_watts, hard_max_watts),
+                                "min_input_voltage_mv": recovery_tracker.policy.min_input_voltage_mv},
+                        now=time.monotonic(), poll_seconds=SAMPLE_INTERVAL)
+                else:
+                    boot_rollback.reset()
+                if verified or boot_verified:
                     point = OperatingPoint(current_frequency, current_voltage)
+                    if boot_verified:
+                        since, _, first_accepted = boot_rollback.start
+                        _event("boot_rollback_requalified", {
+                            **point.as_dict(), "measured": _setting_reference(info),
+                            "seconds": round(time.monotonic() - since, 3),
+                            "accepted": info["sharesAccepted"] - first_accepted,
+                        })
+                        boot_rollback.reset()
                     timing_margin.confirm_rollback(point)
                     pending_setting_verification = None
                     optimizer.reset(point, "verified protective rollback", preserve_profiles=False,
@@ -7199,7 +7287,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     _event("protective_rollback_verified", point.as_dict())
                     history.event(now, "rollback_verified", point)
                     log_callback(f"{bitaxe_ip} -> Rollback verified at {current_frequency}MHz/{current_voltage}mV.", "info")
-                elif time.monotonic() >= rollback_retry.next_attempt:
+                elif boot_verified is None and time.monotonic() >= rollback_retry.next_attempt:
                     acknowledged = False
                     detail = "waiting for valid setting and sensor readback"
                     if valid_point and (not reached or not _setting_matches(

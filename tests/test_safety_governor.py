@@ -176,6 +176,80 @@ class LoadTests(unittest.TestCase):
         self.assertEqual(retry.next_attempt, 130)
 
 
+class BootRollbackTests(unittest.TestCase):
+    def setUp(self):
+        self.proof = autotune._BootRollbackProof()
+        self.target = OperatingPoint(525, 1150)
+        self.ref = dict(frequency=1135, coreVoltage=1335, actualFrequency=50, coreVoltageActual=1328)
+        self.info = dict(ASICModel="BM1370", boardVersion="601", version="v2.15.4",
+                         maxPower=40, frequency=525, actualFrequency=525,
+                         coreVoltage=1150, coreVoltageActual=1142, hashRate=1060,
+                         expectedHashrate=1071, temp=28, vrTemp=24, current=10300,
+                         power=16.7, voltage=5300, miningPaused=False, errorPercentage=0.05,
+                         hashrateMonitor={"asics": [{"domains": [260, 265, 270, 265]}]})
+        self.args = dict(safe_pair=(525, 1150), current_policy=OutputCurrentPolicy(),
+                         policy=autotune.RecoveryPolicy(fan_telemetry_enabled=False),
+                         expected_ghs=1071, poll_seconds=5,
+                         limits=dict(max_temp=65, max_vr_temp=89, hard_max_watts=44,
+                                     min_input_voltage_mv=5000))
+
+    def poll(self, seconds, **changes):
+        info = dict(self.info, sharesAccepted=seconds // 5, sharesRejected=0, uptimeSeconds=300 + seconds)
+        info.update(changes)
+        return self.proof.observe(info, self.ref, self.target, now=seconds, **self.args)
+
+    def test_boot_clock_requires_a_full_safe_verification_with_progress(self):
+        self.assertFalse(autotune._setting_matches(self.info, 525, 1150, measured=True, previous=self.ref))
+        for seconds in range(0, 120, 5):
+            self.assertIs(self.poll(seconds), False)
+        self.assertIs(self.poll(120), True)
+        self.assertEqual(self.ref["actualFrequency"], 50)
+        self.assertFalse(autotune._setting_matches(self.info, 525, 1150, measured=True, previous=self.ref))
+
+    def test_never_accept_wrong_clock_on_target_registers_or_wrong_voltage(self):
+        for change in (dict(actualFrequency=1135), dict(actualFrequency=530),
+                       dict(actualFrequency=50), dict(coreVoltageActual=1328),
+                       dict(frequency=1135), dict(coreVoltage=1335), dict(current=None),
+                       dict(ASICModel="other"), dict(boardVersion="602"), dict(version="v2.15.3"),
+                       dict(overheat_mode=True), dict(hardwareFault=True), dict(power=44),
+                       dict(temp=-1), dict(temp=65), dict(vrTemp=89), dict(voltage=4999),
+                       dict(miningPaused=True), dict(hashRate=4), dict(current=29600),
+                       dict(sharesAccepted=None), dict(sharesRejected=None),
+                       dict(hashrateMonitor={"asics": [{"domains": [0, 265, 270, 265]}]})):
+            with self.subTest(change=change):
+                self.assertIsNone(self.poll(0, **change))
+
+    def test_only_the_firmware_boot_reference_at_the_exact_safe_point(self):
+        for key, value in (("actualFrequency", 49), ("actualFrequency", 525),
+                           ("actualFrequency", 1135), ("frequency", 525),
+                           ("coreVoltage", 1145), ("coreVoltageActual", 1142)):
+            with self.subTest(key=key, value=value), patch.dict(self.ref, {key: value}):
+                self.assertIsNone(self.poll(0))
+        self.args["safe_pair"] = (520, 1150)
+        self.assertIsNone(self.poll(0))
+
+    def test_gaps_reset_stale_counter_reject_and_fault_need_a_fresh_run(self):
+        for change in (dict(sharesAccepted=1), dict(sharesRejected=1),
+                       dict(uptimeSeconds=2), dict(uptimeSeconds=415),
+                       dict(actualFrequency=1135), dict(hashRate=0), dict(temp=-1)):
+            with self.subTest(change=change):
+                self.proof.reset()
+                for seconds in range(0, 120, 5):
+                    self.poll(seconds)
+                self.assertFalse(self.poll(120, **change))
+                self.assertFalse(self.poll(125))
+        self.proof.reset()
+        for seconds in range(0, 140, 5):
+            self.assertFalse(self.poll(seconds, sharesAccepted=0))
+        self.assertFalse(self.poll(150))
+
+    def test_respect_a_longer_verification_period(self):
+        self.args["policy"] = autotune.RecoveryPolicy(fan_telemetry_enabled=False, verify_seconds=180)
+        for seconds in range(0, 180, 5):
+            self.assertIs(self.poll(seconds), False)
+        self.assertIs(self.poll(180), True)
+
+
 class WorkerTests(unittest.TestCase):
     """Run the real worker with a synthetic clock, no host or hardware writes."""
 
@@ -421,6 +495,49 @@ class WorkerTests(unittest.TestCase):
         self.assertGreater(len(self.writes), 5)
         self.assertEqual(set(self.writes[4:]), {(1050, 1250)})
         self.assertFalse(any("Rollback verified" in m for m in self.messages))
+
+    def _pending_boot_rollback(self, *, stuck):
+        self.miner.update(recovery_freq=525, recovery_volt=1150)
+        self.info.update(maxPower=40, version="v2.15.4", sharesAccepted=0, sharesRejected=0,
+                         uptimeSeconds=60, frequency=525, coreVoltage=1150, actualFrequency=525,
+                         coreVoltageActual=1142, hashRate=1060, expectedHashrate=1071, current=10300,
+                         power=16.7, hashrateMonitor={"asics": [{"domains": [260, 265, 270, 265]}]})
+        if stuck:
+            self.info.update(actualFrequency=1135, hashRate=4.295)
+        original = autotune.TimingMarginController
+        instances = []
+
+        def seeded(*args, **kwargs):
+            timer = original(*args, **kwargs)
+            timer.require_reduction(
+                OperatingPoint(525, 1150),
+                reference=dict(frequency=1135, coreVoltage=1335, actualFrequency=50, coreVoltageActual=1328))
+            timer = original(*args, **kwargs)  # Load the persisted state across a controller change.
+            instances.append(timer)
+            return timer
+
+        def tick(remaining):
+            self.info["uptimeSeconds"] += 5
+            if not stuck:
+                self.info["sharesAccepted"] += 1
+
+        with patch.object(autotune, "TimingMarginController", side_effect=seeded):
+            self.run_polls(48 if stuck else 26, write=lambda *_: (True, "ack"), on_poll=tick)
+        self.assertFalse(self.restarts)
+        self.assertFalse(self.pauses)
+        return instances[0].pending_rollback
+
+    def test_inherited_boot_clock_requires_fresh_work_before_confirming_rollback(self):
+        pending = self._pending_boot_rollback(stuck=False)
+        self.assertEqual(self.writes, [], self.messages[-6:])
+        self.assertIsNone(pending, self.messages[-6:])
+        self.assertTrue(any("Rollback verified at 525MHz" in line for line in self.messages))
+
+    def test_firmware_ack_with_stuck_clock_cannot_release_boot_rollback(self):
+        self.assertEqual(self._pending_boot_rollback(stuck=True), OperatingPoint(525, 1150))
+        self.assertGreater(len(self.writes), 1)
+        self.assertEqual(set(self.writes), {(525, 1150)})
+        self.assertFalse(any("Rollback verified" in line for line in self.messages))
 
     def test_inherited_power_change_interrupts_an_active_timing_trial(self):
         def inject_trial(timer, **kwargs):

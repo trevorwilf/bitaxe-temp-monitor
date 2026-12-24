@@ -117,6 +117,24 @@ They do not change the reboot-test schedule or the gates for qualification.
   takes the normal fallback. Startup verification still runs after a
   successful reattachment.
 
+### Recovering from a startup clock reading
+
+[ESP-Miner v2.15.4](https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/tasks/power_management_task.c#L87-L96)
+initializes the measured clock to 50 MHz. If a Gamma 601 enters protective
+rollback at that instant, even a healthy 525 MHz recovery would appear to
+be an increase from 50 MHz. The worker can verify the exact recovery setting
+again when the saved request was higher and the saved clock was 50 MHz.
+The clock and voltage must match the recovery pair, including the required
+voltage movement. Device identity, fault, current, temperature, input voltage,
+power and mining health checks still apply.
+
+The worker requires at least 120 seconds of continuous proof, or the full
+configured verification interval if longer. Uptime and accepted shares
+must advance. Rejections, gaps, resets and mismatches invalidate the run.
+The worker records `boot_rollback_requalified` on success. A stuck clock
+keeps the rollback pending. This check gives no restart credit, changes
+no limits and never requests a reboot.
+
 ## Two goals, one set of protections
 
 | Goal | How the planner chooses among eligible, reachable profiles | After arrival |
