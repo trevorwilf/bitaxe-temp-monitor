@@ -2129,6 +2129,70 @@ class HardenedProfileRegistry:
             "accreditation": _json_safe(profile.get("accreditation", {})),
         }
 
+    def _milestones(self, profiles, now):
+        """Group existing exact-point evidence by conservative output, without granting restore rights."""
+        candidates = []
+        for entry in profiles:
+            if (entry["restart_tests"]["pending"] or entry["recovery_tests"]["pending"]
+                    or not entry["since_failure_windows"]):
+                continue
+            point = entry["point"]
+            profile = self._profile(point, create=False)
+            last = _number(entry["last_eligible_at_epoch"])
+            if not last or not 0 <= now - last <= self.policy.max_profile_age_seconds:
+                continue
+            cutoff = max([_number(entry["failures"]["last_at_epoch"]) or 0] + [
+                _number(test.get("completed_at_epoch")) or 0
+                for key in ("restart_tests", "recovery_tests")
+                for test in profile.get(key, {}).get("history", []) if test.get("outcome") == "failed"
+            ])
+            if last <= cutoff:
+                continue
+            # Use the underlying samples, not the three-decimal display value.
+            samples = [s for s in profile.get("evidence", {}).get("recent_samples", [])
+                       if cutoff < (_number(s.get("timestamp_epoch")) or 0) <= now]
+            if not samples:
+                continue
+            medians = [_number(s.get("hashrate_median_ghs")) for s in samples]
+            tails = [_number(s.get("hashrate_p10_ghs")) for s in samples]
+            if any(v is None or v <= 0 for v in medians + tails):
+                continue
+            floor = min(_percentile(medians, 0.10), _percentile(tails, 0.50))
+            tier = entry["tier"]
+            rank = RANK[tier["name"]]
+            if cutoff > (_number(entry["failures"]["last_at_epoch"]) or 0):
+                # The tier ledger predates the failed verification. Limit any
+                # new claim to a continuous run wholly after the failure.
+                seconds = min(tier["streak_seconds"], last - cutoff)
+                for level, minimum in enumerate((0, 1800, 7200, 28800, max(86400, self.policy.soak_seconds))):
+                    if seconds < minimum:
+                        rank = min(rank, level - 1)
+                        break
+            candidates.append((floor, rank, entry))
+
+        # Keep the next goal visible. Bound the table even on malformed evidence.
+        top = max((floor for floor, _, _ in candidates), default=0)
+        rows = []
+        for goal in range(2000, min(10000, max(2300, int(top // 100) * 100 + 100)) + 1, 100):
+            row = {"target_ghs": goal, "state": "awaiting_evidence"}
+            if self.last_error or not self.policy.enabled:
+                row.update(state="unavailable", reason=self.last_error or "Profile hardening is off")
+            else:
+                matching = [item for item in candidates if item[0] >= goal]
+                if matching:
+                    floor, rank, entry = min(matching, key=lambda item: (
+                        -item[1], item[0], item[2]["point"]["frequency_mhz"], item[2]["point"]["voltage_mv"]))
+                    tier = entry["tier"]
+                    row.update(state="certified" if rank else "qualifying",
+                               floor_ghs=math.floor(floor), point=dict(entry["point"]),
+                               tier=next(k for k, v in RANK.items() if v == rank),
+                               verified_restarts=tier["verified_restarts"],
+                               best_seconds=tier["best_seconds"], last_at=entry["last_eligible_at_epoch"],
+                               reason=tier["reason"] if rank == RANK[tier["name"]] else
+                               "Awaiting a fresh continuous run after failed verification")
+            rows.append(row)
+        return rows
+
     def status(
         self,
         *,
@@ -2180,6 +2244,7 @@ class HardenedProfileRegistry:
                 "counts_by_level": counts,
                 "current_profile": current,
                 "best_profile": best,
+                "milestones": self._milestones(profiles, now),
                 "tier_counts": {name: sum(p["tier"]["name"] == name for p in tiers)
                                 for name in RANK if name != "unrated"},
                 "tier_profiles": [{k: p[k] for k in ("point", "level", "tier", "performance")}

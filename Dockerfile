@@ -16,7 +16,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY autotune.py capabilities.py config.py environment.py hardened_profiles.py ./
 COPY headless.py hypertune.py live_limits.py notifications.py recovery.py run_logging.py ./
 COPY timing_margin.py safety_governor.py performance.py silicon.py cpu_voltage_scaling_safeguards.csv ./
-COPY recovery_planner.py recovery_routes.py profile_tiers.py handoff.py tuning_report.py ./
+COPY recovery_planner.py recovery_routes.py profile_tiers.py rapid_ramp.py handoff.py tuning_report.py ./
 COPY templates ./templates
 COPY static ./static
 

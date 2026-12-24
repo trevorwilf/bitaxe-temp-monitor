@@ -1,0 +1,495 @@
+"""Measured startup ramp. This module has no device interface.
+
+A short interval can authorize a guarded step along a previously measured
+path. It can never qualify a profile, a restart, or a live checkpoint.
+"""
+import json
+import sqlite3
+import time
+from collections import deque
+from dataclasses import dataclass
+from math import isfinite
+from statistics import mean
+
+from capabilities import clock_matches
+from hypertune import OperatingPoint
+from performance import MAX_POLL_GAP, pool_disconnected
+from recovery_routes import restore_step_allowed
+
+
+def _positive(n):
+    return type(n) in (int, float) and isfinite(n) and n > 0
+
+
+def _counter(n):
+    return type(n) in (int, float) and isfinite(n) and n >= 0 and n == int(n)
+
+
+@dataclass(frozen=True)
+class Reading:
+    at: float
+    uptime: int
+    point: OperatingPoint
+    ghs: float
+    one: float
+    accepted: int
+    rejected: int
+    error: float
+    domains: tuple
+    watts: float
+    amps: float
+    asic: float
+    vr: float
+    vin: float
+
+    @classmethod
+    def capture(cls, now, info, point):
+        """Call only after checking identity, energized load and measured movement."""
+        try:
+            asics = info["hashrateMonitor"]["asics"]
+            domains = tuple(asics[0]["domains"])
+            if (not _positive(now) or len(asics) != 1 or len(domains) != 4
+                    or not all(map(_positive, domains))):
+                return None
+            if (not all(_positive(info[key]) for key in (
+                    "hashRate", "power", "current", "temp", "vrTemp", "voltage", "uptimeSeconds"))
+                    or not all(_counter(info[key]) for key in ("sharesAccepted", "sharesRejected"))
+                    or info["frequency"] != point.frequency_mhz or info["coreVoltage"] != point.voltage_mv
+                    or info.get("miningPaused") or info.get("overheat_mode") or pool_disconnected(info)):
+                return None
+            error = info["errorPercentage"]
+            if type(error) not in (int, float) or not 0 <= error <= 100:
+                return None
+            return cls(now, info["uptimeSeconds"], point, info["hashRate"], info.get("hashRate_1m"),
+                       info["sharesAccepted"], info["sharesRejected"], error, domains, info["power"],
+                       info["current"] / 1000, info["temp"], info["vrTemp"], info["voltage"])
+        except (KeyError, TypeError, IndexError, ValueError):
+            return None
+
+    def follows(self, prior):
+        gap = self.at - prior.at
+        return (0 < gap <= MAX_POLL_GAP and self.uptime > prior.uptime
+                and abs((self.uptime - prior.uptime) - gap) <= 2
+                and self.accepted >= prior.accepted and self.rejected == prior.rejected)
+
+
+class MinuteMeter:
+    """First complete minute at a measured point, independently of profile tiers."""
+
+    def __init__(self, started):
+        self.started = started
+        self.samples = deque(maxlen=128)
+        self.minutes = {}
+
+    def reset(self):
+        self.samples.clear()
+
+    def add(self, sample, max_error):
+        rows = self.samples
+        if (sample is None or rows and
+                (sample.point != rows[-1].point or not sample.follows(rows[-1]))):
+            self.reset()
+        if sample is None or sample.at < self.started:
+            return []
+        rows.append(sample)
+        cutoff = sample.at - 60
+        while len(rows) > 1 and rows[1].at <= cutoff:
+            rows.popleft()
+        if (rows[0].at > cutoff or sample.uptime - rows[0].uptime < 60
+                or not _positive(sample.one) or sample.accepted <= rows[0].accepted
+                or mean(x.error for x in rows) > max_error):
+            return []
+        # Interpolate just the clipped interval at the start of the minute.
+        work = 0.0
+        for a, b in zip(rows, list(rows)[1:]):
+            start = max(a.at, cutoff)
+            initial = a.ghs + (b.ghs - a.ghs) * (start - a.at) / (b.at - a.at)
+            work += (initial + b.ghs) * 0.5 * (b.at - start)
+        rate = min(work / 60, sample.one)
+        hits = []
+        for target in range(2000, min(int(rate), 10000) + 1, 100):
+            if target in self.minutes:
+                continue
+            self.minutes[target] = dict(
+                point=sample.point.as_dict(), elapsed_seconds=round(sample.at - self.started, 2),
+                ghs=round(work / 60, 2), firmware_ghs=round(sample.one, 2),
+                accepted=sample.accepted - rows[0].accepted,
+            )
+            hits.append(target)
+        return hits
+
+
+@dataclass(frozen=True)
+class Step:
+    point: OperatingPoint
+    seconds: int
+    peak_a: float
+    peak_w: float
+    asic: float
+    vr: float
+    error: float
+    ghs: float
+
+
+def _require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def _point(raw):
+    h, v = raw["f"], raw["v"]
+    _require(type(h) is int and 0 < h <= 2000 and type(v) is int and 0 < v <= 1600, "invalid point")
+    return OperatingPoint(h, v)
+
+
+def _trial_reading(raw):
+    row = Reading(raw["at"], raw["up"], _point(raw), raw["ghs"], raw["one"], raw["accepted"],
+                  raw["rejected"], raw["error"], tuple(raw["domains"]), raw["w"], raw["a"],
+                  raw["asic"], raw["vr"], raw["vin"])
+    _require(len(row.domains) == 4 and all(map(_positive, (
+        row.at, row.uptime, row.ghs, row.one, *row.domains, row.watts, row.amps, row.asic, row.vr,
+        row.vin, raw["clock"], raw["mv"]))) and _counter(row.accepted) and _counter(row.rejected)
+        and type(row.error) in (float, int) and 0 <= row.error <= 100, "invalid probe telemetry")
+    _require(clock_matches(row.point.frequency_mhz, raw["clock"], gamma601=True)
+             and abs(row.point.voltage_mv - raw["mv"]) <= 30, "unconfirmed probe setting")
+    return row
+
+
+def _balance(samples):
+    rates = [mean(axis) for axis in zip(*(s.domains for s in samples))]
+    return min(rates) / max(rates)
+
+
+def _step_ok(start, end, boundary, coarse, fine, mv):
+    dh = end.frequency_mhz - start.frequency_mhz
+    dv = end.voltage_mv - start.voltage_mv
+    limit = min(coarse, 25) if start.frequency_mhz < boundary else min(fine, 5)
+    return ((0 < dh <= limit and dh % fine == 0 and not dv
+             and not start.frequency_mhz < boundary < end.frequency_mhz)
+            or (not dh and 0 < dv <= min(mv, 5)))
+
+
+def _measured_step(samples, stamp):
+    point = samples[0].point
+    elapsed = samples[-1].at - stamp
+    return Step(point, max(12, 3 * round(elapsed / 3)),
+                max(s.amps for s in samples), max(s.watts for s in samples),
+                max(s.asic for s in samples), max(s.vr for s in samples),
+                mean(s.error for s in samples), mean(s.ghs for s in samples))
+
+
+@dataclass(frozen=True)
+class MeasuredPath:
+    """A single continuous supervised trace in the same hardware and policy context."""
+    steps: tuple
+    first: Reading
+    last: Reading
+    minutes: dict
+
+    @classmethod
+    def parse(cls, rows, *, safe, boundary, min_mv, coarse, fine, mv, limits):
+        _require(isinstance(rows, list) and 2 <= len(rows) <= 2400, "invalid trace length")
+        _require(min(coarse, fine, mv) > 0 and safe.frequency_mhz < boundary, "invalid bridge bounds")
+        first = prior = _trial_reading(rows[0])
+        _require(first.point == safe, "probe started elsewhere")
+        meter = MinuteMeter(first.at)
+        steps, samples = [], []
+        stamp = first.at
+        previous = rows[0]
+        accepted = first.accepted
+
+        def finish():
+            _require(len(samples) >= 4 and 12 <= samples[-1].at - stamp <= 360,
+                     "probe duration incomplete")
+            step = _measured_step(samples, stamp)
+            h, v = step.point.frequency_mhz, step.point.voltage_mv
+            error_cap = 0.85 if h == safe.frequency_mhz and v < min_mv else 0.5
+            _require(step.error <= limits["error_pct"] * error_cap and _balance(samples) >= .80
+                     and step.ghs >= .95 * h * 2.04 and samples[-1].accepted > accepted
+                     and max(x.error for x in samples[-2:]) <= limits["error_pct"],
+                     "insufficient work in probe")
+            steps.append(step)
+
+        for raw in rows[1:]:
+            sample = _trial_reading(raw)
+            _require(sample.follows(prior) and sample.at - prior.at <= 8
+                     and abs(sample.at - first.at - (sample.uptime - first.uptime)) <= 5,
+                     "gap or counter change in probe")
+            point = sample.point
+            if point != prior.point:
+                finish()
+                _require(_step_ok(prior.point, point, boundary, coarse, fine, mv), "unproven step size")
+                dh = point.frequency_mhz - prior.point.frequency_mhz
+                dv = point.voltage_mv - prior.point.voltage_mv
+                _require((not dh or raw["clock"] - previous["clock"] >= max(.5, dh * .35))
+                         and (not dv or raw["mv"] - previous["mv"] >= max(1, dv * .35)),
+                         "missing movement in probe")
+                stamp = prior.at
+                accepted = prior.accepted
+                samples.clear()
+            _require((point.voltage_mv >= min_mv or point.frequency_mhz == safe.frequency_mhz)
+                     and point.frequency_mhz <= limits["frequency_mhz"]
+                     and point.voltage_mv <= limits["voltage_mv"]
+                     and sample.amps < limits["current_a"] and sample.watts < limits["power_w"]
+                     and sample.asic < limits["asic_c"] and sample.vr < limits["vr_c"]
+                     and sample.vin >= limits["input_mv"] and min(sample.domains) >= .4 * max(sample.domains)
+                     and sample.ghs >= point.frequency_mhz * 2.04 * .5, "probe outside load limits")
+            samples.append(sample)
+            _require(len(samples) < 3 or min(x.error for x in samples[-3:]) <= limits["error_pct"],
+                     "persistent error in probe")
+            meter.add(sample, limits["error_pct"])
+            prior, previous = sample, raw
+        finish()
+        _require(2 <= len(steps) <= 200 and 2000 in meter.minutes,
+                 "no measured minute at 2 TH/s")
+        return cls(tuple(steps), first, prior, meter.minutes)
+
+
+def _proven_points(history, now, bounds):
+    """Only count full, qualified windows from this hardware and set of limits."""
+    rows = history.db.execute("""
+        SELECT freq, volt, COUNT(*), MAX(peak), MAX(watts), AVG(ghs)
+        FROM windows WHERE context=? AND at BETWEEN ? AND ?
+        GROUP BY freq, volt
+    """, (history.context, now - 7 * 86400, now))
+    return {OperatingPoint(f, v): count for f, v, count, amps, watts, rate in rows
+            if all(map(_positive, (f, v, count, amps, watts, rate)))
+            and amps < bounds["current_a"] and watts < bounds["power_w"]
+            and rate >= .95 * f * 2.04}
+
+
+def _covered(point, proven, boundary, min_mv):
+    if point in proven:
+        return True
+    if point.frequency_mhz >= boundary:
+        return False
+    # Moving a measured +5 mV preparation earlier may create a new
+    # intermediate pair. Require a qualified higher load at the same
+    # voltage as well as a lower-voltage starting clock in that range.
+    f, v = point.frequency_mhz, point.voltage_mv
+    return (v >= min_mv
+            and any(p.voltage_mv == v and f < p.frequency_mhz <= min(boundary, f + 125) for p in proven)
+            and any(f - 25 < p.frequency_mhz <= f and v - 10 <= p.voltage_mv <= v for p in proven))
+
+
+def _fresh_boot(trace, info, now):
+    seconds = now - trace.last.at
+    return (0 <= seconds <= 7 * 86400 and _positive(info.get("uptimeSeconds"))
+            and abs(info["uptimeSeconds"] - trace.last.uptime - seconds) <= 5
+            and _counter(info.get("sharesAccepted")) and info["sharesAccepted"] >= trace.last.accepted
+            and _counter(info.get("sharesRejected")) and info["sharesRejected"] >= trace.last.rejected)
+
+
+def choose_path(trace, *, history, profiles, info, now, policy, limits):
+    """Pick a reachable same-boot Active baseline, never a post-fault restore."""
+    _require(_fresh_boot(trace, info, now), "ramp evidence is stale or from a different boot")
+    _require(history.db and not history.error and profiles.get("enabled")
+             and not profiles.get("persistence_warning"), "qualified history unavailable")
+    _require(not history.db.execute("""
+        SELECT 1 FROM events WHERE at >= ? AND kind IN
+        ('unexpected_reboot','planned_restart','derate','current_trip','emergency_pause','pause_verified',
+         'cooling_warning','current_warning','share_counter_reset','limits_updated','recovery',
+         'rollback_pending','clock_discontinuity') LIMIT 1
+    """, (trace.first.at,)).fetchone(), "later event invalidated the measured path")
+    _require(not history.db.execute("SELECT 1 FROM tuning_notes WHERE at>=? AND kind='ramp_failed' LIMIT 1",
+                                    (trace.first.at,)).fetchone(), "previous rapid attempt failed")
+    proven = _proven_points(history, now, limits)
+    tiers = {OperatingPoint(**p["point"]) for p in profiles.get("profiles", [])
+             if p["tier"]["name"] in {"bronze", "silver", "gold", "platinum"}
+             and not p["restart_tests"]["pending"] and not p["recovery_tests"]["pending"]
+             and p["tier"]["best_seconds"] >= 1800}
+    last = None
+    for index, step in enumerate(trace.steps[1:], 1):
+        if not _covered(step.point, proven, policy["boundary"], policy["min_mv"]):
+            break
+        if (step.point in tiers and step.point.frequency_mhz >= policy["boundary"]
+                and proven[step.point] >= 3 and step.ghs >= 2000):
+            last = index
+    _require(last is not None, "no reachable proven baseline")
+    return trace.steps[:last + 1]
+
+
+def step_denial(o, target, *, now, tracker, timing, optimizer, limits, bounds):
+    """Run normal load, thermal, forecast, timing and recovery guards on a proposed move."""
+    start = o.point
+    if (o.window_kind != "rapid_ramp" or not o.asic_telemetry_complete
+            or not _step_ok(start, target, bounds["boundary"], bounds["coarse"], bounds["fine"], bounds["mv"])
+            or target.frequency_mhz > min(limits["frequency_mhz"], tracker.runtime_max_frequency)
+            or target.voltage_mv > limits["voltage_mv"]):
+        return "Outside active ramp bounds"
+    check = optimizer.ramp_preflight(o)
+    if not check["eligible"]:
+        return "Load checks failed: " + ", ".join(check["failed_gates"])
+    budget = limits["power_w"]
+    if start.voltage_mv >= bounds["min_mv"]:
+        if not restore_step_allowed(o, target, timing=timing, tracker=tracker, failed=None, now=now,
+                                    trial_w=budget, forecast=optimizer.current_forecast):
+            return "Timing, recovery or projected load veto"
+    else:
+        # The configured safe pair can start below the search voltage.
+        # Only prepare voltage there. Enforce every learned floor and cooldown.
+        if (start.frequency_mhz != bounds["safe"].frequency_mhz
+                or target.frequency_mhz != start.frequency_mhz or target.voltage_mv > bounds["min_mv"]
+                or not timing.voltage_safety(o, target.voltage_mv)["eligible"]):
+            return "Voltage preparation unavailable"
+        state = dict(learned_floors=timing.learned_floors, episode_cooldowns=timing.episode_cooldowns,
+                     rejected_pairs=timing.rejected_pairs)
+        for mv in range(start.voltage_mv + 1, target.voltage_mv + 1):
+            p = OperatingPoint(start.frequency_mhz, mv)
+            if (not timing.saved_point_allowed(state, p, now)
+                    or not tracker.authorize_candidate(p.frequency_mhz, mv,
+                        current_frequency_mhz=start.frequency_mhz, current_voltage_mv=start.voltage_mv,
+                        source="rapid_ramp", now=now).allowed):
+                return "Voltage preparation blocked"
+    return ""
+
+
+class RapidRamp:
+    """One attempt per worker. All actual writes remain in the normal dispatcher."""
+
+    def __init__(self, history, started):
+        self.history = history
+        self.started = started
+        self.meter = MinuteMeter(started)
+        self.phase = "idle"
+        self.reason = ""
+        self.path = ()
+        self.index = 0
+        self.samples = []
+        self.previous = None
+        self.requested_at = None
+        self.pending = False
+        self.baseline = None
+        self.first_move = None
+
+    @property
+    def active(self):
+        return self.phase in ("startup", "ramping", "confirming")
+
+    @property
+    def status(self):
+        return dict(phase=self.phase, reason=self.reason,
+                    target=self.path[-1].point.as_dict() if self.path else None,
+                    steps=self.index, total_steps=max(0, len(self.path) - 1),
+                    started_at=self.started, first_move_at=self.first_move,
+                    minutes=dict(self.meter.minutes))
+
+    def stop(self, reason, *, failed=True):
+        if not self.active:
+            return
+        self.phase = "fallback" if failed else "cancelled"
+        self.reason = reason
+        self.samples.clear()
+        self.meter.reset()
+        if self.history is not None:
+            self.history.note(time.time(), "ramp_failed" if failed else "ramp_cancelled",
+                              self.path[self.index].point if self.path else None,
+                              reason=reason, step=self.index)
+
+    def arm(self, path, *, now, info, profiles, bounds, limits):
+        """Load operator measurements only. A missing file means ordinary startup."""
+        try:
+            if not path.is_file():
+                return
+            _require(not path.is_symlink(), "invalid ramp trace path")
+            _require(path.stat().st_size <= 2_000_000, "oversized ramp trace")
+            source = json.loads(path.read_bytes())
+            _require(source["version"] == 1 and source["context"] == self.history.context,
+                     "probe context changed")
+            trace = MeasuredPath.parse(source["readings"], **bounds, limits=limits)
+            self.bounds = bounds
+            self.path = choose_path(trace, history=self.history, profiles=profiles(), info=info,
+                                    now=now, policy=bounds, limits=limits)
+            self.phase, self.reason = "startup", "Waiting for healthy startup"
+            self.history.note(now, "ramp_armed", self.path[-1].point, length=len(self.path) - 1)
+        except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError, AttributeError,
+                KeyError, IndexError, RecursionError) as exc:
+            self.phase = "unavailable"
+            self.reason = str(exc) if type(exc) is ValueError else "Invalid or unavailable ramp evidence"
+
+    def sent(self, point, when):
+        """Advance only after positive acknowledgement. Block until measured readback."""
+        if (not self.active or self.pending or self.index + 1 >= len(self.path)
+                or self.path[self.index + 1].point != point):
+            self.stop("Unexpected request")
+            return
+        self.index += 1
+        self.pending = True
+        self.requested_at = when
+        self.first_move = self.first_move or when
+        self.reason = "Waiting for measured motion"
+        self.baseline = self.previous
+        self.samples.clear()
+        self.meter.reset()
+
+    def verified(self, point):
+        if self.active and self.pending and self.path[self.index].point == point:
+            self.pending = False
+            if self.index == len(self.path) - 1:
+                self.phase = "confirming"
+        elif self.active:
+            self.stop("Readback was for another setting")
+
+    def observe(self, sample, *, nominal, limits, min_mv):
+        """Return a proposal only. No short sample is sent to the optimizer or tier ledger."""
+        if not self.active or self.pending:
+            return None
+        step = self.path[self.index]
+        if (not sample or sample.point != step.point or not _positive(nominal)
+                or self.previous and (not sample.follows(self.previous)
+                                      or sample.at - self.previous.at > 8)):
+            return self.stop("Sample gap, setting change, reboot or share error")
+        if not self.history.db or self.history.error:
+            return self.stop("History unavailable")
+        if (sample.at - self.started > 3600 or sample.at < self.started
+                or sample.amps >= min(limits["current_a"] * .94, step.peak_a + 1.5)
+                or sample.watts >= min(limits["power_w"] * .95, step.peak_w + 3)
+                or sample.vin < limits["input_mv"] + 50
+                or sample.asic >= min(limits["asic_c"] - 6, step.asic + 6)
+                or sample.vr >= min(limits["vr_c"] - 10, step.vr + 10)
+                or sample.ghs < nominal * .5 or min(sample.domains) < max(sample.domains) * .4):
+            return self.stop("Outside the measured work or load range")
+        if self.phase == "startup":
+            self.phase = "ramping"
+            self.requested_at = sample.at
+            self.baseline = sample
+        self.previous = sample
+        self.samples.append(sample)
+        rows = self.samples
+        elapsed = sample.at - self.requested_at
+        error_limit = limits["error_pct"]
+        if len(rows) >= 3 and min(x.error for x in rows[-3:]) > error_limit:
+            return self.stop("Persistent hardware errors")
+        for goal in self.meter.add(sample, error_limit):
+            result = self.meter.minutes[goal]
+            self.history.note(sample.at, "ramp_minute", sample.point, target_ghs=goal,
+                              seconds=result["elapsed_seconds"], ghs=result["ghs"],
+                              firmware_ghs=result["firmware_ghs"], accepted=result["accepted"])
+        self.reason = "Checking measured work"
+        if len(rows) < 4:
+            return None
+        error = mean(x.error for x in rows)
+        work = mean(x.ghs for x in rows)
+        balance = _balance(rows)
+        recent = max(x.error for x in rows[-2:])
+        if (work < nominal * .8 or balance < .55
+                or error > error_limit and (elapsed >= 24 or recent > error_limit)):
+            return self.stop("Impaired hashrate, domains or error rate")
+        preparing = step.point.voltage_mv < min_mv and step.point.frequency_mhz == self.path[0].point.frequency_mhz
+        error_cap = error_limit * (.85 if preparing else .5)
+        # A slow response can extend the dwell. Extra headroom can never
+        # increase the measured step or reduce a hard limit.
+        dwell = step.seconds
+        if error > .8 * error_cap or balance < .85:
+            dwell = max(18, dwell)
+        if elapsed > max(50, dwell + 35):
+            return self.stop("Work did not settle before the deadline")
+        if (elapsed < dwell or error > error_cap or recent > error_limit
+                or sample.accepted <= self.baseline.accepted or work < nominal * .95 or balance < .8):
+            return None
+        if self.index == len(self.path) - 1:
+            self.phase, self.reason = "completed", "Measured path complete. Collecting a fresh baseline"
+            self.history.note(sample.at, "ramp_complete", sample.point,
+                              seconds=round(sample.at - self.started, 2), steps=self.index)
+            return None
+        return self.path[self.index + 1].point

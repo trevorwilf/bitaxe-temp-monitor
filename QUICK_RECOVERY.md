@@ -5,6 +5,61 @@ naturally occurring recovery ramps. Each move uses the normal dispatcher,
 readback and protection checks. The controller never schedules a restart
 to gather route data. The existing restart tests keep their schedule.
 
+## Timing the return to a proven rate
+
+The performance panel separates three measurements.
+
+* **First minute** requires a full rolling minute at one measured clock and
+  voltage. Both the time-weighted rate and the firmware minute must reach
+  the goal. Shares must advance with no rejection, counter reset or gap.
+  The elapsed time includes startup and all intermediate holds.
+* **Useful hour** uses complete wall-clock coverage and adjusts for pool
+  accepts and rejects. Offline replay reports the first complete calendar
+  minute and rolling hour at each 100 GH/s milestone from 2 TH/s. These
+  buckets can cross settings and differ from the live fixed-setting timer.
+* **Profile certification** uses the existing tier at one exact operating
+  point and the lower of the tenth percentile of window medians and the
+  median of within-window tenth percentiles. It checks the underlying
+  values before display rounding. Each milestone prefers the highest
+  earned tier and then the closest sufficient floor. The panel also shows
+  candidates still earning their tier. Reaching a milestone never initiates
+  a reboot or pauses a climb to wait for a higher tier.
+
+### Rapid ramp on an uninterrupted miner boot
+
+A valid same-boot checkpoint still takes priority. Where a controller
+replacement or worker start falls back to the low recovery pair, an Active
+Gamma 601 can use a supervised measurement trace for the same setup and
+boot. The worker must complete its normal healthy startup interval of at
+least two minutes. No trace, a changed setup, an old trace, a reboot, a
+later fault or a failed attempt leaves the ordinary controller in charge.
+The existing restart and fault paths retain their separate eligibility
+rules. Neither 602 uses the 601's measurements.
+
+The worker compares the trace with the last seven days of qualified
+windows. It chooses the furthest covered setting with an active Bronze
+or better profile and at least three qualified windows. It checks every
+intervening timing floor and cooldown. Only a single clock or voltage
+change can be sent at a time. Low-load clock steps can be up to 25 MHz.
+At the tuning minimum they taper to at most 5 MHz. Voltage steps are at
+most 5 mV. Current, power, input, temperature, domain, pool, motion and
+recovery checks can stop any move. A brief error spike extends the wait
+and remains in the average. Each advance needs accepted work. Arrival
+starts a new full tuning baseline. Short ramp samples never count toward
+a tier, a checkpoint or a reboot test.
+
+The operator evidence file lives beside the miner's performance database.
+Replace the SQLite file suffix with `.ramp.json` for its name. Version 1
+stores `version`, the matching operating history `context` and `readings`
+from one continuous supervised trial. Keep it private. Each reading
+contains the Unix time `at`, uptime `up`, requested MHz and mV (`f`, `v`),
+measured MHz and mV (`clock`, `mv`), instantaneous and one-minute GH/s
+(`ghs`, `one`), cumulative `accepted` and `rejected`, hardware `error`
+in percent, four `domains`, watts `w`, regulator amps `a`, temperatures
+`asic` and `vr` in Celsius, and input mV `vin`. The first reading is the
+safe pair. Never combine separate attempts or include the return steps.
+The file provides observations only. It cannot change a limit.
+
 ## Qualification tiers
 
 Each tier belongs to a single miner and exact requested MHz/mV pair. A
@@ -248,7 +303,7 @@ means the recording cannot establish it.
 The [synthetic two-goal test](./tests/test_recovery_planner.py) uses four
 200-second steps to full output and three to a nearby profile. Both add
 the same 1,800-second verification. This illustrates target selection.
-No speedup has yet been measured on a physical miner.
+The simulation alone cannot establish a speedup after a physical restart.
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest tests.test_recovery_planner tests.test_replay_recovery -q

@@ -12,6 +12,25 @@ from pathlib import Path
 from performance import HOUR, RETENTION, _hour_result, _hour_values
 
 
+def _credit_milestones(goals, row, end, start, seconds):
+    """Time observed useful output independently of an exact setting's tier."""
+    if any(abs(row.get(key, 0) - seconds) > 1e-6 for key in ("observed", "counter_seconds", "tracked")):
+        return
+    accepted, rejected = row.get("accepted", 0), row.get("rejected", 0)
+    if (accepted <= 0 or rejected < 0 or abs(row.get("hashing", 0) - seconds) > 1e-6
+            or row.get("pool_down", 0) > 1e-6 or row.get("offline", 0) > 1e-6):
+        return
+    rate = row.get("pool_gh", 0) * accepted / (accepted + rejected) / seconds
+    if not math.isfinite(rate) or rate < 2000:
+        return
+    key = "first_useful_minute" if seconds == 60 else "first_useful_hour"
+    for threshold in range(2000, min(10000, int(rate)) + 1, 100):
+        entry = goals.setdefault(threshold, {})
+        if key not in entry:
+            entry[key] = dict(end_epoch=end, elapsed_seconds=round(end - start, 2),
+                              useful_ghs=round(rate, 2), accepted=round(accepted), rejected=round(rejected))
+
+
 def _epoch(value):
     dt = datetime.fromisoformat(value)
     if dt.utcoffset() is None:
@@ -49,6 +68,7 @@ def recovery_report(path, *, prior_end, start, until):
     report = {
         "prior_useful_ghs": reference,
         "next_event": event[1] if event else None,
+        "milestones_ghs": {goal: {} for goal in range(2000, 2301, 100)},
         "first_complete_hour": {pct: None for pct in (90, 95, 100)},
     }
     rolling = Counter()
@@ -62,11 +82,13 @@ def recovery_report(path, *, prior_end, start, until):
                 and minute.get("counter_seconds", 0) >= 60 - 1e-6):
             covered.update(minute)
         end = t + 60
+        _credit_milestones(report["milestones_ghs"], minute, end, start, 60)
         if end - first < HOUR:
             continue
         hour = _hour_result(rolling, end)
         if not hour["complete"] or hour["controller"] == "mixed":
             continue
+        _credit_milestones(report["milestones_ghs"], rolling, end, start, HOUR)
         for pct, reached in report["first_complete_hour"].items():
             if reached is not None or hour["useful_ghs"] < reference * pct / 100:
                 continue

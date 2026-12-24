@@ -247,6 +247,31 @@
         const best = profiles.best_profile;
         const tier = profiles.current_profile?.tier;
         const title = name => name.charAt(0).toUpperCase() + name.slice(1);
+        const ramp = state.rapid_ramp;
+        if (ramp?.phase && ramp.phase !== 'idle') {
+            row(control, 'Rapid ramp', [title(clean(ramp.phase)), ramp.target && point(ramp.target),
+                ramp.total_steps && ramp.steps + ' / ' + ramp.total_steps + ' steps', ramp.reason]
+                .filter(Boolean).join(' · '));
+        }
+        if (profiles.milestones?.length) {
+            const list = add(control, 'details');
+            const id = state.device_id + '/milestones';
+            list.open = expandedTiers.has(id);
+            list.ontoggle = () => list.open ? expandedTiers.add(id) : expandedTiers.delete(id);
+            const certified = profiles.milestones.filter(item => item.state === 'certified');
+            const highest = certified.at(-1);
+            add(list, 'summary', 'Hashrate milestones' + (highest
+                ? ' · ' + number(highest.target_ghs / 1000, 1, ' TH/s') + ' ' + title(highest.tier) : ''));
+            for (const item of profiles.milestones) {
+                const reached = ramp?.minutes?.[item.target_ghs];
+                const label = item.state === 'certified' ? title(item.tier) : title(clean(item.state));
+                row(list, number(item.target_ghs / 1000, 1, ' TH/s'), [label,
+                    item.point && point(item.point), item.floor_ghs && 'floor ' + rate(item.floor_ghs),
+                    reached && 'first minute at ' + duration(reached.elapsed_seconds),
+                    item.state === 'qualifying' && item.reason].filter(Boolean).join(' · '));
+            }
+            add(list, 'p', 'Times include startup. Each tier uses sustained work at one setting. Restart and fault recovery checks still apply.');
+        }
         if (tier) {
             row(control, 'Current tier', title(tier.name) + ' · ' + tier.verified_restarts + ' verified restarts');
             row(control, 'Healthy time · current / best since failure',

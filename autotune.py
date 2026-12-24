@@ -4,6 +4,7 @@ import time
 import threading
 import math
 import os
+from pathlib import Path
 import json
 import hashlib
 import csv
@@ -81,6 +82,7 @@ from notifications import send_alert
 from run_logging import RunLogger
 from performance import MAX_POLL_GAP, OperatingHistory, history_report, pool_disconnected
 from recovery_routes import RecoveryRoutes, restore_step_allowed
+from rapid_ramp import RapidRamp, Reading, step_denial
 from profile_tiers import CleanClimb
 from environment import configure_weather, get_weather_snapshot, get_weather_status
 
@@ -2405,6 +2407,16 @@ def apply_system_settings(bitaxe_ip, core_voltage, frequency, *,
         ):
             return False, f"{bitaxe_ip} -> Refusing to raise either setting during rollback"
         denied = _upward_write_denial(live_info, core_voltage, frequency, output_current_policy, safety_limits)
+        prior = (safety_limits or {}).get("ramp_reference")
+        if not denied and prior is not None:
+            fresh = Reading.capture(time.time(), live_info, expected_before)
+            if (not fresh or not 0 <= fresh.at - prior.at <= 5
+                    or not 0 <= fresh.uptime - prior.uptime <= 6
+                    or fresh.accepted < prior.accepted or fresh.rejected != prior.rejected
+                    or fresh.error > safety_limits["error_limit"]
+                    or fresh.ghs < expected_before.frequency_mhz * 2.04 * .5
+                    or min(fresh.domains) < .4 * max(fresh.domains)):
+                denied = "rapid ramp lost fresh work or counter continuity"
         if not denied and (safety_limits or {}).get("gamma602_trial"):
             denied = _gamma602_trial_denial(live_info, core_voltage, frequency, safety_limits)
         if denied:
@@ -4863,6 +4875,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     )
     history.event(time.time(), "controller_start")
     routes = RecoveryRoutes(history)
+    rapid = RapidRamp(history, time.time())
     clean_climb = CleanClimb()
     pending_restore_id = None
     ramp_stage = "clock_recovery"
@@ -4931,6 +4944,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     def _apply_settings_logged(core_voltage, frequency, source, reason=""):
         """Correlate request, HTTP acknowledgement, and later telemetry readback."""
         nonlocal pending_setting_verification, rollback_retry, ramp_stage
+        if source != "rapid_ramp" and rapid.active:
+            rapid.stop("Another controller took priority")
         optimizer.handoff.block("Settings change awaiting readback")
         if source == "maintenance_park" and not (optimizer.maintenance and optimizer.handoff.requested):
             return False, "Update preparation cancelled"
@@ -5011,7 +5026,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         _event("setting_requested", requested, request_id=request_id)
         request_started = time.monotonic()
         exploring = hypertune_mode == "active" and source in {
-            "active", "safety_recovery_or_legacy", "timing_margin", "hardened_recovery_restore"}
+            "active", "safety_recovery_or_legacy", "timing_margin", "hardened_recovery_restore", "rapid_ramp"}
         trial_602 = optimizer.gamma602_search and source == "active"
         asic_reserve, vr_reserve = temperature_guardbands(
             optimizer.policy, pressure=trial_602 and optimizer.policy.fan_telemetry_enabled
@@ -5037,7 +5052,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             expected_mac=normalized_mac,
             expected_context_fingerprint=capability_assessment.context.get("fingerprint"),
             expected_before=(OperatingPoint(int(current_frequency), int(current_voltage))
-                             if trial_602 or source in {"hardened_recovery_restore", "maintenance_park"} else None),
+                             if trial_602 or source in {"hardened_recovery_restore", "maintenance_park", "rapid_ramp"} else None),
             reduction_only=(
                 source in {"timing_episode_deadline", "instantaneous_safety", "crash_recovery", "maintenance_park"}
                 or (source == "timing_margin" and frequency < current_frequency and core_voltage <= current_voltage)
@@ -5050,6 +5065,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                            "current_slope": window_slope_a if exploring else None,
                            "gamma602_trial": trial_602,
                            "error_limit": optimizer.max_error_pct,
+                           "ramp_reference": rapid.previous if source == "rapid_ramp" else None,
+                           "saved_point": source == "rapid_ramp",
                            "minimum_fan_rpm": (max(1, optimizer.policy.cooling_pressure_min_fan_rpm)
                                                if trial_602 and optimizer.policy.fan_telemetry_enabled else None),
                            "power_budget_w": (optimizer.gamma602_trial_watts if trial_602
@@ -5110,6 +5127,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             if not applied_ok:
                 # No response after dispatch is an unknown outcome. Keep the
                 # worker alive, with all evidence and further increases blocked.
+                if source == "rapid_ramp":
+                    rapid.stop("Request outcome unknown")
                 log_callback(f"{bitaxe_ip} -> Acknowledgement lost. Waiting for measured readback.", "warning")
                 return source != "crash_recovery", applied_msg
         return applied_ok, applied_msg
@@ -5131,6 +5150,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         )
         elapsed = time.monotonic() - pending["requested_monotonic"]
         if verified:
+            if pending["source"] == "rapid_ramp":
+                rapid.verified(OperatingPoint(pending["frequency_mhz"], pending["voltage_mv"]))
             routes.verified(OperatingPoint(pending["frequency_mhz"], pending["voltage_mv"]))
             history.note(now, "readback", OperatingPoint(pending["frequency_mhz"], pending["voltage_mv"]),
                          seconds=round(elapsed, 3), source=pending["source"])
@@ -5155,6 +5176,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             pending_setting_verification = None
 
         elif elapsed >= setting_verify_timeout:
+            rapid.stop("Readback timeout")
             routes.finish(now, False, "readback timeout")
             clean_climb.cancel("Readback timeout")
             optimizer.interrupted_target = None
@@ -5393,6 +5415,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             if metadata is not None:
                 metadata["load_guard"] = load_guard.status()
                 metadata["quick_recovery"] = dict(routes.status)
+                metadata["rapid_ramp"] = rapid.status
                 metadata["clean_restart"] = dict(clean_climb.status)
                 metadata["cooling"] = cooling_monitor.status()
                 metadata["emergency_pause"] = {
@@ -5501,6 +5524,23 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
 
     # Fixed auto-tuner sample interval (seconds)
     SAMPLE_INTERVAL = 5.0
+    rapid_samples = []
+    if (initial_write_source == "startup_recovery_profile" and startup_soak_required
+            and startup_soak_seconds >= 120 and not recent_recovery_state and not recovery_enforcement_required
+            and hypertune_mode == "active" and current_policy and optimizer.sustained_search
+            and active_commission_authorized and capability_control_authorized and not enforce_tiers
+            and supports_extended_limits(startup_system_info) and not optimizer.gamma602_search
+            and config.get("hypertune_recovery_resume_tuning", True)):
+        rapid.arm(
+            Path(history.path).with_suffix(".ramp.json"), now=time.time(), info=startup_system_info,
+            profiles=hardened_registry.status, limits=limits,
+            bounds=dict(safe=OperatingPoint(startup_hold_frequency, startup_hold_voltage),
+                        boundary=min_freq, min_mv=min_volt,
+                        coarse=min(config.get("hypertune_bridge_frequency_step_mhz", 5),
+                                   config.get("hypertune_coarse_frequency_step_mhz", 5)),
+                        fine=optimizer.policy.min_frequency_step_mhz,
+                        mv=min(config.get("voltage_step", 5), optimizer.policy.voltage_step_mv)),
+        )
 
     def _limit_edit_denial(point):
         if (recovering or not can_optimize_now or not recovery_tracker.can_optimize(now)
@@ -5525,6 +5565,68 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             verify_load=True,
         )
 
+    def _window_sample():
+        return {
+            "ts": now,
+            "temp": float(temp),
+            "vr_temp": float(vr_temp),
+            "asic_temp": float(temp),
+            "board_temp": float(temp2) if temp2 is not None else None,
+            "hash_rate": float(hash_rate),
+            "power": float(power_consumption),
+            "output_current_a": output_current_amps(info, current_policy),
+            "fan_speed": float(fan_speed) if fan_speed is not None else None,
+            "fan_rpm": float(fan_rpm_read) if fan_rpm_read is not None else None,
+            "fan_auto": fan_auto_read,
+            "domains": domains if isinstance(domains, list) else None,
+            "shares_accepted": shares_accepted,
+            "shares_rejected": shares_rejected,
+            "share_counts": _share_counters(info),
+            "hw_errors": hw_errors,
+            "error_rate_instant": error_rate_instant,
+            "frequency": float(freq_read) if freq_read is not None else None,
+            "core_voltage": float(core_volt_read) if core_volt_read is not None else None,
+            "error_pct": float(error_pct) if error_pct is not None else None,
+            "expected_hashrate": _coerce_float(info.get("expectedHashrate")),
+            "input_voltage_mv": input_voltage_read,
+            "weather_valid": bool(current_environment.get("valid")),
+            "outdoor_temperature_c": (
+                current_environment.get("temperature_c")
+                if current_environment.get("valid")
+                else None
+            ),
+            "outdoor_humidity_pct": (
+                current_environment.get("relative_humidity_pct")
+                if current_environment.get("valid")
+                else None
+            ),
+            "outdoor_dew_point_c": (
+                current_environment.get("dew_point_c")
+                if current_environment.get("valid")
+                else None
+            ),
+            "outdoor_apparent_temperature_c": (
+                current_environment.get("apparent_temperature_c")
+                if current_environment.get("valid")
+                else None
+            ),
+            "cloud_cover_pct": (
+                current_environment.get("cloud_cover_pct")
+                if current_environment.get("valid")
+                else None
+            ),
+            "shortwave_radiation_w_m2": (
+                current_environment.get("shortwave_radiation_w_m2")
+                if current_environment.get("valid")
+                else None
+            ),
+            "wind_speed_kmh": (
+                current_environment.get("wind_speed_kmh")
+                if current_environment.get("valid")
+                else None
+            ),
+        }
+
     def _reset_observation():
         nonlocal observation_window_seconds, observation_window_kind
         if observation_samples and len(observation_samples) < required_samples:
@@ -5534,6 +5636,81 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         observation_samples.clear()
         observation_window_seconds = None
         observation_window_kind = "qualification"
+
+    def _rapid_poll():
+        """The active worker remains the sole writer. Normal safety processing runs first."""
+        nonlocal current_frequency, current_voltage, last_setting_change_time, last_adjustment
+        nonlocal window_peak_a, window_slope_a, window_peak_w, window_slope_w
+        point = OperatingPoint(int(current_frequency), int(current_voltage))
+        _reset_observation()
+        window_hashrate_history.clear()
+        if (optimizer.maintenance or optimizer.handoff.requested
+                or live_limits and live_limits.status()["pending"]):
+            rapid.stop("Operator control took priority", failed=False)
+        elif (not can_optimize_now or recovering or not recovery_tracker.can_optimize(now)
+                or not active_commission_authorized or not capability_control_authorized
+                or recovery_tracker.runtime_max_frequency < max_freq or recovery_tracker.hold
+                or auto_recommission_pending or restart_started_at is not None or undervolt_mode
+                or error_recovery_mode or emergency.attempts or load_guard.strikes or load_guard.reason
+                or controller is not optimizer or not optimizer.sustained_search
+                or optimizer.role != TrialRole.CHAMPION or optimizer.pending_candidate
+                or optimizer.voltage_bridge_origin or routes.request_id or clean_climb.test_id
+                or timing_margin.pending_rollback or timing_margin.active_trial or timing_margin.derating
+                or cooling_monitor.warning or hardened_registry.last_error
+                or hardened_registry.verification_active(point)
+                or (hardened_registry.restore_request() or {}).get("status") not in (None, "completed", "cancelled")
+                or not _setting_matches(info, current_frequency, current_voltage, measured=True)
+                or not evaluate_recovery_health(info, expected_ghs_per_mhz * current_frequency,
+                    current_frequency, current_voltage, recovery_tracker.policy, current_policy)[0]
+                or _upward_write_denial(info, current_voltage, current_frequency, current_policy, {
+                    "max_temp": max_temp, "max_vr_temp": max_vr_temp, "hard_max_watts": max_watts,
+                    "min_input_voltage_mv": limits["input_mv"]}, verify_load=True)):
+            rapid.stop("Active status, protective checks or measured health changed")
+        if not rapid.active:
+            _publish_controller_state()
+            return False
+        sample = Reading.capture(now, info, point)
+        target = rapid.observe(sample, nominal=current_frequency * expected_ghs_per_mhz,
+                               limits=limits, min_mv=min_volt)
+        if not rapid.active:
+            rapid_samples.clear()
+            _publish_controller_state()
+            return False
+        rapid_samples.append(_window_sample())
+        if target is None:
+            _publish_controller_state()
+            return True
+        stats = _summarize_observation(rapid_samples)
+        stats.update(window_kind="rapid_ramp", window_duration_seconds=now - rapid_samples[0]["ts"],
+                     thermal_horizon_seconds=settle_time + max(refresh_interval, 180))
+        observation = _build_tuning_observation(stats, current_frequency, current_voltage)
+        denial = step_denial(observation, target, now=now, tracker=recovery_tracker, timing=timing_margin,
+                             optimizer=optimizer, limits=limits, bounds=rapid.bounds)
+        if denial or hardened_registry.verification_active(target):
+            rapid.stop(denial or "Profile verification pending")
+            _publish_controller_state()
+            return False
+        window_peak_a = observation.output_current_max_a
+        window_slope_a = observation.output_current_slope_a_per_min
+        window_peak_w = observation.peak_power_w
+        window_slope_w = observation.power_slope_w_per_min
+        rapid_samples.clear()
+        applied, detail = _apply_settings_logged(target.voltage_mv, target.frequency_mhz,
+                                                  "rapid_ramp", "Returning to a measured active baseline")
+        if applied:
+            last_setting_change_time = time.time()
+            current_frequency, current_voltage = target.frequency_mhz, target.voltage_mv
+            if rapid.active:
+                rapid.sent(target, last_setting_change_time)
+            last_adjustment = "Measured startup ramp"
+            optimizer.reset(target, last_adjustment)
+            timing_margin.note_external_action(target, last_adjustment)
+            hardened_registry.note_interruption(point, last_adjustment, fail_pending_tests=True, now=now)
+        else:
+            rapid.stop("Ramp setting request denied")
+            log_callback(detail, "warning")
+        _publish_controller_state()
+        return True
 
     def _check_update_handoff():
         handoff = optimizer.handoff
@@ -5612,6 +5789,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             _record_search_events(now)
             optimizer.handoff.begin_poll()
             if last_monitor_poll is not None and not 0 < now - last_monitor_poll <= MAX_POLL_GAP:
+                rapid.stop("Polling gap")
                 clean_climb.cancel("Polling gap")
                 _interrupt_comparison("Polling gap during comparison")
                 _reset_observation()
@@ -5811,6 +5989,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 boot_rollback.reset()
                 history.record(now, None, None, recovery=recovering, restarting=restart_started_at is not None)
                 routes.poll(now, None)
+                rapid.stop("Connection lost")
                 clean_climb.cancel("Connection lost")
                 _interrupt_comparison("API unavailable during comparison")
                 _reset_observation()
@@ -5948,6 +6127,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     and not timing_margin.active_trial):
                 confirmed_clock = _confirmed_clock(optimizer, info)
             work_stage = ("startup_soak" if not startup_soak_complete else
+                          "rapid_ramp" if rapid.active else
                           "error_recovery" if error_recovery_mode else
                           ramp_stage if current_frequency < min_freq else
                           "timing" if timing_margin.active_trial else
@@ -6064,6 +6244,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             if reconnect_status.rebooted:
                 boot_rollback.reset()
                 clean_climb.cancel("A new miner boot replaced the previous recovery")
+                rapid.stop("Miner rebooted")
                 history.invalidate()
                 if unexpected_reboot:
                     history.event(now, "unexpected_reboot", OperatingPoint(current_frequency, current_voltage))
@@ -6213,6 +6394,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 )
                 history.invalidate()
                 clean_climb.cancel("External settings change")
+                rapid.stop("External settings change")
                 log_callback(
                     f"{bitaxe_ip} -> External settings change detected; reconciled "
                     f"monitoring to {current_frequency}MHz/{current_voltage}mV.",
@@ -6800,6 +6982,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     now=now,
                 )
                 clean_climb.cancel("Fault recovery took priority")
+                rapid.stop("Fault recovery took priority")
                 restore_request = hardened_registry.request_recovery_restore(
                     OperatingPoint(
                         int(failed_frequency),
@@ -7396,6 +7579,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 _reset_observation()
                 stop_event.wait(SAMPLE_INTERVAL)
                 continue
+            if rapid.active and startup_soak_complete:
+                if _rapid_poll():
+                    stop_event.wait(3.0)
+                    continue
             if now < settle_until:
                 # Don't collect samples during settle time; let the miner stabilize
                 stop_event.wait(SAMPLE_INTERVAL)
@@ -7449,66 +7636,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
 
             # Collect a sample for the observation window
             _check_update_handoff()
-            observation_samples.append({
-                "ts": now,
-                "temp": float(temp),
-                "vr_temp": float(vr_temp),
-                "asic_temp": float(temp),
-                "board_temp": float(temp2) if temp2 is not None else None,
-                "hash_rate": float(hash_rate),
-                "power": float(power_consumption),
-                "output_current_a": output_current_amps(info, current_policy),
-                "fan_speed": float(fan_speed) if fan_speed is not None else None,
-                "fan_rpm": float(fan_rpm_read) if fan_rpm_read is not None else None,
-                "fan_auto": fan_auto_read,
-                "domains": domains if isinstance(domains, list) else None,
-                "shares_accepted": shares_accepted,
-                "shares_rejected": shares_rejected,
-                "share_counts": _share_counters(info),
-                "hw_errors": hw_errors,
-                "error_rate_instant": error_rate_instant,
-                "frequency": float(freq_read) if freq_read is not None else None,
-                "core_voltage": float(core_volt_read) if core_volt_read is not None else None,
-                "error_pct": float(error_pct) if error_pct is not None else None,
-                "expected_hashrate": _coerce_float(info.get("expectedHashrate")),
-                "input_voltage_mv": input_voltage_read,
-                "weather_valid": bool(current_environment.get("valid")),
-                "outdoor_temperature_c": (
-                    current_environment.get("temperature_c")
-                    if current_environment.get("valid")
-                    else None
-                ),
-                "outdoor_humidity_pct": (
-                    current_environment.get("relative_humidity_pct")
-                    if current_environment.get("valid")
-                    else None
-                ),
-                "outdoor_dew_point_c": (
-                    current_environment.get("dew_point_c")
-                    if current_environment.get("valid")
-                    else None
-                ),
-                "outdoor_apparent_temperature_c": (
-                    current_environment.get("apparent_temperature_c")
-                    if current_environment.get("valid")
-                    else None
-                ),
-                "cloud_cover_pct": (
-                    current_environment.get("cloud_cover_pct")
-                    if current_environment.get("valid")
-                    else None
-                ),
-                "shortwave_radiation_w_m2": (
-                    current_environment.get("shortwave_radiation_w_m2")
-                    if current_environment.get("valid")
-                    else None
-                ),
-                "wind_speed_kmh": (
-                    current_environment.get("wind_speed_kmh")
-                    if current_environment.get("valid")
-                    else None
-                ),
-            })
+            observation_samples.append(_window_sample())
 
             if len(observation_samples) < required_samples:
                 stop_event.wait(SAMPLE_INTERVAL)
@@ -10255,6 +10383,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             stop_event.wait(SAMPLE_INTERVAL)
 
     _record_search_events(time.time())
+    rapid.stop("Worker stopped", failed=False)
     routes.finish(time.time(), False, "worker stopped")
     history.event(time.time(), "controller_stop", OperatingPoint(current_frequency, current_voltage))
     history.close()

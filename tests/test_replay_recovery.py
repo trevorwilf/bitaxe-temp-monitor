@@ -81,3 +81,22 @@ class RecoveryReportTests(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError):
             recovery_report(missing, prior_end=3600, start=3600, until=7200)
         self.assertFalse(missing.exists())
+
+    def test_first_minute_and_hour_are_different_measurements(self):
+        goals = self.report()["milestones_ghs"]
+        self.assertEqual(goals[2000]["first_useful_minute"]["elapsed_seconds"], 3660)
+        self.assertEqual(goals[2000]["first_useful_hour"]["elapsed_seconds"], 7200)
+        self.assertEqual(goals[2100], {})
+        self.execute("DELETE FROM minutes WHERE minute=7200")
+        goals = self.report()["milestones_ghs"]
+        self.assertEqual(goals[2000]["first_useful_minute"]["end_epoch"], 7320)
+        self.assertNotIn("first_useful_hour", goals[2000])
+
+    def test_rejects_mixed_counters_and_rounding_cannot_create_a_milestone(self):
+        self.execute("UPDATE minutes SET payload=json_set(payload, '$.pool_gh', 119999.99) WHERE minute=7200")
+        self.execute("UPDATE minutes SET payload=json_set(payload, '$.rejected', 1) WHERE minute=7260")
+        self.execute("UPDATE minutes SET payload=json_set(payload, '$.counter_seconds', 59.9) WHERE minute=7320")
+        self.execute("UPDATE minutes SET payload=json_set(payload, '$.tracked', 20) WHERE minute=7380")
+        goals = self.report()["milestones_ghs"]
+        self.assertEqual(goals[2000]["first_useful_minute"]["end_epoch"], 7500)
+        self.assertNotIn("first_useful_hour", goals[2000])

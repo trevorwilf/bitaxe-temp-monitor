@@ -2028,6 +2028,13 @@ class HypertuneController:
         self, observation: TuningObservation, for_voltage: bool = False
     ) -> dict:
         """Evaluate all exploration gates instead of stopping at the first one."""
+        return self._load_checks(observation, for_voltage, "qualification")
+
+    def ramp_preflight(self, observation: TuningObservation) -> dict:
+        """Screen transit telemetry without making it optimizer evidence."""
+        return self._load_checks(observation, False, "rapid_ramp")
+
+    def _load_checks(self, observation, for_voltage, required_kind):
         gates = []
         cooling_pressure = self._cooling_pressure(observation)
         self.last_cooling_pressure = cooling_pressure
@@ -2054,7 +2061,7 @@ class HypertuneController:
         gates.extend(self._current_safety_gates(observation))
         gate(
             "qualification_window",
-            observation.window_kind == "qualification",
+            observation.window_kind == required_kind,
             "short diagnostic windows cannot qualify optimizer evidence",
         )
         gate("telemetry_valid", observation.valid, "observation telemetry must be valid")
