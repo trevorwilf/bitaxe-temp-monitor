@@ -62,6 +62,54 @@ def tick(c, f, v=None, *, cap=900, target=None, **changes):
 
 
 class Gamma602Tests(unittest.TestCase):
+    def test_commissioned_floor_only_keeps_the_exact_lower_602_setting(self):
+        info = device(frequency=525, actualFrequency=525, coreVoltage=1250, coreVoltageActual=1246)
+        anchor = OperatingPoint(530, 1250)
+        choose = autotune._commissioned_602_floor
+        self.assertEqual(choose(info, anchor, 525, 525), OperatingPoint(525, 1250))
+        for change in (dict(frequency=530), dict(coreVoltage=1245), dict(frequency=520),
+                       dict(boardVersion="601"), dict(ASICModel="BM1366"), dict(version="v3.0.0")):
+            with self.subTest(change=change):
+                self.assertIsNone(choose(dict(info, **change), anchor, 525, 525))
+        self.assertIsNone(choose(info, None, 525, 525))
+        self.assertIsNone(choose(info, anchor, 525, 520))
+        self.assertIsNone(choose(info, OperatingPoint(535, 1250), 525, 525))
+
+    def test_commissioned_worker_starts_without_raising_clock_after_a_hold(self):
+        with tempfile.TemporaryDirectory() as directory:
+            miner = config._new_miner("Gamma", "192.0.2.6", "Test 602", "02:00:00:00:00:06")
+            miner.update(mode="active", enabled=True, min_freq=525, max_freq=900,
+                         start_freq=530, min_volt=1150, max_volt=1250, start_volt=1250,
+                         recovery_freq=525, recovery_volt=1150, max_temp=65,
+                         max_vr_temp=80, max_error_pct=1, max_watts=28, hard_max_watts=30)
+            cfg = config.get_default_config()
+            cfg.update(miners=[miner], logs_dir=directory, frequency_step=5,
+                       hypertune_require_commission_for_active=True, recovery_safe_start_enabled=True,
+                       recovery_startup_soak_seconds=120, hypertune_structured_logging_enabled=False,
+                       weather_tracking_enabled=False, enforce_safe_pairing=False)
+            info = device(macAddr=miner["mac"], frequency=525, actualFrequency=525,
+                          coreVoltage=1250, coreVoltageActual=1246, sharesAccepted=10,
+                          sharesRejected=0, uptimeSeconds=12000, errorPercentage=.8,
+                          hashrateMonitor={"asics": [{"domains": [270] * 4}]})
+            stop = threading.Event()
+            stop.wait = lambda seconds: stop.set()
+            anchor = OperatingPoint(530, 1250)
+            with (patch.multiple(autotune, load_config=lambda: cfg, configure_weather=lambda *_: None,
+                                 get_weather_snapshot=lambda *_: {}, get_system_info=lambda *_: info.copy(),
+                                 get_asic_info=lambda *_: dict(defaultFrequency=525, defaultVoltage=1150),
+                                 _load_commission_receipt=lambda path: ({}, None),
+                                 _validate_commission_receipt=lambda *a, **kw: (anchor, []),
+                                 send_alert=lambda *_: None),
+                  patch("autotune.apply_system_settings", return_value=(True, "ok")) as write,
+                  patch("autotune.requests.sessions.Session.request", side_effect=AssertionError("network"))):
+                autotune.monitor_and_adjust(
+                    miner["ip"], "Gamma", 5, lambda *_: None,
+                    525, 900, 1150, 1250, 65, 28, 530, 1250, 80, miner["mac"], miner["nickname"], stop)
+            self.assertEqual(write.call_count, 1)
+            self.assertEqual(write.call_args.args[1:3], (1250, 525))
+            self.assertEqual(write.call_args.kwargs["expected_before"], OperatingPoint(525, 1250))
+            self.assertTrue(write.call_args.kwargs["reduction_only"])
+
     def test_scope_and_qualification_version(self):
         c = tuner()
         self.assertIsNone(resolve_output_current_policy(device()))

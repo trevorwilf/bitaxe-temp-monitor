@@ -1033,6 +1033,26 @@ def _auto_recommission_retry_delay(
     return min(maximum, base * (2**exponent))
 
 
+def _commissioned_602_floor(info, anchor, minimum, recovery_frequency):
+    """Never raise a 602 by one clock step merely to restart its worker.
+
+    Called only after validating the commissioning receipt. This selects a
+    lower startup request, with the usual authorization, write and soak.
+    It grants no checkpoint or change of voltage.
+    """
+    if not isinstance(info, dict) or not anchor or minimum != recovery_frequency:
+        return None
+    context = capability_context(info)
+    if (context.get("capability_id") != "bitaxe-gamma-600"
+            or str(context.get("board_version")) != "602"
+            or str(context.get("asic_model")).upper() != "BM1370"
+            or context.get("asic_count") != 1 or context.get("firmware_major") != 2
+            or anchor.frequency_mhz != minimum + 5
+            or info.get("frequency") != minimum or info.get("coreVoltage") != anchor.voltage_mv):
+        return None
+    return OperatingPoint(int(minimum), anchor.voltage_mv)
+
+
 def _validate_live_active_bridge_point(
     system_info: dict,
     *,
@@ -4631,6 +4651,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 "warning",
             )
     elif hypertune_mode == "active" and active_anchor is not None:
+        startup_floor = _commissioned_602_floor(
+            active_system_info, active_anchor, min_freq, recovery_frequency
+        ) if not recent_recovery_state else None
         live_bridge_point, live_bridge_reasons = _validate_live_active_bridge_point(
             active_system_info,
             commissioned_anchor=active_anchor,
@@ -4641,7 +4664,19 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             max_power_w=max_watts,
             max_vr_temperature_c=max_vr_temp,
         )
-        if live_bridge_point is not None:
+        if startup_floor is not None:
+            current_frequency = startup_floor.frequency_mhz
+            current_voltage = startup_floor.voltage_mv
+            initial_write_source = "commissioned_floor"
+            _event("commissioned_floor_start", {
+                "point": startup_floor.as_dict(), "commissioned_anchor": active_anchor.as_dict(),
+            })
+            log_callback(
+                f"{bitaxe_ip} -> Starting the 602 at its existing minimum clock "
+                f"{current_frequency}MHz/{current_voltage}mV. Startup health checks required.",
+                "info",
+            )
+        elif live_bridge_point is not None:
             current_frequency = live_bridge_point.frequency_mhz
             current_voltage = live_bridge_point.voltage_mv
             active_resume_live = True
@@ -5052,9 +5087,11 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             expected_mac=normalized_mac,
             expected_context_fingerprint=capability_assessment.context.get("fingerprint"),
             expected_before=(OperatingPoint(int(current_frequency), int(current_voltage))
-                             if trial_602 or source in {"hardened_recovery_restore", "maintenance_park", "rapid_ramp"} else None),
+                             if trial_602 or source in {"hardened_recovery_restore", "maintenance_park",
+                                                       "rapid_ramp", "commissioned_floor"} else None),
             reduction_only=(
-                source in {"timing_episode_deadline", "instantaneous_safety", "crash_recovery", "maintenance_park"}
+                source in {"timing_episode_deadline", "instantaneous_safety", "crash_recovery",
+                           "maintenance_park", "commissioned_floor"}
                 or (source == "timing_margin" and frequency < current_frequency and core_voltage <= current_voltage)
             ),
             safety_limits={"max_temp": max_temp - asic_reserve,
@@ -5469,7 +5506,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     # ---- Settling + observation window ----
     last_setting_change_time = time.time()
     startup_soak_required = (
-        (safe_start_enabled or active_resume_live)
+        (safe_start_enabled or active_resume_live or initial_write_source == "commissioned_floor")
         and hypertune_mode not in {"observe", "commission"}
         and (
             hypertune_mode == "active"
