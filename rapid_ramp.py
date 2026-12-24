@@ -17,6 +17,9 @@ from performance import MAX_POLL_GAP, pool_disconnected
 from recovery_routes import restore_step_allowed
 
 
+PREPARATION_GRACE_SECONDS = 30
+
+
 def _positive(n):
     return type(n) in (int, float) and isfinite(n) and n > 0
 
@@ -458,25 +461,40 @@ class RapidRamp:
         rows = self.samples
         elapsed = sample.at - self.requested_at
         error_limit = limits["error_pct"]
-        if len(rows) >= 3 and min(x.error for x in rows[-3:]) > error_limit:
+        # Only a measured voltage correction at the recovery clock can wait
+        # out marginal errors. Never extend the grace on a new warning.
+        point = step.point
+        target = self.path[self.index + 1].point if self.index + 1 < len(self.path) else None
+        preparing = (target is not None
+                     and point.frequency_mhz == target.frequency_mhz == self.path[0].point.frequency_mhz
+                     and point.voltage_mv < target.voltage_mv <= min_mv
+                     and target.voltage_mv - point.voltage_mv <= 5)
+        grace = (preparing and elapsed < PREPARATION_GRACE_SECONDS
+                 and max(x.error for x in rows) <= min(2.0, 2 * error_limit))
+        if not grace and len(rows) >= 3 and min(x.error for x in rows[-3:]) > error_limit:
             return self.stop("Persistent hardware errors")
         for goal in self.meter.add(sample, error_limit):
             result = self.meter.minutes[goal]
             self.history.note(sample.at, "ramp_minute", sample.point, target_ghs=goal,
                               seconds=result["elapsed_seconds"], ghs=result["ghs"],
                               firmware_ghs=result["firmware_ghs"], accepted=result["accepted"])
-        self.reason = "Checking measured work"
+        self.reason = ("Holding clock for voltage preparation errors to settle"
+                       if grace and sample.error > error_limit else "Checking measured work")
         if len(rows) < 4:
             return None
         error = mean(x.error for x in rows)
         work = mean(x.ghs for x in rows)
         balance = _balance(rows)
         recent = max(x.error for x in rows[-2:])
-        if (work < nominal * .8 or balance < .55
-                or error > error_limit and (elapsed >= 24 or recent > error_limit)):
+        if work < nominal * .8 or balance < .55:
             return self.stop("Impaired hashrate, domains or error rate")
-        preparing = step.point.voltage_mv < min_mv and step.point.frequency_mhz == self.path[0].point.frequency_mhz
-        error_cap = error_limit * (.85 if preparing else .5)
+        if error > error_limit or recent > error_limit:
+            if grace:
+                self.reason = "Holding clock for voltage preparation errors to settle"
+                return None
+            if error > error_limit and (elapsed >= 24 or recent > error_limit):
+                return self.stop("Impaired hashrate, domains or error rate")
+        error_cap = error_limit if preparing else error_limit * .5
         # A slow response can extend the dwell. Extra headroom can never
         # increase the measured step or reduce a hard limit.
         dwell = step.seconds

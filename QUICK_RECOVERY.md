@@ -43,10 +43,24 @@ intervening timing floor and cooldown. Only a single clock or voltage
 change can be sent at a time. Low-load clock steps can be up to 25 MHz.
 At the tuning minimum they taper to at most 5 MHz. Voltage steps are at
 most 5 mV. Current, power, input, temperature, domain, pool, motion and
-recovery checks can stop any move. A brief error spike extends the wait
-and remains in the average. Each advance needs accepted work. Arrival
+recovery checks can stop any move. Each advance needs accepted work. Arrival
 starts a new full tuning baseline. Short ramp samples never count toward
 a tier, a checkpoint or a reboot test.
+
+During replay, only voltage preparation at the recovery clock gets extra
+time for hardware errors to settle. The next measured move must keep the
+clock fixed and raise voltage by at most 5 mV, no higher than the tuning
+minimum. For the first 30 seconds at that step, even three consecutive
+warnings can settle if no sample exceeds twice the configured error limit
+or 2%, whichever is lower. A new warning never restarts the timer. The
+worker retains every reading. The mean, both latest readings and the
+fresh check immediately before the write must all meet the configured
+limit. Persistent errors still end the ramp.
+
+At the tuning voltage minimum and before any clock increase, the stricter
+half-limit average and ordinary stop rules apply. The grace period never
+applies to a hardware fault, missing work or a protective limit. It does
+not change which supervised traces qualify or clear an earlier failure.
 
 The operator evidence file lives beside the miner's performance database.
 Replace the SQLite file suffix with `.ramp.json` for its name. Version 1
