@@ -10,12 +10,14 @@ from pathlib import Path
 # Compare the installed and replacement checkers without importing a second
 # controller or disclosing telemetry and settings to the deploy command.
 CHECKERS = {
-    "autotune.py": ("_validated_checkpoint", "_upward_write_denial", "_setting_matches",
+    "autotune.py": ("_validated_checkpoint", "_checkpoint_power_limit_w", "_exploration_budget",
+                    "_get_first_float", "_upward_write_denial", "_setting_matches",
                     "_validate_commission_receipt", "bind_history_settings", "history_context"),
     "hypertune.py": ("MEASUREMENT_CRITERIA_VERSION",),
     "recovery.py": ("evaluate_recovery_health", "authorize_candidate", "input_voltage_mv"),
     "timing_margin.py": ("resume_allowed", "minimum_voltage_for_frequency"),
-    "capabilities.py": ("assess_output_current", "capability_context", "output_current_amps",
+    "capabilities.py": ("GAMMA_REFERENCE_W", "GAMMA_EXTENDED_W", "supports_extended_limits",
+                        "assess_output_current", "capability_context", "output_current_amps",
                         "resolve_output_current_policy", "clock_matches"),
     "performance.py": ("pool_disconnected",),
     "safety_governor.py": ("power_fractions", "high_fan_duty"),

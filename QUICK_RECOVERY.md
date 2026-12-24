@@ -74,6 +74,12 @@ checkpoint startup. The new controller repeats startup health checks.
 Failure after replacement requires inspection. The script never attempts
 another deployment or a miner reboot.
 
+The power row compares the live reading with the strict reconnect ceiling.
+An extended-budget Gamma 601 without cooling pressure can use up to 97%
+of its budget for a same-boot reconnect. Other supported cases retain the
+95% cap. A lower trial or hard limit takes priority. At the ceiling the
+worker must wait. Saving a checkpoint alone does not confirm readiness.
+
 Only selected workers are checked. A shared controller replacement interrupts
 all its workers. The current 601 supports same-boot checkpoints. The two
 602s lack the required current telemetry and follow normal startup. A build

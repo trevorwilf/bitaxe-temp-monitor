@@ -1,5 +1,6 @@
 """No network, rollout commands or device I/O are used in these tests."""
 from copy import deepcopy
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -7,6 +8,39 @@ import autotune
 from handoff import UpdateHandoff, validator_id
 from hypertune import OperatingPoint
 import prepare_update as gate
+
+
+class CheckpointPowerTests(unittest.TestCase):
+    def setUp(self):
+        self.info = dict(ASICModel="BM1370", boardVersion="601", version="v2.15.4",
+                         miningPaused=False, maxPower=40, fanspeed=60)
+        self.policy = SimpleNamespace(fan_telemetry_enabled=True, cooling_pressure_enabled=True,
+                                      cooling_pressure_fan_pct=90, max_power_fraction=.99,
+                                      cooling_pressure_max_power_fraction=.99)
+
+    def ceiling(self, budget=44, hard=44.5):
+        return autotune._checkpoint_power_limit_w(
+            self.info, dict(power_w=budget, hard_power_w=hard), self.policy)
+
+    def test_extended_ceiling_needs_supported_601_and_explicit_extended_budget(self):
+        self.assertAlmostEqual(self.ceiling(), 42.68)
+        self.assertAlmostEqual(self.ceiling(40), 38)
+        self.assertEqual(autotune._exploration_budget(self.info, 44), 40)
+        for field, value in (("boardVersion", "602"), ("version", "v2.15.3"),
+                             ("maxPower", 44), ("ASICModel", "other"), ("miningPaused", None),
+                             ("fanspeed", None), ("fanspeed", 0), ("fanspeed", 101)):
+            with self.subTest(field=field), patch.dict(self.info, {field: value}):
+                self.assertAlmostEqual(self.ceiling(), 41.8)
+
+    def test_tighter_limits_and_high_fan_keep_their_reserve(self):
+        self.assertEqual(self.ceiling(hard=41), 41)
+        self.policy.max_power_fraction = .90
+        self.assertAlmostEqual(self.ceiling(), 39.6)
+        self.policy.max_power_fraction = .99
+        self.info["fanspeed"] = 100
+        self.assertAlmostEqual(self.ceiling(), 41.8)
+        self.policy.cooling_pressure_max_power_fraction = .85
+        self.assertAlmostEqual(self.ceiling(), 37.4)
 
 
 class HandoffTests(unittest.TestCase):

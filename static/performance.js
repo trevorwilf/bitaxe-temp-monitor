@@ -194,7 +194,7 @@
                     h.ready ? 'Waiting for fresh live checks' : h.reason);
                 if (ready) setTimeout(() => { label.textContent = 'Waiting for fresh live checks'; }, left);
                 if (h.point) row(control, 'Update setting', clean(h.tier) + ' · ' + point(h.point));
-            } else if (enabled) add(control, 'p', p.checkpoint_ready ? 'Resume checkpoint verified.' :
+            } else if (enabled) add(control, 'p', p.checkpoint_ready ? 'Checkpoint saved. Prepare for update to verify live conditions.' :
                 m.checkpoint_supported === false ? 'Holding after return. This miner requires normal startup checks.' :
                 'Waiting for a healthy baseline. Safety checks remain active. No restart is requested.');
         }
@@ -233,8 +233,13 @@
             if (m.work_stage) row(control, 'Current task', clean(m.work_stage));
             row(control, clean(m.window_kind) + ' samples', m.samples + ' / ' + m.required_samples);
             row(control, 'Live clock / VCORE', number(m.actual_frequency_mhz, 1, ' MHz') + ' / ' + number(m.actual_voltage_mv, 0, ' mV'));
-            row(control, 'Resume checkpoint', p.checkpoint_ready ? 'Verified' :
+            row(control, 'Resume checkpoint', p.checkpoint_ready ? 'Saved' :
                 m.checkpoint_supported === false ? 'Normal startup required' : 'Collecting evidence');
+            if (m.checkpoint_supported && Number.isFinite(m.checkpoint_power_limit_w)) {
+                row(control, 'Live / reconnect power', number(m.watts, 2, ' W') +
+                    ' / < ' + number(m.checkpoint_power_limit_w, 2, ' W'),
+                    m.watts >= m.checkpoint_power_limit_w);
+            }
         }
         if (g.reason) row(control, 'Recovery clearance', (g.clear_windows || 0) + ' / 2 windows');
         const recovery = state.quick_recovery;

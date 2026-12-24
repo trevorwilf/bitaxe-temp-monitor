@@ -1152,6 +1152,22 @@ def _hashrate_basis(info, current_frequency):
     return int(expected), gamma_rate or 2.04
 
 
+def _checkpoint_power_limit_w(info, limits, timing_policy):
+    """Strict ceiling for reattaching without a write on the same miner boot."""
+    budget = limits["power_w"]
+    fan = _get_first_float(info, ("fanspeed", "fanSpeed"))
+    pressure = high_fan_duty(timing_policy, fan)
+    trial = (timing_policy.cooling_pressure_max_power_fraction if pressure
+             else timing_policy.max_power_fraction)
+    # _exploration_budget admits >40 W only after a per-miner live opt-in.
+    # Reconfirm the board and firmware on this poll. Keep the usual reserve
+    # under cooling pressure, and never relax a more restrictive trial cap.
+    fan_known = not timing_policy.fan_telemetry_enabled or (fan is not None and 0 < fan <= 100)
+    extended = (fan_known and not pressure and GAMMA_REFERENCE_W < budget <= GAMMA_EXTENDED_W
+                and supports_extended_limits(info))
+    return min(limits["hard_power_w"], budget * min(0.97 if extended else 0.95, trial))
+
+
 def _validated_checkpoint(proof, info, *, now, tracker, timing, bounds, limits, policy, weather,
                           evidence=None):
     """Reattach only to the same uninterrupted miner boot and exact live pair."""
@@ -1206,17 +1222,20 @@ def _validated_checkpoint(proof, info, *, now, tracker, timing, bounds, limits, 
     old_weather = _coerce_float(proof.get("weather"))
     if old_weather is not None and live_weather is not None and live_weather > old_weather + 5:
         return None, "outdoor conditions warmed since checkpoint"
-    # Keep the separate restart reserve and honor any tighter live trial limit.
-    fan = _get_first_float(info, ("fanspeed", "fanSpeed"))
-    fraction = (timing.policy.cooling_pressure_max_power_fraction
-                if high_fan_duty(timing.policy, fan) else timing.policy.max_power_fraction)
+    power_limit = _checkpoint_power_limit_w(info, limits, timing.policy)
+    watts = _coerce_float(info.get("power"))
+    if evidence is not None:
+        evidence["checkpoint_power_limit_w"] = power_limit
+    if watts is None or watts <= 0 or isinstance(info.get("power"), bool):
+        return None, "live checkpoint power unavailable"
+    if watts >= power_limit:
+        return None, f"live power {watts:.3f} W must be below {power_limit:g} W to reconnect"
     if (_upward_write_denial(info, v, f, policy, {
             "max_temp": min(limits["asic_c"] - 4, float(proof["asic"]) + 5),
             "max_vr_temp": min(limits["vr_c"] - 6, float(proof["vr"]) + 5),
-            "hard_max_watts": limits["power_w"] * min(0.95, fraction),
+            "hard_max_watts": power_limit,
             "min_input_voltage_mv": tracker.policy.min_input_voltage_mv,
-    }, verify_load=True) or not 0 < (output_current_amps(info, policy) or 0) < policy.warning_a * 0.98
-            or (_coerce_float(info.get("power")) or 0) <= 0):
+    }, verify_load=True) or not 0 < (output_current_amps(info, policy) or 0) < policy.warning_a * 0.98):
         return None, "insufficient live thermal or electrical headroom"
     if rate is None or rate < required:
         # Only a marginal work shortfall with every other check already
@@ -5887,6 +5906,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         "pool_disconnected": pool_disconnected(info), "recovery": recovering,
                         "startup_soak": not startup_soak_complete,
                         "checkpoint_supported": bool(current_policy),
+                        "checkpoint_power_limit_w": (
+                            _checkpoint_power_limit_w(info, limits, timing_margin.policy)
+                            if current_policy else None),
                         "uptime_seconds": _coerce_float(info.get("uptimeSeconds")),
                         "startup_remaining_seconds": (0 if startup_soak_complete else max(
                             0, math.ceil(startup_soak_seconds - (now - (startup_healthy_since or now))))),

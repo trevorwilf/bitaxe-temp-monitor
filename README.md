@@ -1190,10 +1190,15 @@ When a controller restarts, a checkpoint can avoid an unnecessary downclock
 only after three consecutive full qualifying windows at the same champion.
 The evidence expires in ten minutes and is consumed once. Device identity,
 firmware, policy, uptime, readback, current, domains, yield, errors and thermal
-headroom must all still agree. Reattaching after a restart requires power
-below the tighter of the applicable trial limit and 95% of the budget. This
-restart check does not cap a running trial. The healthy startup soak still
-runs. Recovery holds, failed points and pending reductions take priority.
+headroom must all still agree. Reattaching to an uninterrupted miner boot
+requires measured power strictly below the applicable trial limit, the
+hard limit and 95% of the budget. A verified Gamma 601 with an explicitly
+enabled extended budget above 40 W can use 97% for this no-write reconnect
+when free of cooling pressure. On a 44 W budget with a 99% trial limit,
+that means below 42.68 W. The tighter trial and hard limits always apply.
+The worker reports the ceiling in `telemetry.checkpoint_power_limit_w`.
+A physical miner restart invalidates the checkpoint. The healthy startup
+soak, recovery holds, failed points and pending reductions still apply.
 
 Active mode saves a pending protective reduction in the per-device timing state.
 If an acknowledgement is lost or the settings do not change, the worker keeps

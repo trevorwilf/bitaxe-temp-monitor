@@ -720,6 +720,81 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.writes, [], self.messages[-8:])
         self.assertTrue(any("Verified live checkpoint" in m for m in self.messages))
 
+    def seed_extended_checkpoint(self):
+        self.miner.update(max_watts=44, gamma601_live_budget_w=44, hard_max_watts=44.5)
+        self.miner["policy_overrides"].update(
+            hypertune_timing_max_power_fraction=.99,
+            regulator_current_warning_a=29.5, regulator_current_hard_limit_a=29.8)
+        self.info.update(version="v2.15.4", maxPower=40, power=42.35)
+        self.seed_checkpoint()
+        self.cfg["recovery_startup_soak_seconds"] = 360
+        self.info.update(current=28125)
+
+    def test_extended_checkpoint_reattaches_without_writing_or_restarting(self):
+        self.seed_extended_checkpoint()
+        self.run_polls(4)
+        self.assertFalse(self.writes or self.restarts or self.pauses, self.messages[-8:])
+        self.assertTrue(any("Verified live checkpoint" in m for m in self.messages))
+        self.assertFalse(any("startup health soak verified" in m for m in self.messages))
+
+    def test_extended_checkpoint_rejects_exact_ceiling(self):
+        self.seed_extended_checkpoint()
+        self.info["power"] = 42.68
+        self.run_polls(3)
+        self.assertEqual(self.writes, [(800, 1175)], self.messages[-8:])
+        self.assertTrue(any("must be below 42.68 W" in m for m in self.messages))
+
+    def test_extended_checkpoint_still_needs_current_margin(self):
+        self.seed_extended_checkpoint()
+        self.info["current"] = 28910
+        self.run_polls(3)
+        self.assertEqual(self.writes, [(800, 1175)], self.messages[-8:])
+        self.assertTrue(any("Checkpoint rejected" in m for m in self.messages))
+
+    def test_extended_checkpoint_never_applies_to_a_new_miner_boot(self):
+        self.seed_extended_checkpoint()
+        self.info["uptimeSeconds"] = 15
+        self.run_polls(3)
+        self.assertEqual(self.writes, [(800, 1175)], self.messages[-8:])
+        self.assertTrue(any("miner boot changed" in m for m in self.messages))
+
+    def test_operator_restart_after_extended_handoff_needs_full_silver_soak(self):
+        from profile_tiers import tier_status
+
+        self.seed_extended_checkpoint()
+        self.cfg.update(hardened_profile_auto_restart_tests_enabled=False,
+                        hardened_profile_post_restart_soak_seconds=900)
+        point = OperatingPoint(1050, 1250)
+        restart_at = None
+        levels = {}
+
+        def tick(_):
+            nonlocal restart_at
+            self.info["uptimeSeconds"] += 5
+            for key, registry in tuple(autotune._active_hardened_registries.items()):
+                if key not in autotune._active_hypertune_controllers:
+                    continue
+                if not levels:
+                    autotune.request_maintenance(key, True)
+                    registry.mark_optimizer_qualified(
+                        point, "maximum", summary={"robust_hashrate_ghs": 2130},
+                        environment_bucket="test", session_id="test", criteria_version="test",
+                        now=self.now)
+                tier = tier_status(registry._profile(point), registry.policy, self.now)
+                levels.setdefault(tier["name"], self.now)
+                if restart_at is None and tier["streak_seconds"] >= 7200:
+                    self.assertEqual(tier["name"], "bronze")
+                    self.assertEqual(tier["verified_restarts"], 0)
+                    restart_at = self.now
+                    autotune._register_planned_restart(self.miner["ip"], operator=True)
+                    self.info["uptimeSeconds"] = 1
+
+        self.run_polls(1870, on_poll=tick)
+        self.assertIsNotNone(restart_at, self.messages[-6:])
+        self.assertIn("silver", levels, self.messages[-6:])
+        self.assertGreaterEqual(levels["silver"] - restart_at, 900)
+        self.assertFalse(self.writes or self.restarts or self.pauses)
+
     def test_live_checkpoint_honors_tighter_trial_limit(self):
         self.miner["policy_overrides"]["hypertune_timing_max_power_fraction"] = 0.75
         self.seed_checkpoint()
