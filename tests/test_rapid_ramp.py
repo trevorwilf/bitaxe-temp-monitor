@@ -525,7 +525,22 @@ class ReturnWorkerTests(unittest.TestCase):
         self.assertEqual([r.phase for r in ramps], ["cancelled", "completed"],
                          ([r.status for r in ramps], worker.writes, worker.messages[-6:]))
         self.assertEqual(ramps[1].path[0].point, OperatingPoint(900, 1175))
+        self.assertGreaterEqual(ramps[1].started - gap[-1], 180)
         self.assertEqual(worker.writes[:11], self.chain)
+
+    def test_a_burst_of_gaps_waits_for_steady_contact_and_uses_one_retry(self):
+        gaps = []
+
+        def burst(worker):
+            worker.read = lambda: worker.info.copy()
+            if worker.info["frequency"] >= 850 and len(gaps) < 10 and (not gaps or worker.now - gaps[-1] >= 100):
+                gaps.append(worker.now)
+                worker.read = lambda: None
+        worker, ramps = self.run_worker(430, on_poll=burst)
+        self.assertEqual(len(gaps), 10)
+        self.assertEqual([r.phase for r in ramps], ["cancelled", "completed"],
+                         ([r.status for r in ramps], worker.writes, worker.messages[-6:]))
+        self.assertGreaterEqual(ramps[1].started - gaps[-1], 180)
 
     def test_pool_loss_in_a_running_worker_leads_to_one_return(self):
         cut, off = [], dict(hashRate=0, temp=-1, vrTemp=16, power=5, current=-300, actualFrequency=50,

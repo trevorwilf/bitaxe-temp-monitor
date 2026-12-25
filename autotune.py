@@ -5573,6 +5573,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     return_until = 0.0
     return_retries = 0
     return_after = None  # Wait until the ordinary climb has passed this failed step.
+    return_quiet = 0.0   # Wait for steady contact, so a burst of gaps costs one retry.
 
     def _ramp_supported():
         return bool(hypertune_mode == "active" and current_policy and optimizer.sustained_search
@@ -5604,6 +5605,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         """Plan once, after every hold from the interruption has cleared."""
         nonlocal rapid, return_until, return_after
         point = OperatingPoint(int(current_frequency), int(current_voltage))
+        if now < return_quiet:
+            return
         if return_after is not None and not (point.frequency_mhz > return_after.frequency_mhz
                                              or point.voltage_mv > return_after.voltage_mv):
             return
@@ -6081,6 +6084,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 history.record(now, None, None, recovery=recovering, restarting=restart_started_at is not None)
                 routes.poll(now, None)
                 rapid.stop("Connection lost")
+                return_quiet = now + 180
                 clean_climb.cancel("Connection lost")
                 _interrupt_comparison("API unavailable during comparison")
                 _reset_observation()
