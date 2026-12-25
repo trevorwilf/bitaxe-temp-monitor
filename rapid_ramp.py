@@ -23,6 +23,7 @@ ROUTE_DAYS = 14
 TARGET_DAYS = 7
 ROUTE_DWELL_SECONDS = 15
 FAILED_STEP_SECONDS = 86400
+QUALIFIED_TARGET_WINDOWS = 12
 NETWORK_INTERRUPTIONS = ("Connection lost", "Polling gap", "Pool lost")
 
 
@@ -542,12 +543,17 @@ class RapidRamp:
                 error = (p.get("performance") or {}).get("error_pct_p50")
                 if type(error) in (int, float):
                     errors[point] = error
-                if (p["tier"]["name"] in {"bronze", "silver", "gold", "platinum"}
-                        and p["tier"]["best_seconds"] >= 1800 and not p["restart_tests"]["pending"]
-                        and not p["recovery_tests"]["pending"] and point.frequency_mhz >= bounds["boundary"]
-                        and point in found and found[point]["recent"] >= 3 and found[point]["ghs"] >= 2000):
+                # The optimizer has compared and confirmed this pair, but the search
+                # moved on before 30 unbroken minutes. Ask for more windows instead.
+                tiered = (p["tier"]["name"] in {"bronze", "silver", "gold", "platinum"}
+                          and p["tier"]["best_seconds"] >= 1800)
+                needed = 3 if tiered else QUALIFIED_TARGET_WINDOWS
+                if ((tiered or p.get("level") == "optimizer_qualified" and not (p.get("failures") or {}).get("count"))
+                        and not p["restart_tests"]["pending"] and not p["recovery_tests"]["pending"]
+                        and point.frequency_mhz >= bounds["boundary"] and point in found
+                        and found[point]["recent"] >= needed and found[point]["ghs"] >= 2000):
                     targets.append(point)
-            _require(targets, "no recent Bronze baseline")
+            _require(targets, "no recent qualified baseline")
             route = proven_route(start, found, targets, errors, bounds=bounds,
                                  error_limit=limits["error_pct"], allowed=allowed, barred=barred)
             _require(2 <= len(route) <= 200, "no reachable proven baseline")

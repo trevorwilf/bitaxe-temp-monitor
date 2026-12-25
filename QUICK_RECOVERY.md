@@ -85,9 +85,10 @@ ordinary climb in charge.
 
 The worker plans once, after every hold from the interruption has cleared:
 
-- The target is the fastest reachable Bronze or better setting with at least
-  three qualified windows in the last seven days and room below the ramp's
-  current, power and temperature stops.
+- The target is the fastest reachable setting with room below the ramp's
+  current, power and temperature stops. It must be Bronze or better with at
+  least three qualified windows in the last seven days, or confirmed by the
+  optimizer with at least twelve and no recorded failure.
 - Every step must be a setting with qualified windows on the same setup in the
   last 14 days. Below the tuning range, a voltage step can also rely on a higher
   proven clock at that voltage. Learned minimums and cooldowns still apply.

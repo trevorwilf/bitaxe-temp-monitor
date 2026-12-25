@@ -331,10 +331,21 @@ class ProvenReturnTests(unittest.TestCase):
                        dict(restart_tests=dict(pending=1)), dict(recovery_tests=dict(pending=1))):
             with self.subTest(change=change):
                 self.profiles["profiles"] = [{**self.profile(1010, 1180), **change}]
-                self.assertEqual(self.plan()[0].reason, "no recent Bronze baseline")
+                self.assertEqual(self.plan()[0].reason, "no recent qualified baseline")
         self.profiles["profiles"] = [self.profile(1010, 1180)]
         self.history.db.execute("UPDATE windows SET at=at-8*86400 WHERE freq=1010")
-        self.assertEqual(self.plan()[0].reason, "no recent Bronze baseline")
+        self.assertEqual(self.plan()[0].reason, "no recent qualified baseline")
+
+    def test_an_optimizer_qualified_target_needs_twelve_windows_and_no_failures(self):
+        pair = dict(self.profile(1010, 1180, "unrated", seconds=720), level="optimizer_qualified")
+        self.profiles["profiles"] = [self.profile(1000, 1175), pair]
+        self.assertEqual(self.plan()[1][-1], (1000, 1175))
+        self.windows(1010, 1180, 8)
+        self.assertEqual(self.plan()[1][-1], (1010, 1180))
+        for change in (dict(level="candidate"), dict(failures=dict(count=1)), dict(restart_tests=dict(pending=1))):
+            with self.subTest(change=change):
+                self.profiles["profiles"][1] = {**pair, **change}
+                self.assertEqual(self.plan()[1][-1], (1000, 1175))
 
     def test_high_load_other_setups_and_disabled_history_are_excluded(self):
         for column, value in (("peak", 28), ("watts", 42), ("asic", 60), ("vr", 80), ("ghs", 1800), ("context", "other")):
