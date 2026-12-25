@@ -5572,6 +5572,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     # to return. Zero leaves the ordinary climb in charge.
     return_until = 0.0
     return_retries = 0
+    return_after = None  # Wait until the ordinary climb has passed this failed step.
 
     def _ramp_supported():
         return bool(hypertune_mode == "active" and current_policy and optimizer.sustained_search
@@ -5601,15 +5602,18 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
 
     def _arm_return():
         """Plan once, after every hold from the interruption has cleared."""
-        nonlocal rapid, return_until
+        nonlocal rapid, return_until, return_after
         point = OperatingPoint(int(current_frequency), int(current_voltage))
+        if return_after is not None and not (point.frequency_mhz > return_after.frequency_mhz
+                                             or point.voltage_mv > return_after.voltage_mv):
+            return
         bounds = _ramp_bounds()
         if (load_guard.reason or load_guard.strikes or timing_margin.pending_rollback or timing_margin.active_trial
                 or timing_margin.derating or pending_setting_verification is not None or not can_optimize_now
                 or controller is not optimizer or optimizer.role != TrialRole.CHAMPION or optimizer.pending_candidate
                 or not _setting_matches(info, current_frequency, current_voltage, measured=True)):
             return
-        return_until = 0.0
+        return_until, return_after = 0.0, None
 
         def allowed(start, end):
             # The first voltage moves sit below the search floor. They are
@@ -6631,7 +6635,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 last_setting_change_time = now
                 rapid.stop("Pool lost")
                 if _ramp_supported():
-                    return_until, return_retries = now + 7200, 0
+                    return_until, return_retries, return_after = now + 7200, 0, None
                 cooling_monitor.reset()
             detection_grace_until = last_setting_change_time + max(settle_time, 60.0)
             crash_signal = recovery_tracker.inspect(
@@ -7669,8 +7673,11 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 _reset_observation()
                 stop_event.wait(SAMPLE_INTERVAL)
                 continue
-            if rapid.interrupted:
-                rapid.interrupted = False
+            if rapid.interrupted or rapid.proven and rapid.phase == "fallback":
+                # A short sample can fail by chance. A failed step stays barred. Once the
+                # ordinary climb has measured its way past it, plan the rest again.
+                return_after = None if rapid.interrupted else rapid.path[rapid.index].point
+                rapid.interrupted = rapid.proven = False
                 if return_retries < 5:
                     return_until, return_retries = now + 7200, return_retries + 1
             if now < return_until and not rapid.active and startup_soak_complete:

@@ -96,8 +96,10 @@ The worker plans once, after every hold from the interruption has cleared:
   before each write. Settings with low measured errors are preferred.
 
 A failed step is avoided for a day, or until it has three new qualified
-windows. A dropped connection or another pool loss is not a failure. The
-worker plans again from the current setting, up to five times. Arrival starts
+windows. The ordinary climb takes over there. Once it has passed that step
+with a full window, the worker plans the rest of the route again. A dropped connection or another pool loss is not a failure. The
+worker plans again from the current setting. All of these retries together
+are limited to five. Arrival starts
 a new full baseline. Nothing on the way counts toward a tier or checkpoint.
 `hypertune_recovery_resume_tuning` turns this off together with other fast
 returns.

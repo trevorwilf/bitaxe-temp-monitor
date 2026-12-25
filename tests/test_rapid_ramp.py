@@ -483,6 +483,22 @@ class ReturnWorkerTests(unittest.TestCase):
         self.assertEqual(ramps[0].phase, "fallback", ramps[0].status)
         self.assertEqual(max(f for f, _ in worker.writes), 900)
 
+    def test_after_a_failed_step_the_ordinary_climb_must_pass_it_before_the_return_resumes(self):
+        bad = []
+
+        def errors(worker):
+            failing = worker.info["frequency"] == 850 and len(bad) < 4
+            if failing:
+                bad.append(worker.now)
+            worker.info["errorPercentage"] = 1.4 if failing else .05
+        worker, ramps = self.run_worker(260, on_poll=errors)
+        self.assertEqual([r.phase for r in ramps], ["fallback", "completed"],
+                         ([r.status for r in ramps], worker.writes, worker.messages[-6:]))
+        self.assertEqual(ramps[0].path[ramps[0].index].point, OperatingPoint(850, 1175))
+        self.assertGreater(ramps[1].path[0].point.frequency_mhz, 850)
+        self.assertGreater(ramps[1].started - bad[-1], 150)
+        self.assertTrue(all(b[0] - a[0] <= 25 for a, b in zip(worker.writes, worker.writes[1:])))
+
     def test_a_dropped_connection_pauses_the_return_and_it_resumes_from_the_same_clock(self):
         gap = []
 
