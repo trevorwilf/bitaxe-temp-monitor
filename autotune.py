@@ -71,6 +71,7 @@ from timing_margin import (
     TimingMarginController,
     TimingMarginDecision,
     TimingMarginPolicy,
+    core_unpowered,
 )
 from hardened_profiles import HardenedProfileRegistry, HardeningPolicy
 from safety_governor import (
@@ -2201,6 +2202,7 @@ class _BootRollbackProof:
     ESP-Miner v2.15.4 initializes actualFrequency to 50 MHz even when
     frequency still holds the pre-boot request. A downshift from that
     transient reading cannot demonstrate reversal of the old request.
+    A reading taken with the regulator off cannot either, on any clock.
     Keep ordinary movement checks for all other references and axes.
     """
 
@@ -2219,12 +2221,13 @@ class _BootRollbackProof:
         prior_v = _coerce_float(ref.get("coreVoltage"))
         measured_v = _coerce_float(ref.get("coreVoltageActual"))
         actual_v = _coerce_float(info.get("coreVoltageActual"))
+        unpowered = core_unpowered(ref)
         if (not current_policy or not policy.enabled or not supports_extended_limits(info)
-                or (f, v) != safe_pair or ref.get("actualFrequency") != 50
-                or not prior_f or not 50 < f < prior_f
+                or (f, v) != safe_pair or not (unpowered or ref.get("actualFrequency") == 50)
+                or not prior_f or not 50 < f <= prior_f or (f == prior_f and not unpowered)
                 or not prior_v or prior_v < v
                 or not _setting_matches(info, f, v, measured=True)
-                or not _measured_motion(prior_v, measured_v, v, actual_v, 1.0)
+                or not (unpowered or _measured_motion(prior_v, measured_v, v, actual_v, 1.0))
                 or _upward_write_denial(info, v, f, current_policy, limits, verify_load=True)
                 or not evaluate_recovery_health(info, expected_ghs, f, v, policy, current_policy)[0]):
             self.reset()
@@ -5286,8 +5289,11 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             return CrashSignal("unsafe_recovery", "Fault or mining pause reported during recovery.",
                                restart_recommended=False, manual_hold=True)
         safe_f, safe_v = recovery_tracker.effective_safe_point()
+        # This runs inside the full recovery soak. An unpowered reference
+        # has no usable direction and would fail every healthy reading.
+        reference = timing_margin.rollback_reference
         if not _setting_matches(sample, safe_f, safe_v, measured=True,
-                                previous=timing_margin.rollback_reference):
+                                previous=None if core_unpowered(reference) else reference):
             return "recovery setting not corroborated by measured frequency and voltage"
         return _upward_write_denial(
             sample, safe_v, safe_f, current_policy,

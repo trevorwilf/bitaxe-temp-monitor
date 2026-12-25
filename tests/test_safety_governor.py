@@ -243,6 +243,33 @@ class BootRollbackTests(unittest.TestCase):
             self.assertFalse(self.poll(seconds, sharesAccepted=0))
         self.assertFalse(self.poll(150))
 
+    def test_unpowered_reference_requires_the_same_full_verification(self):
+        # AxeOS cut VCORE after the pool was lost. The clock may read anything.
+        for f, clock, mv in ((1045, 50, 21), (525, 1018.75, 19), (1045, 387.5, 19), (1045, 1045, 100)):
+            with self.subTest(f=f, clock=clock, mv=mv):
+                self.proof.reset()
+                self.ref.update(frequency=f, actualFrequency=clock, coreVoltage=1290, coreVoltageActual=mv)
+                self.assertFalse(autotune._setting_matches(self.info, 525, 1150, measured=True, previous=self.ref))
+                for seconds in range(0, 120, 5):
+                    self.assertIs(self.poll(seconds), False)
+                self.assertIs(self.poll(120), True)
+
+    def test_unpowered_reference_keeps_every_health_and_setting_check(self):
+        self.ref.update(frequency=1045, actualFrequency=1018.75, coreVoltage=1290, coreVoltageActual=19)
+        for change in (dict(actualFrequency=1045), dict(actualFrequency=50), dict(coreVoltageActual=19),
+                       dict(coreVoltageActual=1284), dict(frequency=1045), dict(coreVoltage=1290),
+                       dict(current=None), dict(current=29600), dict(boardVersion="602"),
+                       dict(overheat_mode=True), dict(hardwareFault=True), dict(miningPaused=True),
+                       dict(power=44), dict(temp=-1), dict(temp=65), dict(vrTemp=89), dict(voltage=4999),
+                       dict(hashRate=4), dict(sharesAccepted=None)):
+            with self.subTest(change=change):
+                self.assertIsNone(self.poll(0, **change))
+        for change in (dict(coreVoltageActual=101), dict(frequency=520), dict(coreVoltage=1145)):
+            with self.subTest(reference=change), patch.dict(self.ref, change):
+                self.assertIsNone(self.poll(0))
+        self.args["safe_pair"] = (520, 1150)
+        self.assertIsNone(self.poll(0))
+
     def test_respect_a_longer_verification_period(self):
         self.args["policy"] = autotune.RecoveryPolicy(fan_telemetry_enabled=False, verify_seconds=180)
         for seconds in range(0, 180, 5):
@@ -496,14 +523,14 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(set(self.writes[4:]), {(1050, 1250)})
         self.assertFalse(any("Rollback verified" in m for m in self.messages))
 
-    def _pending_boot_rollback(self, *, stuck):
+    def _pending_boot_rollback(self, *, stuck, live=None, reference=None):
         self.miner.update(recovery_freq=525, recovery_volt=1150)
         self.info.update(maxPower=40, version="v2.15.4", sharesAccepted=0, sharesRejected=0,
                          uptimeSeconds=60, frequency=525, coreVoltage=1150, actualFrequency=525,
                          coreVoltageActual=1142, hashRate=1060, expectedHashrate=1071, current=10300,
                          power=16.7, hashrateMonitor={"asics": [{"domains": [260, 265, 270, 265]}]})
         if stuck:
-            self.info.update(actualFrequency=1135, hashRate=4.295)
+            self.info.update(live or dict(actualFrequency=1135, hashRate=4.295))
         original = autotune.TimingMarginController
         instances = []
 
@@ -511,7 +538,8 @@ class WorkerTests(unittest.TestCase):
             timer = original(*args, **kwargs)
             timer.require_reduction(
                 OperatingPoint(525, 1150),
-                reference=dict(frequency=1135, coreVoltage=1335, actualFrequency=50, coreVoltageActual=1328))
+                reference=reference or dict(frequency=1135, coreVoltage=1335, actualFrequency=50,
+                                            coreVoltageActual=1328))
             timer = original(*args, **kwargs)  # Load the persisted state across a controller change.
             instances.append(timer)
             return timer
@@ -538,6 +566,62 @@ class WorkerTests(unittest.TestCase):
         self.assertGreater(len(self.writes), 1)
         self.assertEqual(set(self.writes), {(525, 1150)})
         self.assertFalse(any("Rollback verified" in line for line in self.messages))
+
+    def test_inherited_unpowered_reference_is_requalified_without_a_write(self):
+        reference = dict(frequency=1045, coreVoltage=1290, actualFrequency=50, coreVoltageActual=21)
+        self.assertIsNone(self._pending_boot_rollback(stuck=False, reference=reference), self.messages[-6:])
+        self.assertEqual(self.writes, [], self.messages[-6:])
+        self.assertTrue(any("Rollback verified at 525MHz" in line for line in self.messages))
+
+    def test_unpowered_reference_never_releases_a_core_still_at_the_old_voltage(self):
+        reference = dict(frequency=1045, coreVoltage=1290, actualFrequency=50, coreVoltageActual=21)
+        pending = self._pending_boot_rollback(stuck=True, reference=reference, live=dict(coreVoltageActual=1284))
+        self.assertEqual(pending, OperatingPoint(525, 1150))
+        self.assertEqual(set(self.writes), {(525, 1150)})
+        self.assertFalse(any("Rollback verified" in line for line in self.messages))
+
+    def test_pool_loss_power_down_returns_to_tuning_from_the_safe_pair(self):
+        """Replay the readings from the 601 on Dec 25, 2026 after its 05:00 outage."""
+        self.miner.update(recovery_freq=525, recovery_volt=1150)
+        self.cfg["voltage_step"] = 5
+        down = [None] * 26 + [dict(actualFrequency=f) for f in (975, 568.75, 262.5, 50)] + [None] * 2
+        off = dict(hashRate=0, temp=-1, vrTemp=16, power=5, current=-321.3, errorPercentage=64.3)
+        down += [dict(off, actualFrequency=f, coreVoltageActual=mv, expectedHashrate=e)
+                 for f, mv, e in ((50, 21, 0), (387.5, 19, 2131.8), (700, 19, 2131.8), (1018.75, 19, 2131.8))]
+        healthy = dict(temp=45, vrTemp=55, power=26, current=18500)
+        started = []
+
+        def write(f, v):
+            self.info.update(frequency=f, coreVoltage=v)
+            if not started or not down:
+                self.info.update(actualFrequency=f, coreVoltageActual=v - 7)
+            return True, "ack"
+
+        def outage():
+            self.read = lambda: self.info.copy()
+            if len(self.writes) == 3 and not started:
+                started.append(len(self.writes))
+            if started and down:
+                reading = down.pop(0)
+                if reading is None:
+                    self.read = lambda: None
+                else:
+                    self.info.update(reading)
+            elif started:
+                self.info.update(healthy, actualFrequency=self.info["frequency"],
+                                 coreVoltageActual=self.info["coreVoltage"] - 7)
+
+        self._run_comparisons(420, write=write, on_poll=outage)
+        self.assertFalse(down)
+        self.assertFalse(self.restarts)
+        self.assertIn((525, 1150), self.writes)
+        self.assertTrue(any("Rollback verified at 525MHz" in m for m in self.messages), self.messages[-6:])
+        after = self.writes[self.writes.index((525, 1150)):]
+        climb = [w for w in after if w != (525, 1150)]
+        self.assertTrue(climb, self.messages[-6:])
+        # Leave the safe pair one bounded move at a time.
+        self.assertTrue(climb[0][0] - 525 <= 25 and climb[0][1] - 1150 <= 5, climb[:3])
+        self.assertLess(after.count((525, 1150)), 6, after)
 
     def test_inherited_power_change_interrupts_an_active_timing_trial(self):
         def inject_trial(timer, **kwargs):

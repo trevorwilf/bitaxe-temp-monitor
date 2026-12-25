@@ -33,6 +33,13 @@ DOMAIN_MAX_STEPS = 10
 DOMAIN_MAX_BOOST_MV = 50
 DOMAIN_MAX_SECONDS = 1800
 STANDARD_MAX_SECONDS = 1200
+REGULATOR_OFF_MV = 100
+
+
+def core_unpowered(reference) -> bool:
+    """AxeOS cuts VCORE while no pool is reachable. That reading shows no direction."""
+    measured = (reference or {}).get("coreVoltageActual")
+    return measured is not None and 0 <= measured <= REGULATOR_OFF_MV
 
 
 class TimingMarginPhase(str, Enum):
@@ -1170,7 +1177,11 @@ class TimingMarginController:
                                    min(point.voltage_mv, prior.voltage_mv))
         self.pending_rollback = point
         if reference and (not self.rollback_reference or point != prior):
-            self.rollback_reference = self._readback_reference(reference)
+            fresh = self._readback_reference(reference)
+            # Keep the last energized reading. Raising VCORE from an unpowered
+            # core to the safe pair would otherwise look like an increase.
+            if not (self.rollback_reference and core_unpowered(fresh)):
+                self.rollback_reference = fresh
         self._persist()
 
     def _readback_reference(self, source):
@@ -1186,7 +1197,7 @@ class TimingMarginController:
         if observation.fault_active is True:
             return "firmware reports an active hardware/power fault"
         actual = self._finite(observation.actual_voltage_mv)
-        if actual is not None and actual <= 100:
+        if actual is not None and actual <= REGULATOR_OFF_MV:
             return "regulator-off actual VCORE signature"
         for value, limit, name in (
             (observation.asic_temp_c, self.max_temperature_c, "ASIC temperature"),

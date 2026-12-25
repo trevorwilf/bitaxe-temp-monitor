@@ -204,6 +204,24 @@ The worker records `boot_rollback_requalified` on success. A stuck clock
 keeps the rollback pending. This check gives no restart credit, changes
 no limits and never requests a reboot.
 
+### Recovering after AxeOS powers the core down
+
+[ESP-Miner v2.15.4](https://github.com/bitaxeorg/ESP-Miner/blob/v2.15.4/main/tasks/power_management_task.c#L31-L56)
+stops mining when every configured pool is unreachable. It winds the clock
+down to 50 MHz, cuts VCORE and reports an ASIC temperature of −1 °C. When a
+pool returns it restores the last saved voltage. The worker requests the
+recovery pair as soon as it sees the missing temperature, so the core
+restarts at the lower setting.
+
+A reading at or below 100 mV shows no direction of movement. Raising VCORE
+from there to the recovery pair would look like an increase and leave the
+rollback pending indefinitely. The worker keeps the last energized reading
+as the reference. If it only has an unpowered one, including one saved by
+an earlier release, it requires the full verification described above at
+the exact recovery pair. All of the same checks apply, whatever clock
+was reported while the core was off. A core still at the old voltage
+keeps the rollback pending.
+
 ## Two goals, one set of protections
 
 | Goal | How the planner chooses among eligible, reachable profiles | After arrival |

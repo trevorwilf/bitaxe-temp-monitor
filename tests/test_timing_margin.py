@@ -447,6 +447,29 @@ class BoundedDomainEpisodeTests(unittest.TestCase):
             self.assertFalse(restored.rejected_pairs)
             self.assertFalse(restored.learned_floors)
 
+    def test_unpowered_reading_never_replaces_an_energized_rollback_reference(self):
+        powered = dict(frequency=895, coreVoltage=1180, actualFrequency=895, coreVoltageActual=1172)
+        off = dict(frequency=890, coreVoltage=1175, actualFrequency=50, coreVoltageActual=21)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "timing.json")
+            tuner = controller(store_path=path)
+            tuner.require_reduction(OperatingPoint(890, 1175), reference=powered)
+            tuner.require_reduction(OperatingPoint(850, 1175), reference=off)
+            restored = controller(store_path=path)
+            self.assertEqual(restored.pending_rollback, OperatingPoint(850, 1175))
+            self.assertEqual(restored.rollback_reference, powered)
+            # A newer energized reading still replaces the older one.
+            newer = dict(powered, frequency=850, actualFrequency=850)
+            restored.require_reduction(OperatingPoint(845, 1175), reference=newer)
+            self.assertEqual(restored.rollback_reference, newer)
+
+    def test_only_an_unpowered_reading_is_kept_so_that_full_proof_is_still_required(self):
+        off = dict(frequency=890, coreVoltage=1175, actualFrequency=50, coreVoltageActual=21)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "timing.json")
+            controller(store_path=path).require_reduction(OperatingPoint(850, 1175), reference=off)
+            self.assertEqual(controller(store_path=path).rollback_reference, off)
+
     def test_budget_expirations_back_off_across_restart_without_hardware_quarantine(self):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "timing.json")
