@@ -392,6 +392,20 @@ class ProvenReturnTests(unittest.TestCase):
         self.profiles["profiles"][-1] = self.profile(1005, 1175, "unrated", error=.6)
         self.assertNotIn((1005, 1175), self.plan()[1])
 
+    def test_a_voltage_step_between_two_proven_voltages_needs_no_window_of_its_own(self):
+        self.profiles["profiles"] = [self.profile(1010, 1185)]
+        self.windows(1010, 1185, peak=24)
+        self.windows(1010, 1175)
+        self.history.db.execute("DELETE FROM windows WHERE volt=1180")
+        ramp, route = self.plan()
+        self.assertEqual(route[-3:], [(1010, 1175), (1010, 1180), (1010, 1185)])
+        self.assertEqual(ramp.path[-2].peak_a, 24)
+        self.history.note(self.now - 60, "ramp_failed", OperatingPoint(1010, 1180))
+        self.assertFalse(self.plan()[0].active)
+        self.history.db.execute("DELETE FROM tuning_notes")
+        self.history.db.execute("DELETE FROM windows WHERE freq=1010 AND volt=1175")
+        self.assertFalse(self.plan()[0].active)
+
     def test_an_unmeasured_voltage_step_needs_a_higher_proven_clock_at_that_voltage(self):
         # The ordinary climb raises voltage at 950 and first measures at 975.
         self.history.db.execute("DELETE FROM windows WHERE freq IN (975, 1000)")

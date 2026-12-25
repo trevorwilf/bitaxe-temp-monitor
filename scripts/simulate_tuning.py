@@ -99,7 +99,7 @@ class VirtualMiner:
         amperage += (intake - 12) * 0.019 + self.rng.gauss(0, 0.07)
         if self.args.scenario == "low_current":
             amperage *= 0.90
-        if self.args.scenario == "headroom":
+        if self.args.scenario in {"headroom", "router_restart"}:
             # Favorable counterfactual that can test the 2.3 TH/s search path.
             # This does not represent the measured current on a particular 601.
             amperage *= 0.80
@@ -117,8 +117,13 @@ class VirtualMiner:
             amperage = self.args.trip_a + 0.05
         if stress and t == 18 * HOUR:
             amperage = self.args.trip_a + 0.3
-        self.pool_down = stress and 12 * HOUR <= t < 12 * HOUR + 600
-        idle = self.paused or (self.pool_down and t >= 12 * HOUR + 60)
+        # Replays a network restart that outlasts the pool retries. AxeOS winds the
+        # clock down, cuts VCORE, then restarts at the last saved setting.
+        cut = t - 6 * HOUR if self.args.scenario == "router_restart" else -1
+        self.pool_down = stress and 12 * HOUR <= t < 12 * HOUR + 600 or 0 <= cut < 220
+        idle = self.paused or (stress and self.pool_down and t >= 12 * HOUR + 60) or 130 <= cut < 220
+        if 130 <= cut < 135:
+            self.shares = 0
         if idle:
             amperage = 0
         power = 5 + amperage * (v - 7) / 1000
@@ -140,7 +145,7 @@ class VirtualMiner:
         efficiency = 0.992 - min(0.20, max(0, voltage_deficit) * 0.004)
         expected = 0 if idle else 2.04 * f
         rate = expected * efficiency * (0.75 if collapse else 1)
-        noisy = self.args.scenario in {"noisy", "marginal", "headroom", "measured"}
+        noisy = self.args.scenario in {"noisy", "marginal", "headroom", "measured", "router_restart"}
         noise = 0.001 if self.args.scenario == "quiet" else 0.041 if noisy else 0.023
         reported = rate * (1 + self.rng.gauss(0, noise))
         domain = reported / (3 if collapse else 4)
@@ -148,7 +153,8 @@ class VirtualMiner:
         if noisy and reported:
             weights = [max(0.5, self.domain_rng.gauss(1, 0.11)) if d else 0 for d in domains]
             domains = [reported * d / sum(weights) for d in weights]
-        self.offline = t - self.boot < 25 or (stress and 4 * HOUR <= t < 4 * HOUR + 75)
+        self.offline = (t - self.boot < 25 or (stress and 4 * HOUR <= t < 4 * HOUR + 75)
+                        or 0 <= cut < 130 or 160 <= cut < 190)
         self.rate = 0 if t - self.boot < 25 else rate
         self.amps = amperage
         self.power = power
@@ -161,8 +167,17 @@ class VirtualMiner:
             power=power, maxPower=40, voltage=5290 - (amperage - 11) * 7, uptimeSeconds=t-self.boot,
             hashrateMonitor={"asics": [{"domains": domains}]},
             poolDifficulty=DIFFICULTY, sharesAccepted=self.shares, sharesRejected=0, sharesRejectedReasons=[],
-            poolConnectionInfo="SV2: Connection lost" if self.pool_down else "IPv4 (TLS)",
+            poolConnectionInfo="SV2: Connection lost" if self.pool_down and cut < 0 else "IPv4 (TLS)",
         )
+        if 130 <= cut < 160:
+            self.info.update(actualFrequency=max(50, f - (cut - 125) * 60), coreVoltageActual=v - 7)
+        elif 190 <= cut < 220:
+            waking = cut >= 200
+            self.info.update(temp=-1, vrTemp=16, coreVoltageActual=19 if waking else 21, current=-321,
+                             actualFrequency=(cut - 195) * 45 if waking else 50,
+                             expectedHashrate=2.04 * f if waking else 0, errorPercentage=64.3)
+        if cut >= 220 and f >= 1000:
+            self.events.setdefault("return_1000_seconds", cut)
         if stress and 15 * HOUR <= t < 15 * HOUR + 25:
             self.info["current"] = None
         # Sag below the staged 5 V floor but above the old 4.75 V floor.
@@ -307,7 +322,7 @@ def main():
     parser.add_argument("--firmware", choices=("v2.15.3", "v2.15.4"), default="v2.15.3")
     parser.add_argument("--scenario", choices=("winter", "warming", "faults", "low_current", "quiet", "uncooled",
                                                 "noisy", "marginal", "sag", "headroom", "measured",
-                                                "power", "power_stuck", "current_stuck"),
+                                                "power", "power_stuck", "current_stuck", "router_restart"),
                         default="winter")
     parser.add_argument("--assert-guards", action="store_true", help="Fail on unsafe simulated load increases or missed containment")
     parser.add_argument("--restart-at", type=int, default=0, help="Restart the controller once at this hour")

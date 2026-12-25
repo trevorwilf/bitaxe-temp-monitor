@@ -357,6 +357,13 @@ def _route_load(point, found, barred, bounds):
         return None
     if point in found:
         return found[point]
+    # Between two proven voltages at one clock, load is below the higher one
+    # and timing margin is above the lower one.
+    same = [p for p in found if p.frequency_mhz == point.frequency_mhz
+            and abs(p.voltage_mv - point.voltage_mv) <= 10]
+    above = [p for p in same if p.voltage_mv > point.voltage_mv]
+    if above and len(above) < len(same):
+        return found[min(above, key=lambda p: p.voltage_mv)]
     if not _covered(point, found, bounds["boundary"], bounds["min_mv"]):
         return None
     higher = [p for p in found if p.voltage_mv == point.voltage_mv
