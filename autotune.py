@@ -83,7 +83,7 @@ from notifications import send_alert
 from run_logging import RunLogger
 from performance import MAX_POLL_GAP, OperatingHistory, history_report, pool_disconnected
 from recovery_routes import RecoveryRoutes, interval_allowed, restore_step_allowed
-from rapid_ramp import RapidRamp, Reading, step_denial
+from rapid_ramp import NO_ROUTE, RapidRamp, Reading, step_denial
 from profile_tiers import CleanClimb
 from environment import configure_weather, get_weather_snapshot, get_weather_status
 
@@ -5616,7 +5616,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 or controller is not optimizer or optimizer.role != TrialRole.CHAMPION or optimizer.pending_candidate
                 or not _setting_matches(info, current_frequency, current_voltage, measured=True)):
             return
-        return_until, return_after = 0.0, None
+        deadline, return_until, return_after = return_until, 0.0, None
 
         def allowed(start, end):
             # The first voltage moves sit below the search floor. They are
@@ -5627,6 +5627,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         attempt = RapidRamp(history, now)
         attempt.arm_proven(point, now=now, info=info, profiles=hardened_registry.status(),
                            bounds=bounds, limits=limits, allowed=allowed)
+        repeated = attempt.reason == rapid.reason
         rapid = attempt
         rapid_samples.clear()
         if rapid.active:
@@ -5634,7 +5635,12 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             log_callback(f"{bitaxe_ip} -> Returning to proven {target.frequency_mhz}MHz/{target.voltage_mv}mV "
                          f"in {len(rapid.path) - 1} checked steps.", "info")
         else:
-            log_callback(f"{bitaxe_ip} -> Ordinary climb after interruption ({rapid.reason}).", "info")
+            if rapid.reason == NO_ROUTE:
+                # One blocked step can hide the whole route. Plan again once the
+                # ordinary climb has moved past this point.
+                return_until, return_after = deadline, point
+            if not repeated:
+                log_callback(f"{bitaxe_ip} -> Ordinary climb after interruption ({rapid.reason}).", "info")
 
     def _limit_edit_denial(point):
         if (recovering or not can_optimize_now or not recovery_tracker.can_optimize(now)

@@ -100,10 +100,12 @@ A failed step is avoided for a day, or until it has three new qualified
 windows. The ordinary climb takes over there. If the step failed on errors, work
 or a share, which can happen by chance in a short sample, the worker plans the
 rest of the route again once the ordinary climb has passed it with a full
-window. A load limit, a fault or an outside change ends the return. A dropped connection or another pool loss is not a failure. The
-worker plans again from the current setting after three minutes of steady
-contact. All of these retries together
-are limited to five. Arrival starts
+window. That one window also clears the step for later returns. If a blocked
+step hides the whole route, the worker plans again for up to two hours as the
+ordinary climb moves up. A load limit, a fault or an outside change ends the
+return. A dropped connection or another pool loss is not a failure. The worker
+plans again from the current setting after three minutes of steady contact. All
+of these retries together are limited to five. Arrival starts
 a new full baseline. Nothing on the way counts toward a tier or checkpoint.
 `hypertune_recovery_resume_tuning` turns this off together with other fast
 returns.

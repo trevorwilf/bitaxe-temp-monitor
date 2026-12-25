@@ -24,6 +24,7 @@ TARGET_DAYS = 7
 ROUTE_DWELL_SECONDS = 15
 FAILED_STEP_SECONDS = 86400
 QUALIFIED_TARGET_WINDOWS = 12
+NO_ROUTE = "no reachable proven baseline"
 NETWORK_INTERRUPTIONS = ("Connection lost", "Polling gap", "Pool lost")
 # A short sample can fail these on a healthy miner. Everything else, such as a
 # load limit, a fault or an outside change, leaves the ordinary climb in charge.
@@ -320,7 +321,7 @@ def choose_path(trace, *, history, profiles, info, now, policy, limits):
         if (step.point in tiers and step.point.frequency_mhz >= policy["boundary"]
                 and proven[step.point] >= 3 and step.ghs >= 2000):
             last = index
-    _require(last is not None, "no reachable proven baseline")
+    _require(last is not None, NO_ROUTE)
     return trace.steps[:last + 1]
 
 
@@ -339,13 +340,15 @@ def _return_history(history, now, limits):
             found[OperatingPoint(f, v)] = dict(recent=recent or 0, last=last, amps=amps, watts=watts,
                                                asic=asic, vr=vr, ghs=rate)
     # A step that ended an earlier ramp needs fresh full windows or a day to pass.
+    # One full window answers a short sample that can fail by chance.
     barred = set()
-    for f, v, at in history.db.execute(
-            "SELECT freq, volt, MAX(at) FROM tuning_notes WHERE kind='ramp_failed' AND at>=? GROUP BY freq, volt",
+    for f, v, at, details in history.db.execute(
+            "SELECT freq, volt, at, details FROM tuning_notes WHERE kind='ramp_failed' AND at>=?",
             (now - FAILED_STEP_SECONDS,)).fetchall():
+        needed = 1 if json.loads(details or "{}").get("reason") in CHANCE_FAILURES else 3
         fresh = history.db.execute("SELECT COUNT(*) FROM windows WHERE context=? AND freq=? AND volt=? AND at>?",
                                    (history.context, f, v, at)).fetchone()[0]
-        if fresh < 3 and f is not None:
+        if fresh < needed and f is not None:
             barred.add(OperatingPoint(f, v))
             found.pop(OperatingPoint(f, v), None)
     return found, barred
@@ -415,7 +418,7 @@ def proven_route(start, found, targets, errors, *, bounds, error_limit, allowed,
                 best[target] = (total, point)
                 heapq.heappush(queue, (total, target.frequency_mhz, target.voltage_mv))
     reached = [p for p in targets if p in best and p != start and p.frequency_mhz > start.frequency_mhz]
-    _require(reached, "no reachable proven baseline")
+    _require(reached, NO_ROUTE)
     point = max(reached, key=lambda p: found[p]["ghs"])
     route = []
     while point is not None:
@@ -571,7 +574,7 @@ class RapidRamp:
             _require(targets, "no recent qualified baseline")
             route = proven_route(start, found, targets, errors, bounds=bounds,
                                  error_limit=limits["error_pct"], allowed=allowed, barred=barred)
-            _require(2 <= len(route) <= 200, "no reachable proven baseline")
+            _require(2 <= len(route) <= 200, NO_ROUTE)
             loads = [_route_load(p, found, barred, bounds) for p in route]
             loads[0] = loads[0] or loads[1]
             self.bounds = bounds

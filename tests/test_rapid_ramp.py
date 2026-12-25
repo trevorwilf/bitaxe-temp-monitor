@@ -382,6 +382,24 @@ class ProvenReturnTests(unittest.TestCase):
         self.history.db.execute("UPDATE tuning_notes SET at=at-86400")
         self.assertTrue(self.plan()[0].active)
 
+    def test_one_fresh_window_answers_a_chance_failure_but_not_a_load_or_unknown_one(self):
+        import rapid_ramp
+        for reason, windows, usable in ((rapid_ramp.CHANCE_FAILURES[1], 0, False), (rapid_ramp.CHANCE_FAILURES[1], 1, True),
+                                        ("Outside the measured work or load range", 1, False),
+                                        ("Outside the measured work or load range", 3, True)):
+            with self.subTest(reason=reason, windows=windows):
+                self.setUp()
+                self.history.note(self.now - 3000, "ramp_failed", OperatingPoint(950, 1170), reason=reason)
+                if windows:
+                    self.windows(950, 1170, windows, age=100)
+                self.assertEqual(self.plan()[0].active, usable)
+        # An older load failure still counts when a chance failure follows it.
+        self.setUp()
+        self.history.note(self.now - 3000, "ramp_failed", OperatingPoint(950, 1170), reason="Outside the measured work or load range")
+        self.history.note(self.now - 2000, "ramp_failed", OperatingPoint(950, 1170), reason=rapid_ramp.CHANCE_FAILURES[0])
+        self.windows(950, 1170, 1, age=100)
+        self.assertFalse(self.plan()[0].active)
+
     def test_learned_minimums_block_a_move_and_low_error_settings_are_preferred(self):
         _, route = self.plan(allowed=lambda a, b: not (b.frequency_mhz == 1005 and b.voltage_mv < 1180))
         self.assertNotIn((1005, 1175), route)
@@ -425,7 +443,7 @@ class ReturnWorkerTests(unittest.TestCase):
     chain = [(800, 1175), (825, 1175), (850, 1175), (875, 1175), (900, 1175), (925, 1175), (950, 1175), (975, 1175),
              (1000, 1175), (1005, 1175), (1010, 1175)]
 
-    def run_worker(self, polls, on_poll=None, tier="bronze", seed=True):
+    def run_worker(self, polls, on_poll=None, tier="bronze", seed=True, failed=None):
         from unittest.mock import patch
         import autotune
         from tests import test_safety_governor
@@ -448,6 +466,8 @@ class ReturnWorkerTests(unittest.TestCase):
                 for n, (f, v) in enumerate(chain * 4 if seed else ()):
                     self.db.execute("INSERT INTO windows(at,context,freq,volt,asic,vr,watts,amps,peak,ghs) "
                                     "VALUES(?,?,?,?,45,55,26,18,19,?)", (first - 7200 - n, self.context, f, v, f * 2.04))
+                if failed:
+                    self.note(first - 3600, "ramp_failed", failed, reason="Impaired hashrate, domains or error rate")
 
         status = autotune.HardenedProfileRegistry.status
 
@@ -512,6 +532,13 @@ class ReturnWorkerTests(unittest.TestCase):
         self.assertGreater(ramps[1].path[0].point.frequency_mhz, 850)
         self.assertGreater(ramps[1].started - bad[-1], 150)
         self.assertTrue(all(b[0] - a[0] <= 25 for a, b in zip(worker.writes, worker.writes[1:])))
+
+    def test_a_blocked_first_step_delays_the_return_until_the_ordinary_climb_passes_it(self):
+        worker, ramps = self.run_worker(330, failed=OperatingPoint(825, 1175))
+        self.assertEqual([r.phase for r in ramps], ["unavailable", "completed"],
+                         ([(r.phase, r.reason) for r in ramps], worker.writes, worker.messages[-6:]))
+        self.assertGreaterEqual(ramps[1].path[0].point.frequency_mhz, 825)
+        self.assertEqual(sum("Ordinary climb after interruption" in str(m) for m in worker.messages), 1)
 
     def test_a_load_problem_ends_the_return_for_good(self):
         hot = []
