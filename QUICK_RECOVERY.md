@@ -74,6 +74,33 @@ in percent, four `domains`, watts `w`, regulator amps `a`, temperatures
 safe pair. Never combine separate attempts or include the return steps.
 The file provides observations only. It cannot change a limit.
 
+### Returning through proven settings
+
+An Active Gamma 601 can also return without a recorded trace. This applies
+after a pool loss cut the core power, or after a controller restart that
+falls back to the recovery pair. The miner must have been up for at least
+ten minutes. A crash, an unexpected reboot, a current, cooling or emergency
+event, or a derate unrelated to a pool loss in the last 24 hours leaves the
+ordinary climb in charge.
+
+The worker plans once, after every hold from the interruption has cleared:
+
+- The target is the fastest reachable Bronze or better setting with at least
+  three qualified windows in the last seven days and room below the ramp's
+  current, power and temperature stops.
+- Every step must be a setting with qualified windows on the same setup in the
+  last 14 days. Below the tuning range, a voltage step can also rely on a higher
+  proven clock at that voltage. Learned minimums and cooldowns still apply.
+- Moves are the same size as in a supervised ramp and use the same checks
+  before each write. Settings with low measured errors are preferred.
+
+A failed step is avoided for a day, or until it has three new qualified
+windows. A dropped connection or another pool loss is not a failure. The
+worker plans again from the current setting, up to five times. Arrival starts
+a new full baseline. Nothing on the way counts toward a tier or checkpoint.
+`hypertune_recovery_resume_tuning` turns this off together with other fast
+returns.
+
 ## Qualification tiers
 
 Each tier belongs to a single miner and exact requested MHz/mV pair. A

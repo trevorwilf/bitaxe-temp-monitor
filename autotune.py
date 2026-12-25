@@ -82,7 +82,7 @@ from live_limits import LIMIT_KEYS, LimitConflict, LiveLimits
 from notifications import send_alert
 from run_logging import RunLogger
 from performance import MAX_POLL_GAP, OperatingHistory, history_report, pool_disconnected
-from recovery_routes import RecoveryRoutes, restore_step_allowed
+from recovery_routes import RecoveryRoutes, interval_allowed, restore_step_allowed
 from rapid_ramp import RapidRamp, Reading, step_denial
 from profile_tiers import CleanClimb
 from environment import configure_weather, get_weather_snapshot, get_weather_status
@@ -5568,22 +5568,66 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     # Fixed auto-tuner sample interval (seconds)
     SAMPLE_INTERVAL = 5.0
     rapid_samples = []
-    if (initial_write_source == "startup_recovery_profile" and startup_soak_required
-            and startup_soak_seconds >= 120 and not recent_recovery_state and not recovery_enforcement_required
-            and hypertune_mode == "active" and current_policy and optimizer.sustained_search
-            and active_commission_authorized and capability_control_authorized and not enforce_tiers
-            and supports_extended_limits(startup_system_info) and not optimizer.gamma602_search
-            and config.get("hypertune_recovery_resume_tuning", True)):
-        rapid.arm(
-            Path(history.path).with_suffix(".ramp.json"), now=time.time(), info=startup_system_info,
-            profiles=hardened_registry.status, limits=limits,
-            bounds=dict(safe=OperatingPoint(startup_hold_frequency, startup_hold_voltage),
-                        boundary=min_freq, min_mv=min_volt,
-                        coarse=min(config.get("hypertune_bridge_frequency_step_mhz", 5),
-                                   config.get("hypertune_coarse_frequency_step_mhz", 5)),
-                        fine=optimizer.policy.min_frequency_step_mhz,
-                        mv=min(config.get("voltage_step", 5), optimizer.policy.voltage_step_mv)),
-        )
+    # Until when an interruption without a hardware fault may use proven settings
+    # to return. Zero leaves the ordinary climb in charge.
+    return_until = 0.0
+    return_retries = 0
+
+    def _ramp_supported():
+        return bool(hypertune_mode == "active" and current_policy and optimizer.sustained_search
+                    and active_commission_authorized and capability_control_authorized and not enforce_tiers
+                    and supports_extended_limits(startup_system_info) and not optimizer.gamma602_search
+                    and config.get("hypertune_recovery_resume_tuning", True))
+
+    def _ramp_bounds():
+        safe_f, safe_v = recovery_tracker.effective_safe_point()
+        return dict(safe=OperatingPoint(int(safe_f), int(safe_v)), boundary=min_freq, min_mv=min_volt,
+                    coarse=min(config.get("hypertune_bridge_frequency_step_mhz", 5),
+                               config.get("hypertune_coarse_frequency_step_mhz", 5)),
+                    fine=optimizer.policy.min_frequency_step_mhz,
+                    mv=min(config.get("voltage_step", 5), optimizer.policy.voltage_step_mv))
+
+    if (initial_write_source in {"startup_recovery_profile", "resume_pending_rollback"}
+            and startup_soak_required and startup_soak_seconds >= 120
+            and not recent_recovery_state and not recovery_enforcement_required and _ramp_supported()):
+        if initial_write_source == "startup_recovery_profile":
+            rapid.arm(
+                Path(history.path).with_suffix(".ramp.json"), now=time.time(), info=startup_system_info,
+                profiles=hardened_registry.status, limits=limits,
+                bounds=dict(_ramp_bounds(), safe=OperatingPoint(startup_hold_frequency, startup_hold_voltage)),
+            )
+        if not rapid.active:
+            return_until = time.time() + 7200
+
+    def _arm_return():
+        """Plan once, after every hold from the interruption has cleared."""
+        nonlocal rapid, return_until
+        point = OperatingPoint(int(current_frequency), int(current_voltage))
+        bounds = _ramp_bounds()
+        if (load_guard.reason or load_guard.strikes or timing_margin.pending_rollback or timing_margin.active_trial
+                or timing_margin.derating or pending_setting_verification is not None or not can_optimize_now
+                or controller is not optimizer or optimizer.role != TrialRole.CHAMPION or optimizer.pending_candidate
+                or not _setting_matches(info, current_frequency, current_voltage, measured=True)):
+            return
+        return_until = 0.0
+
+        def allowed(start, end):
+            # The first voltage moves sit below the search floor. They are
+            # checked again, one by one, immediately before each write.
+            return start.voltage_mv < bounds["min_mv"] or interval_allowed(
+                start, end, timing_margin, recovery_tracker, None, now)
+
+        attempt = RapidRamp(history, now)
+        attempt.arm_proven(point, now=now, info=info, profiles=hardened_registry.status(),
+                           bounds=bounds, limits=limits, allowed=allowed)
+        rapid = attempt
+        rapid_samples.clear()
+        if rapid.active:
+            target = rapid.path[-1].point
+            log_callback(f"{bitaxe_ip} -> Returning to proven {target.frequency_mhz}MHz/{target.voltage_mv}mV "
+                         f"in {len(rapid.path) - 1} checked steps.", "info")
+        else:
+            log_callback(f"{bitaxe_ip} -> Ordinary climb after interruption ({rapid.reason}).", "info")
 
     def _limit_edit_denial(point):
         if (recovering or not can_optimize_now or not recovery_tracker.can_optimize(now)
@@ -6585,6 +6629,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 # Firmware cuts VCORE while no pools are available. The
                 # subsequent cold start is not heating at a settled load.
                 last_setting_change_time = now
+                rapid.stop("Pool lost")
+                if _ramp_supported():
+                    return_until, return_retries = now + 7200, 0
                 cooling_monitor.reset()
             detection_grace_until = last_setting_change_time + max(settle_time, 60.0)
             crash_signal = recovery_tracker.inspect(
@@ -7622,6 +7669,12 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 _reset_observation()
                 stop_event.wait(SAMPLE_INTERVAL)
                 continue
+            if rapid.interrupted:
+                rapid.interrupted = False
+                if return_retries < 5:
+                    return_until, return_retries = now + 7200, return_retries + 1
+            if now < return_until and not rapid.active and startup_soak_complete:
+                _arm_return()
             if rapid.active and startup_soak_complete:
                 if _rapid_poll():
                     stop_event.wait(3.0)

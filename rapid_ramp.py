@@ -3,6 +3,7 @@
 A short interval can authorize a guarded step along a previously measured
 path. It can never qualify a profile, a restart, or a live checkpoint.
 """
+import heapq
 import json
 import sqlite3
 import time
@@ -18,6 +19,11 @@ from recovery_routes import restore_step_allowed
 
 
 PREPARATION_GRACE_SECONDS = 30
+ROUTE_DAYS = 14
+TARGET_DAYS = 7
+ROUTE_DWELL_SECONDS = 15
+FAILED_STEP_SECONDS = 86400
+NETWORK_INTERRUPTIONS = ("Connection lost", "Polling gap", "Pool lost")
 
 
 def _positive(n):
@@ -312,6 +318,99 @@ def choose_path(trace, *, history, profiles, info, now, policy, limits):
     return trace.steps[:last + 1]
 
 
+def _return_history(history, now, limits):
+    """Qualified windows for this exact setup, with room below every ramp stop."""
+    rows = history.db.execute("""
+        SELECT freq, volt, COUNT(*), SUM(at >= ?), MAX(at), MAX(peak), MAX(watts), MAX(asic), MAX(vr), AVG(ghs)
+        FROM windows WHERE context=? AND at BETWEEN ? AND ? GROUP BY freq, volt
+    """, (now - TARGET_DAYS * 86400, history.context, now - ROUTE_DAYS * 86400, now)).fetchall()
+    found = {}
+    for f, v, count, recent, last, amps, watts, asic, vr, rate in rows:
+        if (all(map(_positive, (f, v, amps, watts, asic, vr, rate))) and rate >= .95 * f * 2.04
+                and amps < limits["current_a"] * .94 and watts < limits["power_w"] * .95
+                and asic < limits["asic_c"] - 6 and vr < limits["vr_c"] - 10
+                and f <= limits["frequency_mhz"] and v <= limits["voltage_mv"]):
+            found[OperatingPoint(f, v)] = dict(recent=recent or 0, last=last, amps=amps, watts=watts,
+                                               asic=asic, vr=vr, ghs=rate)
+    # A step that ended an earlier ramp needs fresh full windows or a day to pass.
+    barred = set()
+    for f, v, at in history.db.execute(
+            "SELECT freq, volt, MAX(at) FROM tuning_notes WHERE kind='ramp_failed' AND at>=? GROUP BY freq, volt",
+            (now - FAILED_STEP_SECONDS,)).fetchall():
+        fresh = history.db.execute("SELECT COUNT(*) FROM windows WHERE context=? AND freq=? AND volt=? AND at>?",
+                                   (history.context, f, v, at)).fetchone()[0]
+        if fresh < 3 and f is not None:
+            barred.add(OperatingPoint(f, v))
+            found.pop(OperatingPoint(f, v), None)
+    return found, barred
+
+
+def _route_load(point, found, barred, bounds):
+    """Measured load for a route point, or None if this board has not covered it.
+
+    Below the tuning range an ordinary climb raises voltage and then the clock
+    without a window in between. Use the next higher proven clock at that
+    voltage, which carries more load than the point itself.
+    """
+    if point in barred:
+        return None
+    if point in found:
+        return found[point]
+    if not _covered(point, found, bounds["boundary"], bounds["min_mv"]):
+        return None
+    higher = [p for p in found if p.voltage_mv == point.voltage_mv
+              and point.frequency_mhz < p.frequency_mhz <= bounds["boundary"]]
+    return found[min(higher, key=lambda p: p.frequency_mhz)]
+
+
+def proven_route(start, found, targets, errors, *, bounds, error_limit, allowed, barred=frozenset()):
+    """Cheapest one-axis route through qualified settings to the best target it can reach.
+
+    Prefer settings with low measured errors, because a ramp step must stay
+    below half the error limit. Voltage can always be raised first if that
+    higher setting is also proven at the same clock.
+    """
+    def cost(point):
+        error = errors.get(point)
+        if error is None or error <= .25 * error_limit:
+            return 1
+        return 3 if error <= .4 * error_limit else 10
+
+    def moves(point):
+        f, v = point.frequency_mhz, point.voltage_mv
+        mv = min(bounds["mv"], 5)
+        yield OperatingPoint(f, v + mv)
+        if v >= bounds["min_mv"]:
+            low = f < bounds["boundary"]
+            for df in range(min(bounds["coarse"], 25) if low else min(bounds["fine"], 5), 0, -bounds["fine"]):
+                yield OperatingPoint(f + df, v)
+
+    best, seen, queue = {start: (0, None)}, set(), [(0, start.frequency_mhz, start.voltage_mv)]
+    while queue:
+        spent, f, v = heapq.heappop(queue)
+        point = OperatingPoint(f, v)
+        if point in seen:
+            continue
+        seen.add(point)
+        for target in moves(point):
+            if (target in seen or _route_load(target, found, barred, bounds) is None
+                    or not _step_ok(point, target, bounds["boundary"], bounds["coarse"], bounds["fine"], bounds["mv"])
+                    or not allowed(point, target)):
+                continue
+            total = spent + cost(target)
+            if target not in best or total < best[target][0]:
+                best[target] = (total, point)
+                heapq.heappush(queue, (total, target.frequency_mhz, target.voltage_mv))
+    reached = [p for p in targets if p in best and p != start and p.frequency_mhz > start.frequency_mhz]
+    _require(reached, "no reachable proven baseline")
+    point = max(reached, key=lambda p: found[p]["ghs"])
+    route = []
+    while point is not None:
+        route.append(point)
+        point = best[point][1]
+    return route[::-1]
+
+
 def step_denial(o, target, *, now, tracker, timing, optimizer, limits, bounds):
     """Run normal load, thermal, forecast, timing and recovery guards on a proposed move."""
     start = o.point
@@ -364,6 +463,8 @@ class RapidRamp:
         self.pending = False
         self.baseline = None
         self.first_move = None
+        self.proven = False
+        self.interrupted = False
 
     @property
     def active(self):
@@ -380,6 +481,10 @@ class RapidRamp:
     def stop(self, reason, *, failed=True):
         if not self.active:
             return
+        if self.proven and reason in NETWORK_INTERRUPTIONS:
+            # Losing the network says nothing about the setting. Plan again
+            # from wherever the miner is once it is healthy.
+            failed, self.interrupted = False, True
         self.phase = "fallback" if failed else "cancelled"
         self.reason = reason
         self.samples.clear()
@@ -407,6 +512,54 @@ class RapidRamp:
             self.history.note(now, "ramp_armed", self.path[-1].point, length=len(self.path) - 1)
         except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError, AttributeError,
                 KeyError, IndexError, RecursionError) as exc:
+            self.phase = "unavailable"
+            self.reason = str(exc) if type(exc) is ValueError else "Invalid or unavailable ramp evidence"
+
+    def arm_proven(self, start, *, now, info, profiles, bounds, limits, allowed):
+        """Return after a pool loss or controller restart using many qualified windows.
+
+        Unlike a supervised trace this needs no single recording. Each setting
+        on the route has already passed full windows on this board and setup.
+        The same measured checks run before every move.
+        """
+        try:
+            _require(self.history is not None and self.history.db and not self.history.error,
+                     "qualified history unavailable")
+            _require(profiles.get("enabled") and not profiles.get("persistence_warning"),
+                     "qualified history unavailable")
+            _require((info.get("uptimeSeconds") or 0) >= 600, "miner restarted recently")
+            _require(not self.history.db.execute("""
+                SELECT 1 FROM events e WHERE at >= ? AND (kind IN
+                ('unexpected_reboot','current_trip','emergency_pause','pause_verified',
+                 'cooling_warning','current_warning','recovery')
+                OR kind='derate' AND NOT EXISTS (SELECT 1 FROM events p WHERE p.kind IN
+                   ('pool_disconnected','pool_reconnected') AND ABS(p.at - e.at) <= 180)) LIMIT 1
+            """, (now - 86400,)).fetchone(), "recent protective event")
+            found, barred = _return_history(self.history, now, limits)
+            targets, errors = [], {}
+            for p in profiles.get("profiles", []):
+                point = OperatingPoint(**p["point"])
+                error = (p.get("performance") or {}).get("error_pct_p50")
+                if type(error) in (int, float):
+                    errors[point] = error
+                if (p["tier"]["name"] in {"bronze", "silver", "gold", "platinum"}
+                        and p["tier"]["best_seconds"] >= 1800 and not p["restart_tests"]["pending"]
+                        and not p["recovery_tests"]["pending"] and point.frequency_mhz >= bounds["boundary"]
+                        and point in found and found[point]["recent"] >= 3 and found[point]["ghs"] >= 2000):
+                    targets.append(point)
+            _require(targets, "no recent Bronze baseline")
+            route = proven_route(start, found, targets, errors, bounds=bounds,
+                                 error_limit=limits["error_pct"], allowed=allowed, barred=barred)
+            _require(2 <= len(route) <= 200, "no reachable proven baseline")
+            loads = [_route_load(p, found, barred, bounds) for p in route]
+            loads[0] = loads[0] or loads[1]
+            self.bounds = bounds
+            self.path = tuple(Step(p, ROUTE_DWELL_SECONDS, load["amps"], load["watts"], load["asic"], load["vr"],
+                                   errors.get(p, 0.0), load["ghs"]) for p, load in zip(route, loads))
+            self.proven = True
+            self.phase, self.reason = "startup", "Waiting for healthy startup"
+            self.history.note(now, "ramp_armed", self.path[-1].point, length=len(self.path) - 1)
+        except (sqlite3.Error, ValueError, TypeError, OverflowError, AttributeError, KeyError, IndexError) as exc:
             self.phase = "unavailable"
             self.reason = str(exc) if type(exc) is ValueError else "Invalid or unavailable ramp evidence"
 

@@ -239,7 +239,10 @@ class VirtualMiner:
     def wait(self, seconds):
         assert 0 < seconds <= 300
         while seconds > 0 and not self.stop.is_set():
-            delta = min(seconds, 5)
+            # Ramp polls are not multiples of five seconds. Never step over a mark.
+            marks = [m * HOUR for m in (24, 72, 168, self.args.hours, self.args.restart_at)
+                     if m and m * HOUR > self.elapsed]
+            delta = min([seconds, 5] + [m - self.elapsed for m in marks])
             gh = self.rate * delta
             self.cumulative_gh += gh
             self.last_day.append(gh)

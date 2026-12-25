@@ -272,3 +272,237 @@ class TraceTests(unittest.TestCase):
                 self.assertFalse(arm().active)
             finally:
                 history.close()
+
+
+class ProvenReturnTests(unittest.TestCase):
+    """Return through settings this board has already qualified many times."""
+    now = 1_800_000_000
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        from performance import OperatingHistory
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.history = OperatingHistory(str(Path(folder.name, "test.db")), {}, self.now)
+        self.addCleanup(self.history.close)
+        self.bounds = dict(safe=OperatingPoint(950, 1165), boundary=1000, min_mv=1175, coarse=25, fine=5, mv=5)
+        self.limits = dict(frequency_mhz=1200, voltage_mv=1340, current_a=29.5, power_w=44,
+                           asic_c=65, vr_c=89, input_mv=5000, error_pct=1)
+        self.count = 0
+        for f, v in ((950, 1170), (950, 1175), (975, 1175), (1000, 1175), (1000, 1180), (1005, 1175),
+                     (1005, 1180), (1010, 1180)):
+            self.windows(f, v)
+        self.profiles = dict(enabled=True, profiles=[self.profile(1000, 1175), self.profile(1010, 1180)])
+
+    def windows(self, f, v, count=4, age=3600, **changes):
+        row = dict(asic=45, vr=50, watts=35, amps=22, peak=23, ghs=f * 2.04, context=self.history.context)
+        row.update(changes)
+        for _ in range(count):
+            self.count += 1
+            self.history.db.execute(
+                "INSERT INTO windows(at,context,freq,volt,asic,vr,watts,amps,peak,ghs) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (self.now - age - self.count, row["context"], f, v, row["asic"], row["vr"], row["watts"],
+                 row["amps"], row["peak"], row["ghs"]))
+
+    @staticmethod
+    def profile(f, v, tier="bronze", error=.1, seconds=1800):
+        return dict(point=dict(frequency_mhz=f, voltage_mv=v), tier=dict(name=tier, best_seconds=seconds),
+                    performance=dict(error_pct_p50=error), restart_tests=dict(pending=None),
+                    recovery_tests=dict(pending=None))
+
+    def plan(self, start=None, allowed=lambda a, b: True, **info):
+        ramp = RapidRamp(self.history, self.now)
+        ramp.arm_proven(start or self.bounds["safe"], now=self.now, info=dict(uptimeSeconds=9000, **info),
+                        profiles=self.profiles, bounds=self.bounds, limits=self.limits, allowed=allowed)
+        return ramp, [(s.point.frequency_mhz, s.point.voltage_mv) for s in ramp.path]
+
+    def test_best_bronze_target_is_reached_one_axis_and_one_bounded_step_at_a_time(self):
+        ramp, route = self.plan()
+        self.assertTrue(ramp.active, ramp.reason)
+        self.assertEqual((route[0], route[-1]), ((950, 1165), (1010, 1180)))
+        for (f, v), (g, w) in zip(route, route[1:]):
+            self.assertTrue((g == f and w == v + 5) or (w == v and 0 < g - f <= (25 if f < 1000 else 5)))
+            self.assertTrue(v >= 1175 or g == 950)
+        self.assertEqual(self.plan(start=OperatingPoint(975, 1175))[1][0], (975, 1175))
+
+    def test_only_recent_healthy_bronze_evidence_can_be_a_target(self):
+        for change in (dict(tier=dict(name="unrated", best_seconds=9999)), dict(tier=dict(name="bronze", best_seconds=1799)),
+                       dict(restart_tests=dict(pending=1)), dict(recovery_tests=dict(pending=1))):
+            with self.subTest(change=change):
+                self.profiles["profiles"] = [{**self.profile(1010, 1180), **change}]
+                self.assertEqual(self.plan()[0].reason, "no recent Bronze baseline")
+        self.profiles["profiles"] = [self.profile(1010, 1180)]
+        self.history.db.execute("UPDATE windows SET at=at-8*86400 WHERE freq=1010")
+        self.assertEqual(self.plan()[0].reason, "no recent Bronze baseline")
+
+    def test_high_load_other_setups_and_disabled_history_are_excluded(self):
+        for column, value in (("peak", 28), ("watts", 42), ("asic", 60), ("vr", 80), ("ghs", 1800), ("context", "other")):
+            with self.subTest(column=column):
+                old = self.history.db.execute(f"SELECT {column} FROM windows WHERE freq=1010").fetchone()[0]
+                self.history.db.execute(f"UPDATE windows SET {column}=? WHERE freq=1010", (value,))
+                self.assertEqual(self.plan()[1][-1], (1000, 1175))
+                self.history.db.execute(f"UPDATE windows SET {column}=? WHERE freq=1010", (old,))
+        self.profiles["enabled"] = False
+        self.assertFalse(self.plan()[0].active)
+
+    def test_protective_events_block_but_a_pool_loss_derate_does_not(self):
+        self.history.event(self.now - 600, "derate", self.bounds["safe"])
+        self.assertEqual(self.plan()[0].reason, "recent protective event")
+        self.history.event(self.now - 590, "pool_reconnected")
+        self.assertTrue(self.plan()[0].active)
+        for kind in ("current_trip", "emergency_pause", "unexpected_reboot", "cooling_warning", "recovery"):
+            with self.subTest(kind=kind):
+                self.history.event(self.now - 60, kind)
+                self.assertFalse(self.plan()[0].active)
+                self.history.db.execute("DELETE FROM events WHERE kind=?", (kind,))
+        ramp = RapidRamp(self.history, self.now)
+        ramp.arm_proven(self.bounds["safe"], now=self.now, info=dict(uptimeSeconds=599), profiles=self.profiles,
+                        bounds=self.bounds, limits=self.limits, allowed=lambda a, b: True)
+        self.assertEqual(ramp.reason, "miner restarted recently")
+
+    def test_a_failed_step_is_avoided_until_it_has_fresh_windows_or_a_day_passes(self):
+        self.history.note(self.now - 3000, "ramp_failed", OperatingPoint(1005, 1180))
+        self.assertEqual(self.plan()[1][-1], (1000, 1175))
+        self.windows(1005, 1180, 3, age=100)
+        self.assertEqual(self.plan()[1][-1], (1010, 1180))
+        self.history.note(self.now - 50, "ramp_failed", OperatingPoint(950, 1170))
+        self.assertFalse(self.plan()[0].active)
+        self.history.db.execute("UPDATE tuning_notes SET at=at-86400")
+        self.assertTrue(self.plan()[0].active)
+
+    def test_learned_minimums_block_a_move_and_low_error_settings_are_preferred(self):
+        _, route = self.plan(allowed=lambda a, b: not (b.frequency_mhz == 1005 and b.voltage_mv < 1180))
+        self.assertNotIn((1005, 1175), route)
+        self.assertEqual(route[-1], (1010, 1180))
+        self.assertFalse(self.plan(allowed=lambda a, b: False)[0].active)
+        self.profiles["profiles"].append(self.profile(1000, 1180, "unrated", error=.6))
+        self.assertNotIn((1000, 1180), self.plan()[1])
+        self.profiles["profiles"][-1] = self.profile(1005, 1175, "unrated", error=.6)
+        self.assertNotIn((1005, 1175), self.plan()[1])
+
+    def test_an_unmeasured_voltage_step_needs_a_higher_proven_clock_at_that_voltage(self):
+        # The ordinary climb raises voltage at 950 and first measures at 975.
+        self.history.db.execute("DELETE FROM windows WHERE freq IN (975, 1000)")
+        for f, v in ((975, 1180), (1000, 1180)):
+            self.windows(f, v)
+        ramp, route = self.plan()
+        self.assertIn((950, 1180), route)
+        step = next(s for s in ramp.path if s.point == OperatingPoint(950, 1180))
+        self.assertEqual((step.peak_a, step.ghs), (23, 975 * 2.04))
+        self.history.db.execute("DELETE FROM windows WHERE freq=975")
+        self.history.db.execute("DELETE FROM windows WHERE freq=1000")
+        self.assertFalse(self.plan()[0].active)
+
+
+class ReturnWorkerTests(unittest.TestCase):
+    """Run the real worker with seeded history. No host or hardware writes."""
+    chain = [(800, 1175), (825, 1175), (850, 1175), (875, 1175), (900, 1175), (925, 1175), (950, 1175), (975, 1175),
+             (1000, 1175), (1005, 1175), (1010, 1175)]
+
+    def run_worker(self, polls, on_poll=None, tier="bronze", seed=True):
+        from unittest.mock import patch
+        import autotune
+        from tests import test_safety_governor
+        worker = test_safety_governor.WorkerTests()
+        worker.setUp()
+        self.addCleanup(worker.doCleanups)
+        worker.miner.update(min_freq=1000, max_freq=1200, start_freq=1010, min_volt=1175, max_volt=1300, start_volt=1175,
+                            max_temp=68, max_watts=44, hard_max_watts=44.5, max_vr_temp=90, gamma601_live_budget_w=44,
+                            recovery_freq=800, recovery_volt=1175)
+        worker.miner["policy_overrides"].update(hypertune_sustained_search_enabled=True, regulator_current_warning_a=29.5,
+                                               regulator_current_hard_limit_a=29.8)
+        worker.cfg.update(recovery_startup_soak_seconds=120, recovery_safe_start_enabled=True, autotune_settle_time=30,
+                          hypertune_sustained_search_enabled=True, hypertune_coarse_frequency_step_mhz=25, voltage_step=5)
+        worker.info.update(version="v2.15.4", maxPower=40, sharesAccepted=50, sharesRejected=0, uptimeSeconds=5000)
+        chain, first, ramps = self.chain, worker.now, []
+
+        class Seeded(autotune.OperatingHistory):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                for n, (f, v) in enumerate(chain * 4 if seed else ()):
+                    self.db.execute("INSERT INTO windows(at,context,freq,volt,asic,vr,watts,amps,peak,ghs) "
+                                    "VALUES(?,?,?,?,45,55,26,18,19,?)", (first - 7200 - n, self.context, f, v, f * 2.04))
+
+        status = autotune.HardenedProfileRegistry.status
+
+        def tiers(registry, *args, **kwargs):
+            result = status(registry, *args, **kwargs)
+            return dict(result, profiles=[ProvenReturnTests.profile(1010, 1175, tier)])
+
+        arm = RapidRamp.arm_proven
+
+        def spy(ramp, *args, **kwargs):
+            ramps.append(ramp)
+            return arm(ramp, *args, **kwargs)
+
+        def tick(_):
+            info, rate = worker.info, worker.info["frequency"] * 2.04
+            info.update(hashRate=rate, hashRate_1m=rate, expectedHashrate=rate, uptimeSeconds=5000 + int(worker.now - first),
+                        sharesAccepted=info["sharesAccepted"] + 1, hashrateMonitor={"asics": [{"domains": [rate / 4] * 4}]})
+            if on_poll:
+                on_poll(worker)
+
+        with (patch.object(autotune, "OperatingHistory", Seeded), patch.object(RapidRamp, "arm_proven", spy),
+              patch.object(autotune.HardenedProfileRegistry, "status", tiers)):
+            worker.run_polls(polls, on_poll=tick)
+        self.assertFalse(worker.restarts or worker.pauses, worker.messages[-6:])
+        return worker, ramps
+
+    def test_controller_restart_returns_through_the_proven_chain_in_minutes(self):
+        worker, ramps = self.run_worker(130)
+        self.assertEqual(len(ramps), 1)
+        self.assertEqual(ramps[0].phase, "completed", (ramps[0].status, worker.messages[-6:]))
+        self.assertEqual(worker.writes[:11], self.chain)
+        self.assertLess(worker.now - 1800000000, 700)
+        plain, none = self.run_worker(130, seed=False)
+        self.assertFalse(none[0].active)
+        self.assertLess(max(f for f, _ in plain.writes or [(800, 0)]), 900)
+
+    def test_without_a_tier_the_ordinary_climb_keeps_control(self):
+        worker, ramps = self.run_worker(130, tier="unrated")
+        self.assertEqual(ramps[0].phase, "unavailable")
+        self.assertLess(max(f for f, _ in worker.writes or [(800, 0)]), 900)
+
+    def test_a_problem_on_the_way_stops_the_return_without_another_increase(self):
+        def fault(worker):
+            if worker.info["frequency"] == 900:
+                worker.info.update(sharesRejected=1)
+        worker, ramps = self.run_worker(80, on_poll=fault)
+        self.assertEqual(ramps[0].phase, "fallback", ramps[0].status)
+        self.assertEqual(max(f for f, _ in worker.writes), 900)
+
+    def test_a_dropped_connection_pauses_the_return_and_it_resumes_from_the_same_clock(self):
+        gap = []
+
+        def drop(worker):
+            worker.read = lambda: worker.info.copy()
+            if worker.info["frequency"] == 900 and len(gap) < 2:
+                gap.append(worker.now)
+                worker.read = lambda: None
+        worker, ramps = self.run_worker(170, on_poll=drop)
+        self.assertEqual([r.phase for r in ramps], ["cancelled", "completed"],
+                         ([r.status for r in ramps], worker.writes, worker.messages[-6:]))
+        self.assertEqual(ramps[1].path[0].point, OperatingPoint(900, 1175))
+        self.assertEqual(worker.writes[:11], self.chain)
+
+    def test_pool_loss_in_a_running_worker_leads_to_one_return(self):
+        cut, off = [], dict(hashRate=0, temp=-1, vrTemp=16, power=5, current=-300, actualFrequency=50,
+                            coreVoltageActual=21, expectedHashrate=0)
+
+        def outage(worker):
+            info = worker.info
+            if info["frequency"] >= 1010 and worker.now > 1800001200 and len(cut) < 6:
+                cut.append(worker.now)
+                info.update(off)
+            elif cut and info["temp"] == -1:
+                info.update(temp=45, vrTemp=55, power=26, current=18500, actualFrequency=info["frequency"],
+                            coreVoltageActual=info["coreVoltage"] - 7)
+            elif cut and len(cut) < 6:
+                cut.append(worker.now)
+                info.update(off)
+        worker, ramps = self.run_worker(620, on_poll=outage)
+        self.assertEqual([r.phase for r in ramps], ["completed", "completed"],
+                         ([r.status for r in ramps], worker.writes[-14:], worker.messages[-6:]))
+        again = worker.writes[len(worker.writes) - worker.writes[::-1].index((800, 1175)):]
+        self.assertEqual(again[:10], self.chain[1:])
