@@ -7677,11 +7677,11 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 _reset_observation()
                 stop_event.wait(SAMPLE_INTERVAL)
                 continue
-            if rapid.interrupted or rapid.proven and rapid.phase == "fallback":
+            if rapid.interrupted or rapid.failed_step is not None:
                 # A short sample can fail by chance. A failed step stays barred. Once the
                 # ordinary climb has measured its way past it, plan the rest again.
-                return_after = None if rapid.interrupted else rapid.path[rapid.index].point
-                rapid.interrupted = rapid.proven = False
+                return_after = rapid.failed_step
+                rapid.interrupted, rapid.failed_step = False, None
                 if return_retries < 5:
                     return_until, return_retries = now + 7200, return_retries + 1
             if now < return_until and not rapid.active and startup_soak_complete:

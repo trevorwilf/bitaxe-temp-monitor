@@ -97,8 +97,10 @@ The worker plans once, after every hold from the interruption has cleared:
   before each write. Settings with low measured errors are preferred.
 
 A failed step is avoided for a day, or until it has three new qualified
-windows. The ordinary climb takes over there. Once it has passed that step
-with a full window, the worker plans the rest of the route again. A dropped connection or another pool loss is not a failure. The
+windows. The ordinary climb takes over there. If the step failed on errors, work
+or a share, which can happen by chance in a short sample, the worker plans the
+rest of the route again once the ordinary climb has passed it with a full
+window. A load limit, a fault or an outside change ends the return. A dropped connection or another pool loss is not a failure. The
 worker plans again from the current setting after three minutes of steady
 contact. All of these retries together
 are limited to five. Arrival starts

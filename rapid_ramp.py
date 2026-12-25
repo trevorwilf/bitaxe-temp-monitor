@@ -25,6 +25,11 @@ ROUTE_DWELL_SECONDS = 15
 FAILED_STEP_SECONDS = 86400
 QUALIFIED_TARGET_WINDOWS = 12
 NETWORK_INTERRUPTIONS = ("Connection lost", "Polling gap", "Pool lost")
+# A short sample can fail these on a healthy miner. Everything else, such as a
+# load limit, a fault or an outside change, leaves the ordinary climb in charge.
+CHANCE_FAILURES = ("Persistent hardware errors", "Impaired hashrate, domains or error rate",
+                   "Work did not settle before the deadline",
+                   "Sample gap, setting change, reboot or share error")
 
 
 def _positive(n):
@@ -473,6 +478,7 @@ class RapidRamp:
         self.first_move = None
         self.proven = False
         self.interrupted = False
+        self.failed_step = None
 
     @property
     def active(self):
@@ -493,6 +499,8 @@ class RapidRamp:
             # Losing the network says nothing about the setting. Plan again
             # from wherever the miner is once it is healthy.
             failed, self.interrupted = False, True
+        elif self.proven and failed and reason in CHANCE_FAILURES:
+            self.failed_step = self.path[self.index].point
         self.phase = "fallback" if failed else "cancelled"
         self.reason = reason
         self.samples.clear()

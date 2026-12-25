@@ -513,6 +513,31 @@ class ReturnWorkerTests(unittest.TestCase):
         self.assertGreater(ramps[1].started - bad[-1], 150)
         self.assertTrue(all(b[0] - a[0] <= 25 for a, b in zip(worker.writes, worker.writes[1:])))
 
+    def test_a_load_problem_ends_the_return_for_good(self):
+        hot = []
+
+        def load(worker):
+            over = worker.info["frequency"] == 850 and len(hot) < 3
+            if over:
+                hot.append(worker.now)
+            worker.info["current"] = 21000 if over else 18500
+        worker, ramps = self.run_worker(260, on_poll=load)
+        self.assertEqual([(r.phase, r.reason) for r in ramps],
+                         [("fallback", "Outside the measured work or load range")], worker.messages[-6:])
+        self.assertGreater(max(f for f, _ in worker.writes), 850)
+
+    def test_only_chance_failures_and_network_gaps_can_be_retried(self):
+        import rapid_ramp
+        for reason, step, again in ((rapid_ramp.CHANCE_FAILURES[0], OperatingPoint(1, 1), False),
+                                    ("Fault recovery took priority", None, False), ("Miner rebooted", None, False),
+                                    ("External settings change", None, False), ("Pool lost", None, True)):
+            with self.subTest(reason=reason):
+                ramp = RapidRamp(None, 0)
+                ramp.proven, ramp.phase = True, "ramping"
+                ramp.path = (Step(OperatingPoint(1, 1), 15, 1, 1, 1, 1, 0, 1),)
+                ramp.stop(reason)
+                self.assertEqual((ramp.failed_step, ramp.interrupted), (step, again))
+
     def test_a_dropped_connection_pauses_the_return_and_it_resumes_from_the_same_clock(self):
         gap = []
 
