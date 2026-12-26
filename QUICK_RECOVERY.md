@@ -98,7 +98,10 @@ The worker plans once, after every hold from the interruption has cleared:
   least three qualified windows in the last seven days, or confirmed by the
   optimizer with at least twelve and no recorded failure.
 - Every step must be a setting with qualified windows on the same setup in the
-  last 14 days. A voltage step can also sit between two proven voltages at the
+  last 14 days. Its three latest windows must sit below the return's current
+  and power stops, so one warm evening does not bar it. The live reading must
+  stay below the same stops at every step.
+  A voltage step can also sit between two proven voltages at the
   same clock. Below the tuning range it can rely on a higher proven clock at
   that voltage. Learned minimums and cooldowns still apply.
 - Moves are the same size as in a supervised ramp and use the same checks

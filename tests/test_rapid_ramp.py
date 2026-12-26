@@ -368,6 +368,23 @@ class ProvenReturnTests(unittest.TestCase):
         self.profiles["enabled"] = False
         self.assertFalse(self.plan()[0].active)
 
+    def test_an_old_hot_reading_does_not_bar_a_setting_but_the_latest_ones_do(self):
+        # Dec 25: one 27.75 A evening window hid 1100/1325 from the 05:00 return at 27.2 A.
+        for column, field, value in (("peak", "peak_a", 27.8), ("watts", "peak_w", 41.9)):
+            with self.subTest(column=column):
+                old = self.history.db.execute(f"SELECT {column} FROM windows WHERE freq=1010").fetchone()[0]
+                order = "SELECT at FROM windows WHERE freq=1010 ORDER BY at {} LIMIT 1"
+                change = f"UPDATE windows SET {column}=? WHERE freq=1010 AND at=({order})"
+                self.history.db.execute(change.format("ASC"), (value,))
+                ramp, route = self.plan()
+                self.assertEqual(route[-1], (1010, 1180))
+                # The highest reading still bounds the step.
+                self.assertEqual(getattr(ramp.path[-1], field), value)
+                for bad in (value, None):
+                    self.history.db.execute(change.format("DESC"), (bad,))
+                    self.assertEqual(self.plan()[1][-1], (1000, 1175))
+                self.history.db.execute(f"UPDATE windows SET {column}=? WHERE freq=1010", (old,))
+
     def test_protective_events_block_but_a_pool_loss_derate_does_not(self):
         self.history.event(self.now - 600, "derate", self.bounds["safe"])
         self.assertEqual(self.plan()[0].reason, "recent protective event")

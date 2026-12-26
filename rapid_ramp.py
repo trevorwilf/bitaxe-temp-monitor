@@ -24,6 +24,7 @@ TARGET_DAYS = 7
 ROUTE_DWELL_SECONDS = 15
 FAILED_STEP_SECONDS = 86400
 QUALIFIED_TARGET_WINDOWS = 12
+LATEST_LOAD_WINDOWS = 3
 NO_ROUTE = "no reachable proven baseline"
 NETWORK_INTERRUPTIONS = ("Connection lost", "Polling gap", "Pool lost")
 # A short sample can fail these on a healthy miner. Everything else, such as a
@@ -326,15 +327,28 @@ def choose_path(trace, *, history, profiles, info, now, policy, limits):
 
 
 def _return_history(history, now, limits):
-    """Qualified windows for this exact setup, with room below every ramp stop."""
+    """Qualified windows for this exact setup, with room below every ramp stop.
+
+    Judge current and power by the latest windows. One warm evening would
+    otherwise bar a setting for two weeks. The highest readings still bound
+    each step, and a live reading at a ramp stop still ends the return.
+    """
     rows = history.db.execute("""
         SELECT freq, volt, COUNT(*), SUM(at >= ?), MAX(at), MAX(peak), MAX(watts), MAX(asic), MAX(vr), AVG(ghs)
         FROM windows WHERE context=? AND at BETWEEN ? AND ? GROUP BY freq, volt
     """, (now - TARGET_DAYS * 86400, history.context, now - ROUTE_DAYS * 86400, now)).fetchall()
+    latest = {}
+    for f, v, peak, power in history.db.execute(
+            "SELECT freq, volt, peak, watts FROM windows WHERE context=? AND at BETWEEN ? AND ? ORDER BY at DESC",
+            (history.context, now - ROUTE_DAYS * 86400, now)):
+        loads = latest.setdefault((f, v), [])
+        if len(loads) < LATEST_LOAD_WINDOWS:
+            loads.append((peak, power))
     found = {}
     for f, v, count, recent, last, amps, watts, asic, vr, rate in rows:
         if (all(map(_positive, (f, v, amps, watts, asic, vr, rate))) and rate >= .95 * f * 2.04
-                and amps < limits["current_a"] * .94 and watts < limits["power_w"] * .95
+                and all(_positive(peak) and _positive(power) and peak < limits["current_a"] * .94
+                        and power < limits["power_w"] * .95 for peak, power in latest[f, v])
                 and asic < limits["asic_c"] - 6 and vr < limits["vr_c"] - 10
                 and f <= limits["frequency_mhz"] and v <= limits["voltage_mv"]):
             found[OperatingPoint(f, v)] = dict(recent=recent or 0, last=last, amps=amps, watts=watts,
