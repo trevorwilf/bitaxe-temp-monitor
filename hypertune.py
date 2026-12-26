@@ -625,6 +625,24 @@ class FrequencySweep:
     last_clean: Optional[TuningObservation] = None
 
 
+class ClockEvidence(NamedTuple):
+    """Measured gain of one complete clock comparison in GH/s."""
+    point: OperatingPoint
+    gain: float
+    tail: float
+
+
+# A 5 MHz Gamma gain is about 10 GH/s. Five adjacent comparisons
+# resolve it at the observed 602 window noise of roughly 15 GH/s.
+CLOCK_PAIR_COUNT = 5
+# One comparison of a clock step scatters by about 1.1% of the hashrate. That is
+# 25 GH/s on the recorded Gamma 601 comparisons, against a promised 10 per 5 MHz.
+CLOCK_SCATTER = 0.011
+CLOCK_EVIDENCE_LIMIT = 5
+# Log odds that settle a set early. The step-by-step final ascent still follows.
+CLOCK_EVIDENCE_SCORE = 1.4
+
+
 class ClockPair(NamedTuple):
     """Differences from the two bracketing reference windows in GH/s."""
     median: float
@@ -738,6 +756,7 @@ class HypertuneController:
         self.shorter_target = None
         self.performance_retry = None
         self.clock_pairs = []
+        self.clock_evidence = []
         self.pending_wins = 0
         self.pending_required_wins = self.policy.challenger_confirmations
         self.search_step_mhz = self._aligned_coarse_step()
@@ -859,6 +878,7 @@ class HypertuneController:
         self.pending_required_wins = self.policy.challenger_confirmations
         self.paired_deltas.clear()
         self.clock_pairs.clear()
+        self.clock_evidence.clear()
         self.comparison_retry = False
         self.consistent_gains = 0
         self.voltage_target_mhz = None
@@ -971,7 +991,7 @@ class HypertuneController:
             self._cancel_sweep("shorter comparison interrupted")
             return self._hold("Shorter comparison canceled while optimization is unavailable")
         if (self.consistent_gains or self.voltage_target_mhz is not None or self.stale_retry_counts
-                or self.clock_pairs or self.shorter_target) and (
+                or self.clock_pairs or self.clock_evidence or self.shorter_target) and (
                 blocked or not self.staged_search
                 or (not current_ok and not (self.sweep and observation.point == self.challenger))):
             # An interruption breaks the sequence. The governor owns any
@@ -1249,6 +1269,7 @@ class HypertuneController:
                 and o.continuous_shares(self.reference_before.share_counts)
                 and self._can_remeasure(o, runtime_max, target)):
             self.clock_pairs.clear()
+            self.clock_evidence.clear()
             self.stale_retry_counts = counts
             self.stale_retry_point = o.point
             self.audit.append(("stale_replaced", o.point, {"scope": "comparison", "wins": self.pending_wins}))
@@ -1876,7 +1897,9 @@ class HypertuneController:
                 "retest_mhz": self.pending_retest.frequency_mhz if self.pending_retest else None,
                 "consistent_gains": self.consistent_gains,
                 "clock_pairs": len(self.clock_pairs),
-                "clock_pairs_required": self._clock_pair_count,
+                "clock_pairs_required": CLOCK_PAIR_COUNT,
+                "clock_evidence": len(self.clock_evidence),
+                "clock_evidence_limit": CLOCK_EVIDENCE_LIMIT,
                 "historical_target": (OperatingPoint(*self.confirmed_points[0]).as_dict()
                                       if self.sustained_search and self.confirmed_points else None),
                 "shorter_target": self.shorter_target.as_dict() if self.shorter_target else None,
@@ -2252,74 +2275,88 @@ class HypertuneController:
             and candidate.p10_hashrate_ghs >= 0.96 * c["reference_p10_ghs"]
         )
 
-    @property
-    def _clock_pair_count(self):
-        # A 5 MHz Gamma gain is about 10 GH/s. Five adjacent comparisons
-        # resolve it at the observed 602 window noise of roughly 15 GH/s.
-        return 5 if self.gamma602_search else 3
+    def _pooled_clock_check(self, before, candidate, after, kind):
+        """Add up repeated clock comparisons until they settle the question.
+
+        One comparison is noisier than the gain it looks for, so asking for
+        separate wins lets one unlucky result end a climb that pays. Weigh "gains
+        what the clock promises" against "gains nothing" over the whole set.
+        Return None to leave the decision to the individual comparison.
+        """
+        c = self.last_comparison
+        step = candidate.point.frequency_mhz - before.point.frequency_mhz
+        healthy = (self._staged_trial(kind, candidate.point) and step > 0
+                   and not self.gamma602_search
+                   and (kind == "max_frequency" or self.maximum_champion == self.champion)
+                   and candidate.continuous_shares(before.share_counts)
+                   and after.continuous_shares(candidate.share_counts)
+                   and self._performance_miss(before, candidate, after))
+        if not healthy or any(e.point != candidate.point for e in self.clock_evidence):
+            self.clock_evidence.clear()
+        if not healthy:
+            return None
+        promised = before.expected_hashrate_ghs * step / before.point.frequency_mhz
+        work = candidate.mean_hashrate_ghs - (before.mean_hashrate_ghs + after.mean_hashrate_ghs) / 2
+        # Mean work carries more weight than the median of the same window.
+        self.clock_evidence.append(ClockEvidence(candidate.point, (c["delta_ghs"] + 2 * work) / 3,
+                                                 c["p10_delta_ghs"]))
+        n = len(self.clock_evidence)
+        scatter = CLOCK_SCATTER * c["reference_hashrate_ghs"]
+        score = promised / scatter ** 2 * sum(e.gain - promised / 2 for e in self.clock_evidence)
+        gain = statistics.mean(e.gain for e in self.clock_evidence)
+        tail_ok = statistics.mean(e.tail for e in self.clock_evidence) >= -c["noise_requirement_ghs"]
+        c.update(clock_comparisons=n, clock_score=round(score, 2), pooled_gain_ghs=gain, inconclusive=False)
+        self.consistent_gains = 0
+        summary = f"{n} pooled clock comparison{'s' * (n > 1)} averaged {gain:+.1f} of {promised:.1f} GH/s"
+        last = n >= CLOCK_EVIDENCE_LIMIT
+        if tail_ok and (score >= CLOCK_EVIDENCE_SCORE or last and score > 0):
+            self.clock_evidence.clear()
+            c.pop("failed_metric", None)
+            return "win", summary
+        if last or score <= -CLOCK_EVIDENCE_SCORE:
+            self.clock_evidence.clear()
+            c["failed_metric"] = "median_gain" if tail_ok else "lower_tail"
+            return "reject", summary
+        return "remeasure", f"{summary}. Gathering another complete comparison"
 
     def _paired_clock_check(self, before, candidate, after, kind, outcome, detail):
-        """Let a fixed set of small clock comparisons earn one confirmation.
+        """Let a fixed set of small 602 clock comparisons earn one confirmation.
 
         Keep strong individual wins. Once a set is open, no member can win
         alone or replace an earlier observation. A gap invalidates the set.
         """
         step = candidate.point.frequency_mhz - before.point.frequency_mhz
         c = self.last_comparison
-        if self.paired_deltas or not 0 < step <= 10:
+        if not self.gamma602_search or not 0 < step <= 10:
             return outcome, detail
         noise = c["noise_requirement_ghs"]
         mean_gain = candidate.mean_hashrate_ghs - (before.mean_hashrate_ghs + after.mean_hashrate_ghs) / 2
         minimum = before.expected_hashrate_ghs * step / before.point.frequency_mhz * 0.5
-        if self.gamma602_search:
-            # Never pool losses or let one large gain rescue a weak set.
-            # The 602 uses the full comparison noise, including baseline drift.
-            if outcome == "win" and not self.clock_pairs:
-                return outcome, detail
-            if (kind != "max_frequency" or (outcome != "win" and not c.get("inconclusive"))
-                    or c["delta_ghs"] < minimum or mean_gain < minimum or c["p10_delta_ghs"] < 0
-                    or not candidate.work_follows(before) or not after.work_follows(candidate)
-                    or not all(self._sweep_ready(o) for o in (before, candidate, after))):
-                partial = bool(self.clock_pairs)
-                self.clock_pairs.clear()
-                if partial and outcome == "win":
-                    c.update(inconclusive=True, failed_metric="paired_gain")
-                    return "reject", "Incomplete 602 set cannot count as a confirmation"
-                return outcome, detail
-        elif (not candidate.continuous_shares(before.share_counts)
-                or not after.continuous_shares(candidate.share_counts)
-                or not self._performance_miss(before, candidate, after)):
-            if not self.clock_pairs:
-                # Keep the original individual test on firmware without counters.
-                return outcome, detail
-            self.clock_pairs.clear()
-            self.last_rejection_unsafe = True
-            c["inconclusive"] = False
-            return "reject", "Small clock comparison interrupted or no longer qualified"
-        if outcome == "win" and not self.clock_pairs and mean_gain > 0.75 * noise:
+        # Never pool losses or let one large gain rescue a weak set.
+        # The 602 uses the full comparison noise, including baseline drift.
+        if outcome == "win" and not self.clock_pairs:
             return outcome, detail
-        if (c["delta_ghs"] < -noise or mean_gain < -noise
-                or c["p10_delta_ghs"] < -max(noise, 0.015 * c["reference_p10_ghs"])
-                or (kind == "headroom_frequency" and outcome == "reject" and not c.get("inconclusive"))):
+        if (kind != "max_frequency" or (outcome != "win" and not c.get("inconclusive"))
+                or c["delta_ghs"] < minimum or mean_gain < minimum or c["p10_delta_ghs"] < 0
+                or not candidate.work_follows(before) or not after.work_follows(candidate)
+                or not all(self._sweep_ready(o) for o in (before, candidate, after))):
+            partial = bool(self.clock_pairs)
             self.clock_pairs.clear()
-            c["inconclusive"] = False
-            return "reject", detail if outcome == "reject" else "Mean work fell despite a higher median"
-
-        typical_noise = (noise if self.gamma602_search else
-                         statistics.median(_window_median_noise_ghs(x) for x in (before, candidate, after)))
-        self.clock_pairs.append(ClockPair(c["delta_ghs"], mean_gain, c["p10_delta_ghs"], typical_noise))
+            if partial and outcome == "win":
+                c.update(inconclusive=True, failed_metric="paired_gain")
+                return "reject", "Incomplete 602 set cannot count as a confirmation"
+            return outcome, detail
+        self.clock_pairs.append(ClockPair(c["delta_ghs"], mean_gain, c["p10_delta_ghs"], noise))
         n = len(self.clock_pairs)
         c.update(clock_pairs=n, inconclusive=False)
         self.consistent_gains = 0
-        if n < self._clock_pair_count:
-            if self.gamma602_search:
-                c.pop("failed_metric", None)
-            return "remeasure", (f"Small clock comparison {n}/{self._clock_pair_count} measured. "
+        if n < CLOCK_PAIR_COUNT:
+            c.pop("failed_metric", None)
+            return "remeasure", (f"Small clock comparison {n}/{CLOCK_PAIR_COUNT} measured. "
                                  "Gathering another complete pair")
 
         pairs, self.clock_pairs = self.clock_pairs, []
-        typical = (max(p.noise for p in pairs) if self.gamma602_search
-                   else statistics.median(p.noise for p in pairs))
+        typical = max(p.noise for p in pairs)
         # Adjacent A-B-A comparisons share an A window. Both interior A
         # windows count twice. Retain the noise floor and observed spread.
         # Mean work carries more weight, with a separate median and tail gate.
@@ -2329,7 +2366,7 @@ class HypertuneController:
         gain = statistics.mean(p.median for p in pairs)
         work = statistics.mean(p.mean for p in pairs)
         tail = statistics.mean(p.tail for p in pairs)
-        score = statistics.median(scores) if self.gamma602_search else statistics.mean(scores)
+        score = statistics.median(scores)
         consistent = sum(p.median > 0 and p.mean > 0 for p in pairs)
         c.update(paired_gain_ghs=gain, paired_work_ghs=work, paired_tail_ghs=tail,
                  paired_score_ghs=score, paired_threshold_ghs=threshold)
@@ -2338,8 +2375,7 @@ class HypertuneController:
             c.pop("failed_metric", None)
             return "win", (f"{n} paired comparisons scored {score:.1f} GH/s "
                            f"above {threshold:.1f} GH/s uncertainty. One confirmation earned")
-        if self.gamma602_search:
-            c.update(inconclusive=True, failed_metric="paired_gain")
+        c.update(inconclusive=True, failed_metric="paired_gain")
         return "reject", f"{n} paired comparisons did not establish a sustained clock gain"
 
     def _performance_miss(self, before, candidate, after):
@@ -2487,8 +2523,10 @@ class HypertuneController:
             elif outcome == "win" or self.last_comparison.get("error_ok") is True:
                 self._note_trial_result(before, point, missed=False)
         self._track_small_gain(before, candidate, after, kind)
+        pooled = None
         if self._staged_trial(kind, point):
-            outcome, detail = self._paired_clock_check(before, candidate, after, kind, outcome, detail)
+            pooled = self._pooled_clock_check(before, candidate, after, kind)
+            outcome, detail = pooled or self._paired_clock_check(before, candidate, after, kind, outcome, detail)
             self.last_comparison.update(outcome=outcome, detail=detail)
             if outcome == "remeasure":
                 record_comparison(outcome)
@@ -2585,15 +2623,17 @@ class HypertuneController:
                 if len(self.paired_deltas) == 1:
                     # Earlier ordinary wins did not pass the stricter paired gates.
                     self.pending_wins = 0
+            # A settled set has already repeated what a second win would show.
+            wins = 2 if pooled else 1
             if self.pending_candidate == key:
-                self.pending_wins += 1
+                self.pending_wins += wins
                 self.pending_required_wins = max(
                     self.pending_required_wins,
                     pressure_confirmations,
                 )
             else:
                 self.pending_candidate = key
-                self.pending_wins = 1
+                self.pending_wins = wins
                 self.pending_required_wins = pressure_confirmations
             if self._provisional_voltage(kind, before, candidate, after):
                 self.pending_required_wins = 1
@@ -2808,7 +2848,7 @@ class HypertuneController:
             # Never discount observed scatter, drift, or an impaired lower tail.
             step = candidate.point.frequency_mhz - before.point.frequency_mhz
             floor = reference_hash * self.policy.noise_floor_pct / 100
-            if (kind in {"max_frequency", "headroom_frequency"} and not self.clock_pairs and not self.gamma602_search
+            if (kind in {"max_frequency", "headroom_frequency"} and not self.sustained_search and not self.gamma602_search
                     and before.point == after.point and 0 < step <= self.policy.min_frequency_step_mhz
                     and candidate.point.voltage_mv == before.point.voltage_mv
                     and delta > 0 and p10_delta >= 0 and noise <= floor

@@ -349,6 +349,10 @@
             if (search.shorter_target) {
                 row(control, 'Shorter comparison', point(search.shorter_target));
             }
+            if (search.clock_evidence > 0) {
+                row(control, 'Pooled clock comparisons',
+                    search.clock_evidence + ' of up to ' + search.clock_evidence_limit);
+            }
             if (search.clock_pairs > 0) {
                 row(control, 'Paired measurements for one gain',
                     search.clock_pairs + ' / ' + (search.clock_pairs_required || 3));

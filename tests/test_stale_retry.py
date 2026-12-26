@@ -189,25 +189,27 @@ class StaleRetryTests(unittest.TestCase):
                 self.assertEqual(fresh(c, 1000, 1205).point, OperatingPoint(1005, 1205))
 
     def test_clock_steps_and_final_verification_must_be_measured_again(self):
+        # A stale share in the first ascent leaves it one ordinary win of two.
+        # Without one, the first ascent settles the set and the second verifies it.
         for step in (1005, 1015, 1025):
-            for attempt in (1, 2, 3):
+            for attempt, visits, wins in ((1, 3, 0), (2, 2, 2)):
                 with self.subTest(step=step, attempt=attempt):
                     c = tuner()
                     fresh(c, 1000)
-                    for visit in range(1, 4):
+                    for visit in range(1, visits + 1):
                         for f in range(1005, 1030, 5):
                             if visit == attempt and f == step:
                                 d = fresh(c, f, stale=True)
                                 self.assertFalse(d.changed)
-                                self.assertEqual(c.pending_wins, visit-1)
+                                self.assertEqual(c.pending_wins, wins)
                                 self.assertEqual(c.champion.frequency_mhz, 1000)
                                 self.assertEqual(c.challenger.frequency_mhz, f)
                                 self.assertEqual(c.sweep.previous_clock, f-5)
                             d = fresh(c, f)
-                        if visit < 3:
+                        if visit < visits:
                             self.assertEqual(d.point, c.champion)
-                            self.assertEqual(c.pending_wins, visit-1)
                             fresh(c, 1000)
+                            self.assertEqual(c.sweep.promoting, visit == visits - 1)
                     self.assertTrue(d.details["promoted"])
                     self.assertEqual(c.champion.frequency_mhz, 1025)
                     self.assertIsNone(c.stale_retry_counts)

@@ -1059,19 +1059,22 @@ rejected share or override an electrical limit.
   95% of expected yield, measured movement and electrical and thermal headroom.
   A stricter configured limit can still require a one-window retry after a
   small regulator tick. A failed window cannot authorize an increase.
-- A comparison returns to the lower baseline to measure drift. A clear gain
-  can earn one confirmation. With continuous share counters and maximum
-  soak off, an ambiguous 5 or 10 MHz test can instead use **three paired
-  comparisons for one confirmation**. Each candidate is compared with the
-  baseline readings before and after it. At least two pairs must improve
-  both mean and median. Across the set, both gains must exceed half the
-  expected increase. The score weights the mean twice as heavily as the
-  median and must exceed the noise floor and measured uncertainty. The
-  average 10th percentile cannot drop at 5 MHz. At 10 MHz its allowed
-  drop is at most half the uncertainty threshold. A broken set earns no
-  credit. Without continuous counters the ordinary individual comparisons
-  still apply. The tuner needs the configured number of wins and a final
-  verified ascent. Intermediate steps cannot become saved profiles.
+- A comparison returns to the lower baseline to measure drift, so each
+  candidate is judged against the readings before and after it. One comparison
+  scatters by about 1.1% of the hashrate, more than a 5 or 10 MHz step can add.
+  With continuous share counters and maximum soak off, the tuner therefore
+  **adds up to five comparisons** at the same clock. After each one it weighs
+  "the step gains what its clock promises" against "it gains nothing". Mean
+  work counts twice as much as the median. A clear answer settles the set
+  early. After five, the more likely side wins. The average 10th percentile
+  may not fall by more than the measured noise.
+- A settled set counts as two confirmations, and the final step-by-step ascent
+  must still pass. A gap, reset or reject in the share counters, an
+  interruption or a change of target empties the set. Without continuous
+  counters, under chip caution or with a comparison that is not fully healthy,
+  individual comparisons and the configured number of wins still apply. The
+  Gamma 602 keeps its own sets of five. Intermediate steps cannot become saved
+  profiles.
 - The tuner can replace **one measurement containing a single stale share**
   during a sustained clock or voltage comparison. AxeOS must report exactly
   one new `Stale` rejection. The reason counts must match the reject total

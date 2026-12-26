@@ -3,7 +3,7 @@ import unittest
 
 from hypertune import OperatingPoint, ShareCounters, TunePhase
 from tests.test_small_gains import baseline, narrow_route
-from tests.test_sustained_search import tick, tuner
+from tests.test_sustained_search import sample, tick, tuner
 
 
 class ConfirmedRouteTests(unittest.TestCase):
@@ -161,100 +161,127 @@ def clock_pair(c, gain, *, step=10, mean=None, tail=None, **updates):
     return counted(c, 1020)
 
 
-class PairedEvidenceTests(unittest.TestCase):
-    def test_two_sets_required_and_final_ascent_still_measured(self):
+class PooledEvidenceTests(unittest.TestCase):
+    """A step of 10 MHz promises 20 GH/s. One comparison scatters by about 23."""
+
+    def route(self):
         c = narrow_route()
         counted(c, 1020)
-        for group in range(2):
-            for index in (1, 2, 3):
-                d = clock_pair(c, 15)
-                self.assertEqual(c.status()["sustained_search"]["clock_pairs"], index % 3)
-                self.assertEqual(c.pending_wins, group + int(index == 3))
-                self.assertEqual(c.champion, OperatingPoint(1020, 1280))
-                self.assertEqual(d.point, OperatingPoint(1025, 1280))
-                self.assertEqual(c.sweep.promoting, index == 3 and group == 1)
-        self.assertAlmostEqual(c.last_comparison["paired_work_ghs"], 15)
+        return c
+
+    def pool(self, c):
+        return c.status()["sustained_search"]["clock_evidence"]
+
+    def test_small_gains_settle_after_five_and_final_ascent_is_still_measured(self):
+        c = self.route()
+        for n in range(1, 6):
+            d = clock_pair(c, 15)
+            self.assertEqual(c.last_comparison["clock_comparisons"], n)
+            self.assertEqual(self.pool(c), n % 5)
+            self.assertEqual(c.champion, OperatingPoint(1020, 1280))
+            self.assertEqual(d.point, OperatingPoint(1025, 1280))
+            self.assertEqual(c.sweep.promoting, n == 5)
+        self.assertAlmostEqual(c.last_comparison["pooled_gain_ghs"], 15)
+        self.assertEqual(c.last_comparison["outcome"], "win")
         self.assertEqual(counted(c, 1025).point.frequency_mhz, 1030)
         self.assertTrue(counted(c, 1030).details["promoted"])
         self.assertEqual(c.champion, OperatingPoint(1030, 1280))
-        self.assertEqual(c.pending_wins, 0)
+        self.assertEqual((c.pending_wins, self.pool(c)), (0, 0))
 
-    def test_a_single_strong_comparison_cannot_replace_a_started_set(self):
-        c = narrow_route()
-        counted(c, 1020)
-        clock_pair(c, -5)
-        clock_pair(c, 44)
-        self.assertEqual((len(c.clock_pairs), c.pending_wins), (2, 0))
-        clock_pair(c, 0)
-        self.assertFalse(c.pending_wins)
-        self.assertFalse(c.clock_pairs)
-        self.assertEqual(c.last_comparison["outcome"], "reject")
+    def test_one_clear_gain_goes_straight_to_the_final_ascent(self):
+        c = self.route()
+        clock_pair(c, 50)
+        self.assertTrue(c.sweep.promoting)
+        self.assertEqual(c.champion, OperatingPoint(1020, 1280))
+        # The ascent keeps its own checks. A weak endpoint is not adopted.
+        counted(c, 1025)
+        counted(c, 1030, median_hashrate_ghs=2060, mean_hashrate_ghs=2060)
+        self.assertEqual(c.champion, OperatingPoint(1020, 1280))
 
-    def test_positive_median_alone_and_weak_lower_tail_do_not_count(self):
-        for step, gain, changes in ((10, 16, dict(mean=0)), (10, 15, dict(tail=-12)),
-                                    (5, 15, dict(tail=-1)), (5, 3, {})):
-            with self.subTest(step=step, gain=gain, **changes):
-                c = narrow_route()
-                if step == 5:
-                    c.learned_voltage_floors = ((1030, 1285),)
-                    c.verified_voltage_floors = ()
-                counted(c, 1020)
-                for _ in range(3):
-                    clock_pair(c, gain, step=step, **changes)
+    def test_one_unlucky_comparison_no_longer_ends_a_paying_climb(self):
+        for gains in ((-5, 44, 40), (44, -5, 40), (30, -5, 20, 20, 20)):
+            with self.subTest(gains=gains):
+                c = self.route()
+                for gain in gains:
+                    self.assertFalse(c.sweep.promoting)
+                    clock_pair(c, gain)
+                self.assertTrue(c.sweep.promoting)
+
+    def test_no_gain_or_a_loss_ends_the_climb(self):
+        for gains in ((-30,), (0, 0, 0, 0), (10, 8, 11, 9, 8), (44, -30, -25)):
+            with self.subTest(gains=gains):
+                c = self.route()
+                for gain in gains:
+                    self.assertEqual(c.challenger, OperatingPoint(1025, 1280))
+                    clock_pair(c, gain)
                 self.assertEqual(c.last_comparison["outcome"], "reject")
-                self.assertEqual(c.pending_wins, 0)
+                self.assertEqual((c.pending_wins, self.pool(c)), (0, 0))
                 self.assertEqual(c.champion, OperatingPoint(1020, 1280))
 
-    def test_share_reset_loss_and_inter_window_rejection_invalidate_a_set(self):
+    def test_higher_median_cannot_hide_lost_work_or_a_weak_lower_tail(self):
+        for changes, metric in ((dict(mean=0), "median_gain"), (dict(tail=-45), "lower_tail")):
+            with self.subTest(**changes):
+                c = self.route()
+                for _ in range(5):
+                    clock_pair(c, 25, **changes)
+                self.assertEqual(c.last_comparison["outcome"], "reject")
+                self.assertEqual(c.last_comparison["failed_metric"], metric)
+                self.assertEqual(c.champion, OperatingPoint(1020, 1280))
+
+    def test_broken_counters_empty_the_set_and_count_as_a_single_comparison(self):
         for counters in (None, ShareCounters(1, 0, 0), ShareCounters(168, 1, 1)):
             with self.subTest(counters=counters):
-                c = narrow_route()
-                counted(c, 1020)
-                clock_pair(c, 13)
-                self.assertEqual(len(c.clock_pairs), 1)
-                clock_pair(c, 40, share_counts=counters)
-                self.assertFalse(c.clock_pairs)
-                self.assertEqual(c.pending_wins, 0)
-                self.assertTrue(c.last_rejection_unsafe)
-                self.assertIsNone(c.performance_retry)
-                self.assertNotEqual(c.challenger_kind, "max_voltage")
+                c = self.route()
+                clock_pair(c, 15)
+                self.assertEqual(self.pool(c), 1)
+                clock_pair(c, 50, share_counts=counters)
+                self.assertNotIn("clock_score", c.last_comparison)
+                self.assertEqual((c.pending_wins, self.pool(c)), (1, 0))
+                self.assertFalse(c.sweep.promoting)
 
     def test_interrupt_or_lost_headroom_discards_all_evidence(self):
-        for interrupt in (True, False):
-            c = narrow_route()
-            counted(c, 1020)
-            clock_pair(c, 15)
-            if interrupt:
-                c.interrupt_search("policy change")
-            else:
-                counted(c, 1025, output_current_max_a=25.1)
-            self.assertFalse(c.clock_pairs)
-            self.assertEqual(c.pending_wins, 0)
-            self.assertIsNone(c.shorter_target)
-            self.assertEqual(c.champion, OperatingPoint(1020, 1280))
+        for interrupt in ("policy", "blocked", "current"):
+            with self.subTest(interrupt):
+                c = self.route()
+                clock_pair(c, 15)
+                if interrupt == "policy":
+                    c.interrupt_search("policy change")
+                elif interrupt == "blocked":
+                    c.observe(sample(1025, 1280), can_optimize=False, runtime_max_frequency=1100)
+                else:
+                    counted(c, 1025, output_current_max_a=25.1)
+                self.assertFalse(c.clock_evidence)
+                self.assertEqual(c.pending_wins, 0)
+                self.assertIsNone(c.shorter_target)
+                self.assertEqual(c.champion, OperatingPoint(1020, 1280))
 
-    def test_discard_partial_set_on_stale_and_require_clean_replacement(self):
-        c = narrow_route()
-        counted(c, 1020)
+    def test_stale_share_discards_the_set_and_requires_a_clean_replacement(self):
+        c = self.route()
         clock_pair(c, 15)
-        self.assertEqual(len(c.clock_pairs), 1)
+        self.assertEqual(self.pool(c), 1)
         d = counted(c, 1025, share_counts=ShareCounters(140, 1, 1), stale_delta=1, rejected_delta=1)
         self.assertFalse(d.changed)
-        self.assertFalse(c.clock_pairs)
+        self.assertFalse(self.pool(c))
         self.assertEqual(c.stale_retry_point, OperatingPoint(1025, 1280))
         d = counted(c, 1025, share_counts=ShareCounters(168, 1, 1))
         self.assertIsNone(c.stale_retry_point)
         self.assertEqual(d.point, OperatingPoint(1030, 1280))
         self.assertEqual(c.pending_wins, 0)
 
-    def test_a_clean_single_win_does_not_require_extra_windows(self):
-        c = narrow_route()
-        counted(c, 1020)
-        clock_pair(c, 30)
-        self.assertEqual(c.pending_wins, 1)
-        self.assertFalse(c.clock_pairs)
-        clock_pair(c, 30)
-        self.assertTrue(c.sweep.promoting)
+    def test_evidence_for_another_clock_never_counts(self):
+        c = self.route()
+        clock_pair(c, 15)
+        c.clock_evidence[0] = c.clock_evidence[0]._replace(point=OperatingPoint(1035, 1280), gain=500)
+        clock_pair(c, 15)
+        self.assertEqual((c.last_comparison["clock_comparisons"], self.pool(c)), (1, 1))
+        self.assertFalse(c.sweep.promoting)
+
+    def test_chip_caution_keeps_two_separate_wins(self):
+        c = self.route()
+        c.chip_caution = dict(frequency_mhz=1060, voltage_mv=1280)
+        clock_pair(c, 50)
+        self.assertNotIn("clock_score", c.last_comparison)
+        self.assertEqual((c.pending_wins, c.sweep.promoting), (1, False))
 
 
 class ChangedExperimentTests(unittest.TestCase):
