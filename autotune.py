@@ -5613,6 +5613,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         bounds = _ramp_bounds()
         if (load_guard.reason or load_guard.strikes or timing_margin.pending_rollback or timing_margin.active_trial
                 or timing_margin.derating or pending_setting_verification is not None or not can_optimize_now
+                or cooling_monitor.warning
                 or controller is not optimizer or optimizer.role != TrialRole.CHAMPION or optimizer.pending_candidate
                 or not _setting_matches(info, current_frequency, current_voltage, measured=True)):
             return

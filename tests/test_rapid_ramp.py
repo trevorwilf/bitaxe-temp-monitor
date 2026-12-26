@@ -373,7 +373,8 @@ class ProvenReturnTests(unittest.TestCase):
         self.assertEqual(self.plan()[0].reason, "recent protective event")
         self.history.event(self.now - 590, "pool_reconnected")
         self.assertTrue(self.plan()[0].active)
-        for kind in ("current_trip", "emergency_pause", "unexpected_reboot", "cooling_warning", "recovery"):
+        for kind in ("current_trip", "emergency_pause", "unexpected_reboot", "current_warning", "cooling_warning",
+                     "recovery"):
             with self.subTest(kind=kind):
                 self.history.event(self.now - 60, kind)
                 self.assertFalse(self.plan()[0].active)
@@ -382,6 +383,23 @@ class ProvenReturnTests(unittest.TestCase):
         ramp.arm_proven(self.bounds["safe"], now=self.now, info=dict(uptimeSeconds=599), profiles=self.profiles,
                         bounds=self.bounds, limits=self.limits, allowed=lambda a, b: True)
         self.assertEqual(ramp.reason, "miner restarted recently")
+
+    def test_three_full_windows_at_the_same_load_answer_a_cooling_warning(self):
+        blocked = "unanswered cooling warning"
+        self.history.event(self.now - 2000, "cooling_warning", OperatingPoint(1000, 1175))
+        self.assertEqual(self.plan()[0].reason, blocked)
+        self.windows(975, 1175, 5, age=100)
+        self.windows(1000, 1175, 2, age=100)
+        self.assertEqual(self.plan()[0].reason, blocked)
+        self.windows(1005, 1180, 1, age=100, asic=60)
+        self.windows(1005, 1180, 1, age=100, vr=80)
+        self.windows(1005, 1180, 1, age=100, context="other")
+        self.assertEqual(self.plan()[0].reason, blocked)
+        self.windows(1000, 1180, 1, age=100)
+        self.assertTrue(self.plan()[0].active, self.plan()[0].reason)
+        # Rapid heating also derates. No number of windows shortens that day.
+        self.history.event(self.now - 1990, "derate", self.bounds["safe"])
+        self.assertEqual(self.plan()[0].reason, "recent protective event")
 
     def test_a_failed_step_is_avoided_until_it_has_fresh_windows_or_a_day_passes(self):
         self.history.note(self.now - 3000, "ramp_failed", OperatingPoint(1005, 1180))
@@ -562,6 +580,25 @@ class ReturnWorkerTests(unittest.TestCase):
         worker, ramps = self.run_worker(130, on_poll=slow)
         self.assertGreaterEqual(len(seen), 10)
         self.assertEqual([r.phase for r in ramps], ["completed"], (ramps[0].status, worker.messages[-6:]))
+
+    def test_the_return_waits_for_a_cooling_warning_to_clear(self):
+        from unittest.mock import patch
+        import autotune
+        cleared = []
+
+        class Warm(autotune.CoolingMonitor):
+            def __init__(monitor):
+                super().__init__()
+                monitor.warning = "Warmer at comparable load."
+
+            def compare(monitor, observation, baseline):
+                cleared.append(observation.point)
+                monitor.warning = ""
+        with patch.object(autotune, "CoolingMonitor", Warm):
+            worker, ramps = self.run_worker(260)
+        self.assertTrue(cleared)
+        self.assertEqual([(r.phase, r.reason) for r in ramps],
+                         [("completed", "Measured path complete. Collecting a fresh baseline")], worker.messages[-6:])
 
     def test_a_load_problem_ends_the_return_for_good(self):
         hot = []

@@ -79,9 +79,12 @@ The file provides observations only. It cannot change a limit.
 An Active Gamma 601 can also return without a recorded trace. This applies
 after a pool loss cut the core power, or after a controller restart that
 falls back to the recovery pair. The miner must have been up for at least
-ten minutes. A crash, an unexpected reboot, a current, cooling or emergency
-event, or a derate unrelated to a pool loss in the last 24 hours leaves the
-ordinary climb in charge.
+ten minutes. A crash, an unexpected reboot, a current or emergency event, or
+a derate unrelated to a pool loss in the last 24 hours leaves the ordinary
+climb in charge. So does a cooling warning, until three full windows at the
+same load or more, below both temperature stops, have followed it. A warmer
+room raises that warning too. Rapid heating also derates the miner and keeps
+the full 24 hours. The return waits while a cooling warning is showing.
 
 The worker plans once, after every hold from the interruption has cleared:
 

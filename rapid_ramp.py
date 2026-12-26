@@ -550,10 +550,19 @@ class RapidRamp:
             _require(not self.history.db.execute("""
                 SELECT 1 FROM events e WHERE at >= ? AND (kind IN
                 ('unexpected_reboot','current_trip','emergency_pause','pause_verified',
-                 'cooling_warning','current_warning','recovery')
+                 'current_warning','recovery')
                 OR kind='derate' AND NOT EXISTS (SELECT 1 FROM events p WHERE p.kind IN
                    ('pool_disconnected','pool_reconnected') AND ABS(p.at - e.at) <= 180)) LIMIT 1
             """, (now - 86400,)).fetchone(), "recent protective event")
+            # A warmer room raises this warning too. Full windows since then at the
+            # same load or more, still well below both limits, answer it. Rapid
+            # heating also derates the miner, which the check above still blocks.
+            _require(not self.history.db.execute("""
+                SELECT 1 FROM events e WHERE at >= ? AND kind='cooling_warning' AND
+                (SELECT COUNT(*) FROM windows w WHERE w.context=? AND w.at > e.at AND w.at <= ?
+                 AND w.freq >= e.freq AND w.volt >= e.volt AND w.asic < ? AND w.vr < ?) < 3 LIMIT 1
+            """, (now - 86400, self.history.context, now, limits["asic_c"] - 6, limits["vr_c"] - 10)
+            ).fetchone(), "unanswered cooling warning")
             found, barred = _return_history(self.history, now, limits)
             targets, errors = [], {}
             for p in profiles.get("profiles", []):
