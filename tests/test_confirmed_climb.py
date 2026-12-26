@@ -34,15 +34,12 @@ class ConfirmedRouteTests(unittest.TestCase):
     def test_requalify_at_lower_clock_then_measure_every_step(self):
         c = narrow_route()
         c.confirmed_points = ((1050, 1295), (1040, 1285))
-        d = baseline(c)
-        for attempt in (1, 2):
-            self.assertEqual(d.point, OperatingPoint(1020, 1285))
-            self.assertEqual(c.voltage_target_mhz, 1040)
-            # Losing the hint on a band change cannot enlarge the comparison.
-            c.confirmed_points = ()
-            self.assertEqual(tick(c, 1020, 1285).point, OperatingPoint(1020, 1280))
-            d = baseline(c)
-            self.assertEqual(bool(d.details.get("promoted")), attempt == 2)
+        self.assertEqual(baseline(c).point, OperatingPoint(1020, 1285))
+        self.assertEqual(c.voltage_target_mhz, 1040)
+        # Losing the hint on a band change cannot enlarge the comparison.
+        c.confirmed_points = ()
+        self.assertEqual(tick(c, 1020, 1285).point, OperatingPoint(1020, 1280))
+        self.assertTrue(baseline(c).details.get("promoted"))
         self.assertEqual(c.champion, OperatingPoint(1020, 1285))
         self.assertEqual(c.pending_wins, 0)
         for f in (1020, 1025, 1030, 1035):

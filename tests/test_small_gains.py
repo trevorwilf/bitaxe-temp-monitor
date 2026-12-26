@@ -1,6 +1,7 @@
 """Reversible trials for small frequency gains and previously verified VCORE floors."""
 import time
 import unittest
+from unittest.mock import patch
 
 from hypertune import OperatingPoint, TunePhase
 from scripts.simulate_tuning import warning_sample_a
@@ -107,6 +108,7 @@ class SmallClockTests(unittest.TestCase):
             for gap in ("hold", "diagnostic", "disabled", "current"):
                 with self.subTest(voltage=voltage, gap=gap):
                     c = narrow_route(rechecking=voltage)
+                    c._provisional_voltage = lambda *_: False
                     baseline(c)
                     if voltage:
                         tick(c, 1020, 1285)
@@ -171,11 +173,10 @@ class LearnedFloorTests(unittest.TestCase):
     def test_retry_checks_verified_voltage_then_opens_wider_staged_trial(self):
         c = narrow_route(rechecking=True)
         d = baseline(c)
-        for _ in range(2):
-            self.assertEqual(d.point, OperatingPoint(1020, 1285))
-            self.assertEqual(c.status()["sustained_search"]["voltage_target_mhz"], 1045)
-            self.assertEqual(tick(c, 1020, 1285).point, OperatingPoint(1020, 1280))
-            d = baseline(c)
+        self.assertEqual(d.point, OperatingPoint(1020, 1285))
+        self.assertEqual(c.status()["sustained_search"]["voltage_target_mhz"], 1045)
+        self.assertEqual(tick(c, 1020, 1285).point, OperatingPoint(1020, 1280))
+        d = baseline(c)
         self.assertTrue(d.details["promoted"])
         self.assertEqual(c.voltage_bridge_origin, OperatingPoint(1020, 1275))
         self.assertEqual(tick(c, 1020, 1285).point, OperatingPoint(1025, 1285))
@@ -232,7 +233,7 @@ class LearnedFloorTests(unittest.TestCase):
                 self.assertFalse(c.pending_wins)
                 self.assertIsNone(c.status()["sustained_search"]["voltage_target_mhz"])
 
-    def test_mild_voltage_scatter_gets_one_retry_and_still_needs_two_real_confirmations(self):
+    def test_mild_voltage_scatter_gets_one_retry_and_then_needs_a_real_confirmation(self):
         c = narrow_route(rechecking=True)
         baseline(c)
         tick(c, 1020, 1285, median_hashrate_ghs=2052.4, p10_hashrate_ghs=2051, error_pct=.005)
@@ -240,11 +241,52 @@ class LearnedFloorTests(unittest.TestCase):
         self.assertEqual(c.pending_wins, 0)
         self.assertEqual(result.point, OperatingPoint(1020, 1285))
         self.assertTrue(c.comparison_retry)
-        for n in (1, 2):
-            tick(c, 1020, 1285)
-            result = baseline(c)
-            self.assertEqual(bool(result.details.get("promoted")), n == 2)
+        tick(c, 1020, 1285)
+        self.assertTrue(baseline(c).details.get("promoted"))
         self.assertEqual(c.champion, OperatingPoint(1020, 1285))
+        self.assertEqual(c.voltage_bridge_origin, OperatingPoint(1020, 1275))
+
+    def test_a_lower_tail_dip_on_voltage_alone_is_repeated_once(self):
+        # Dec 25 at 1100/1330: tail -25.2 GH/s against 21.3 of noise, with fewer errors.
+        dip = dict(median_hashrate_ghs=2030, mean_hashrate_ghs=2035, p10_hashrate_ghs=2008, error_pct=.005)
+        for changes, repeated in (({}, True), (dict(error_pct=.7), False), (dict(error_pct=None), False),
+                                  (dict(p10_hashrate_ghs=1960), False), (dict(rejected_delta=1), False),
+                                  (dict(collapsed_domain_indexes=(1,)), False)):
+            with self.subTest(**changes):
+                c = tuner()
+                self.assertEqual(tick(c, 1000, error_pct=.6).point, OperatingPoint(1000, 1205))
+                self.assertIsNone(c.voltage_target_mhz)
+                self.assertEqual(c.challenger_kind, "max_voltage")
+                tick(c, 1000, 1205, **{**dip, **changes})
+                result = tick(c, 1000, error_pct=.6)
+                self.assertEqual(c.last_comparison["outcome"], "reject")
+                self.assertEqual(result.point == OperatingPoint(1000, 1205), repeated)
+                self.assertFalse(c.pending_wins)
+                self.assertEqual(c.champion, OperatingPoint(1000, 1200))
+                if repeated:
+                    self.assertEqual(c.last_comparison["failed_metric"], "lower_tail")
+                    tick(c, 1000, 1205, **dip)
+                    self.assertNotEqual(tick(c, 1000, error_pct=.6).point, OperatingPoint(1000, 1205))
+                    self.assertFalse(c.pending_wins)
+
+    def test_provisional_voltage_rolls_back_unless_a_clock_wins(self):
+        c = narrow_route(rechecking=True)
+        baseline(c)
+        tick(c, 1020, 1285)
+        self.assertTrue(baseline(c).details["promoted"])
+        self.assertEqual(c.voltage_bridge_origin, OperatingPoint(1020, 1275))
+        self.assertEqual(c.interrupt_search("network lost"), OperatingPoint(1020, 1275))
+
+    def test_caution_and_cooling_pressure_keep_two_voltage_comparisons(self):
+        c = narrow_route(rechecking=True)
+        o = sample(1020, 1285)
+        self.assertTrue(c._provisional_voltage("max_voltage", o, o, o))
+        for kind in ("max_frequency", "headroom_frequency", "eff_voltage"):
+            self.assertFalse(c._provisional_voltage(kind, o, o, o))
+        with patch.object(c, "_cooling_pressure", return_value={"active": True}):
+            self.assertFalse(c._provisional_voltage("max_voltage", o, o, o))
+        c.chip_caution = dict(frequency_mhz=1045, voltage_mv=1285)
+        self.assertFalse(c._provisional_voltage("max_voltage", o, o, o))
 
     def test_failed_voltage_never_earns_an_unbounded_retry(self):
         for fault in ({}, dict(rejected_delta=1), dict(error_pct=.7), dict(power_w=39.5, peak_power_w=39.7),

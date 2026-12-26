@@ -2595,6 +2595,8 @@ class HypertuneController:
                 self.pending_candidate = key
                 self.pending_wins = 1
                 self.pending_required_wins = pressure_confirmations
+            if self._provisional_voltage(kind, before, candidate, after):
+                self.pending_required_wins = 1
 
             if self.pending_wins < self.pending_required_wins:
                 self.challenger = point
@@ -2854,13 +2856,20 @@ class HypertuneController:
                     f"the {noise:.1f} GH/s noise requirement); bridging to "
                     f"{candidate.point.voltage_mv}mV to search for frequency headroom",
                 )
+            # Extra voltage at the same clock cannot be expected to lower the
+            # tail while errors hold steady. Repeat such a dip once, as for the median.
+            reference_errors = [o.error_pct for o in (before, after) if o.error_pct is not None]
+            tail_dip = (kind == "max_voltage" and self.sustained_search
+                        and -3 * noise <= p10_delta < -noise and delta >= -2 * noise
+                        and reference_errors and candidate.error_pct is not None
+                        and candidate.error_pct <= max(reference_errors))
             return result(
                 "reject",
                 f"challenger produced {delta:+.1f} GH/s with a {noise:.1f} GH/s "
                 "noise requirement; " + (f"lower tail fell {abs(p10_delta):.1f} GH/s"
                                         if p10_delta < -noise else "marginal gain was not reproducible"),
                 failed_metric="lower_tail" if p10_delta < -noise else "median_gain",
-                inconclusive=bool(p10_delta >= -noise and (
+                inconclusive=bool(tail_dip or p10_delta >= -noise and (
                     (self.gamma602_search and kind == "max_frequency" and delta >= -noise and mean_gain >= -noise)
                     or (self.sustained_search and (
                         (self._staged_trial(kind, candidate.point) and 0 < delta <= noise)
@@ -2932,6 +2941,15 @@ class HypertuneController:
             power_better=power_better,
             efficiency_better=efficiency_better,
         )
+
+    def _provisional_voltage(self, kind, *observations):
+        """One clean comparison is enough for voltage that must still earn a clock gain.
+
+        The bridge rolls back to its origin unless a faster clock wins its own
+        repeated comparisons. Cooling pressure and chip caution keep the full count.
+        """
+        return (kind == "max_voltage" and self.sustained_search and not self.chip_caution
+                and not any(self._cooling_pressure(o)["active"] for o in observations))
 
     def _comparison_noise_ghs(
         self,

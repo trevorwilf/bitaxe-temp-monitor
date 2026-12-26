@@ -1108,6 +1108,10 @@ rejected share or override an electrical limit.
 - A reachable learned voltage floor or a rise in errors above half the
   configured maximum can trigger a separate voltage trial at the lower
   clock. Voltage gains remain provisional until a clock gain is confirmed.
+  On the 601 one clean comparison is enough for this provisional step. It
+  rolls back unless a faster clock then wins its own repeated comparisons.
+  Cooling pressure or chip caution still requires the full number. A dip in
+  the lower tail that comes without extra errors is measured once more.
   Timing recovery, failed-pair cooldowns and hard protections retain priority.
 - A timing-only stop during an active voltage climb can trigger one shorter
   comparison at the previous clean step. It must be at least 15 MHz above

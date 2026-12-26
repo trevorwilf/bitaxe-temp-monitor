@@ -88,6 +88,8 @@ def fresh(c, f, v=1200, *, stale=False, **changes):
 
 def voltage_trial():
     c = tuner()
+    # The two-comparison route, as under cooling pressure or chip caution.
+    c._provisional_voltage = lambda *_: False
     c.learned_voltage_floors = ((1005, 1205),)
     fresh(c, 1000)
     fresh(c, 1000, 1205)

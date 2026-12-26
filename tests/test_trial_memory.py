@@ -31,10 +31,11 @@ class TrialMemoryTests(unittest.TestCase):
         self.assertFalse(c._trial_misses)
         self.assertEqual(c.pending_wins, 0)
         self.assertEqual(tick(c, 1000, 1205).point, c.champion)
-        self.assertEqual(tick(c, 1000).point, d.point)
-        self.assertEqual(c.pending_wins, 1)
         self.assertEqual(c.champion.voltage_mv, 1200)
         self.assertIsNone(c.voltage_bridge_origin)
+        self.assertTrue(tick(c, 1000).details["promoted"])
+        # Still provisional: the origin is kept until a faster clock wins.
+        self.assertEqual(c.voltage_bridge_origin, OperatingPoint(1000, 1200))
         self.assertEqual(c.learned_voltage_floors, ())
 
     def test_old_timing_evidence_is_insufficient_and_new_attempt_is_one_shot(self):

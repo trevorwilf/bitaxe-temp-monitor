@@ -66,12 +66,9 @@ class SustainedSearchTests(unittest.TestCase):
         c = tuner()
         c.learned_voltage_floors = ((1005, 1210),)
         for voltage in (1200, 1205):
-            for attempt in range(2):
-                if not attempt:
-                    result = tick(c, 1000, voltage)
-                self.assertEqual(result.point, OperatingPoint(1000, voltage + 5))
-                self.assertEqual(tick(c, 1000, voltage + 5).point, OperatingPoint(1000, voltage))
-                result = tick(c, 1000, voltage)
+            self.assertEqual(tick(c, 1000, voltage).point, OperatingPoint(1000, voltage + 5))
+            self.assertEqual(tick(c, 1000, voltage + 5).point, OperatingPoint(1000, voltage))
+            result = tick(c, 1000, voltage)
             self.assertTrue(result.details["promoted"])
             self.assertEqual(c.voltage_bridge_origin, OperatingPoint(1000, 1200))
         self.assertEqual(tick(c, 1000, 1210).point, OperatingPoint(1005, 1210))
