@@ -1105,22 +1105,53 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(any("startup health soak verified" in msg for msg in self.messages))
         self.assertFalse(self.restarts)
 
-    def test_two_low_checkpoint_readings_revert_to_safe_start(self):
-        self.seed_checkpoint()
-        self.info.update(hashRate=1900)
+    def test_repeated_low_checkpoint_readings_revert_to_safe_start(self):
+        for reading, reason in ((dict(hashRate=1900), "live hashrate below checkpoint minimum"),
+                                (dict(errorPercentage=0.6), "outside the checkpoint limit")):
+            with self.subTest(**reading):
+                self.setUp()
+                self.seed_checkpoint()
+                self.info.update(reading)
+                def fresh(remaining):
+                    self.info["uptimeSeconds"] += 5
+                self.run_polls(6, on_poll=fresh)
+                self.assertEqual(self.writes, [(800, 1175)])
+                self.assertEqual(sum("Checking one fresh poll" in msg for msg in self.messages), 3)
+                self.assertTrue(any("Checkpoint rejected" in msg and reason in msg for msg in self.messages))
+
+    def test_scattered_error_and_power_readings_reconnect_on_a_clean_poll(self):
+        readings = [dict(errorPercentage=0.6, power=42.3), dict(errorPercentage=0.3, power=42.9),
+                    dict(errorPercentage=0.7, power=42.7), dict(errorPercentage=0.4, power=42.5)]
+        self.seed_extended_checkpoint()
+        self.info.update(readings.pop(0))
+
         def fresh(remaining):
             self.info["uptimeSeconds"] += 5
-        self.run_polls(4, on_poll=fresh)
-        self.assertEqual(self.writes, [(800, 1175)])
-        self.assertEqual(sum("Checking one fresh poll" in msg for msg in self.messages), 1)
-        self.assertTrue(any("live hashrate below checkpoint minimum" in msg for msg in self.messages))
+            if readings:
+                self.info.update(readings.pop(0))
+
+        self.run_polls(6, on_poll=fresh)
+        self.assertEqual(self.writes, [], self.messages[-8:])
+        self.assertEqual(sum("Checking one fresh poll" in msg for msg in self.messages), 3)
+        self.assertTrue(any("Verified live checkpoint" in msg for msg in self.messages))
+
+    def test_reading_well_outside_a_limit_is_refused_at_once(self):
+        for reading in (dict(errorPercentage=1.1), dict(errorPercentage=None), dict(power=43.1),
+                        dict(errorPercentage=0.6, vrTemp=84), dict(errorPercentage=0.6, current=28910)):
+            with self.subTest(**reading):
+                self.setUp()
+                self.seed_extended_checkpoint()
+                self.info.update(reading)
+                self.run_polls(3)
+                self.assertEqual(self.writes, [(800, 1175)], self.messages[-8:])
+                self.assertFalse(any("Checking one fresh poll" in msg for msg in self.messages))
 
     def test_checkpoint_retry_rechecks_health_even_if_work_recovers(self):
         self.seed_checkpoint()
         self.info.update(hashRate=1900)
         def fresh(remaining):
             if remaining == 3:
-                self.info.update(hashRate=2130, errorPercentage=0.6, uptimeSeconds=self.info["uptimeSeconds"] + 5)
+                self.info.update(hashRate=2130, errorPercentage=1.1, uptimeSeconds=self.info["uptimeSeconds"] + 5)
         self.run_polls(4, on_poll=fresh)
         self.assertEqual(self.writes, [(800, 1175)])
         self.assertTrue(any("outside the checkpoint limit" in msg for msg in self.messages))

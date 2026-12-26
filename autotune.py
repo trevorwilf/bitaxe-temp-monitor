@@ -1191,6 +1191,11 @@ def _checkpoint_power_limit_w(info, limits, timing_policy):
     return min(limits["hard_power_w"], budget * min(0.97 if extended else 0.95, trial))
 
 
+# Power readings at one setting differ by a few tenths of a watt.
+CHECKPOINT_POWER_SCATTER_W = 0.4
+CHECKPOINT_POLLS = 4
+
+
 def _validated_checkpoint(proof, info, *, now, tracker, timing, bounds, limits, policy, weather,
                           evidence=None):
     """Reattach only to the same uninterrupted miner boot and exact live pair."""
@@ -1239,8 +1244,13 @@ def _validated_checkpoint(proof, info, *, now, tracker, timing, bounds, limits, 
         return None, "missing or inactive ASIC domain"
     if min(map(float, domains)) < 0.75 * max(map(float, domains)):
         return None, "ASIC domain balance below 75%"
+    # Single readings scatter. One just outside its limit, with every other check
+    # satisfied, may be read again. No limit moves and nothing is written meanwhile.
+    noisy = None
     if error is None or not 0 <= error <= limits["error_pct"] * 0.5:
-        return None, "error rate missing or outside the checkpoint limit"
+        noisy = "error rate missing or outside the checkpoint limit"
+        if error is None or not 0 <= error <= limits["error_pct"]:
+            return None, noisy
     live_weather = _coerce_float(weather.get("temperature_c")) if weather.get("valid") else None
     old_weather = _coerce_float(proof.get("weather"))
     if old_weather is not None and live_weather is not None and live_weather > old_weather + 5:
@@ -1252,20 +1262,24 @@ def _validated_checkpoint(proof, info, *, now, tracker, timing, bounds, limits, 
     if watts is None or watts <= 0 or isinstance(info.get("power"), bool):
         return None, "live checkpoint power unavailable"
     if watts >= power_limit:
-        return None, f"live power {watts:.3f} W must be below {power_limit:g} W to reconnect"
+        noisy = f"live power {watts:.3f} W must be below {power_limit:g} W to reconnect"
+        if watts >= power_limit + CHECKPOINT_POWER_SCATTER_W:
+            return None, noisy
     if (_upward_write_denial(info, v, f, policy, {
             "max_temp": min(limits["asic_c"] - 4, float(proof["asic"]) + 5),
             "max_vr_temp": min(limits["vr_c"] - 6, float(proof["vr"]) + 5),
-            "hard_max_watts": power_limit,
+            "hard_max_watts": power_limit + CHECKPOINT_POWER_SCATTER_W * (watts >= power_limit),
             "min_input_voltage_mv": tracker.policy.min_input_voltage_mv,
     }, verify_load=True) or not 0 < (output_current_amps(info, policy) or 0) < policy.warning_a * 0.98):
         return None, "insufficient live thermal or electrical headroom"
     if rate is None or rate < required:
-        # Only a marginal work shortfall with every other check already
-        # satisfied may get one fresh poll. The acceptance floor stays intact.
-        if evidence is not None and rate is not None and rate >= 0.85 * max(expected, f * 2.04):
-            evidence["retry_work_sample"] = True
-        return None, "live hashrate below checkpoint minimum"
+        noisy = "live hashrate below checkpoint minimum"
+        if rate is None or rate < 0.85 * max(expected, f * 2.04):
+            return None, noisy
+    if noisy:
+        if evidence is not None:
+            evidence["retry_sample"] = True
+        return None, noisy
     return point, "verified recent checkpoint on the same miner boot"
 
 
@@ -4944,7 +4958,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         live = active_system_info or startup_system_info
         if (_normalize_mac(live.get("macAddr") or live.get("mac")) == normalized_mac
                 and capability_context(live)["fingerprint"] == capability_assessment.context["fingerprint"]):
-            for attempt in (1, 2):
+            for attempt in range(1, CHECKPOINT_POLLS + 1):
                 evidence = {}
                 resume_point, resume_reason = _validated_checkpoint(
                     history.checkpoint, live, now=time.time(), tracker=recovery_tracker,
@@ -4956,9 +4970,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     "attempt": attempt, "accepted": bool(resume_point),
                     "reason": resume_reason, "measurements": evidence,
                 })
-                if resume_point or attempt == 2 or not evidence.get("retry_work_sample"):
+                if resume_point or attempt == CHECKPOINT_POLLS or not evidence.get("retry_sample"):
                     break
-                log_callback(f"{bitaxe_ip} -> Checkpoint work just below minimum. "
+                log_callback(f"{bitaxe_ip} -> Checkpoint reading just outside its limit ({resume_reason}). "
                              "Checking one fresh poll before safe startup.", "info")
                 if stop_event.wait(min(5, max(1, recovery_policy.poll_seconds))):
                     break
@@ -4968,7 +4982,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         or capability_context(fresh)["fingerprint"] != capability_assessment.context["fingerprint"]
                         or (_coerce_float(fresh.get("uptimeSeconds")) or 0) <= float(live["uptimeSeconds"])):
                     resume_reason = "checkpoint retry lacked fresh telemetry from the same miner"
-                    _event("checkpoint_evaluated", {"attempt": 2, "accepted": False, "reason": resume_reason})
+                    _event("checkpoint_evaluated", {"attempt": attempt + 1, "accepted": False, "reason": resume_reason})
                     break
                 live = fresh
             if resume_point:
