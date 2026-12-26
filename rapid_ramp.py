@@ -615,9 +615,12 @@ class RapidRamp:
         if not self.active or self.pending:
             return None
         step = self.path[self.index]
+        # The first reading after a move also spans the readback, so a normal one
+        # is already more than 7 s old. follows() still limits it to 12 s.
+        moved = self.previous and self.previous.point != step.point
         if (not sample or sample.point != step.point or not _positive(nominal)
                 or self.previous and (not sample.follows(self.previous)
-                                      or sample.at - self.previous.at > 8)):
+                                      or not moved and sample.at - self.previous.at > 8)):
             return self.stop("Sample gap, setting change, reboot or share error")
         if not self.history.db or self.history.error:
             return self.stop("History unavailable")

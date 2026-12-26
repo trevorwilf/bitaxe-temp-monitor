@@ -122,6 +122,17 @@ class PreparationTests(unittest.TestCase):
             self.assertIsNone(self.poll(ramp, t, 1.1, ghs=800))
         self.assertEqual(ramp.phase, "fallback")
 
+    def test_one_slow_reading_after_a_move_is_not_a_gap_but_a_real_gap_is(self):
+        for stamps, phase in (((10.5, 13.5), "ramping"), ((12.5,), "fallback"), ((3, 11.5), "fallback")):
+            with self.subTest(stamps=stamps):
+                ramp = self.begin()
+                for stamp in stamps:
+                    self.poll(ramp, stamp, .1)
+                self.assertEqual(ramp.phase, phase)
+        ramp = self.begin()
+        self.poll(ramp, 10.5, .1, rejected=1)
+        self.assertEqual(ramp.phase, "fallback")
+
     def test_no_step_when_work_does_not_advance_or_average_remains_high(self):
         for errors, accepted in (([.1] * 6, 0), ([1.6] * 4 + [.9, .9], 1)):
             ramp = self.begin()
@@ -539,6 +550,18 @@ class ReturnWorkerTests(unittest.TestCase):
                          ([(r.phase, r.reason) for r in ramps], worker.writes, worker.messages[-6:]))
         self.assertGreaterEqual(ramps[1].path[0].point.frequency_mhz, 825)
         self.assertEqual(sum("Ordinary climb after interruption" in str(m) for m in worker.messages), 1)
+
+    def test_one_slow_reading_after_every_move_does_not_end_the_return(self):
+        seen = []
+
+        def slow(worker):
+            if len(worker.writes) > len(seen) and worker.info["frequency"] == worker.writes[-1][0]:
+                seen.append(worker.now)
+                worker.now += 7
+                worker.info["uptimeSeconds"] += 7
+        worker, ramps = self.run_worker(130, on_poll=slow)
+        self.assertGreaterEqual(len(seen), 10)
+        self.assertEqual([r.phase for r in ramps], ["completed"], (ramps[0].status, worker.messages[-6:]))
 
     def test_a_load_problem_ends_the_return_for_good(self):
         hot = []
