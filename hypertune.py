@@ -641,6 +641,11 @@ CLOCK_SCATTER = 0.011
 CLOCK_EVIDENCE_LIMIT = 5
 # Log odds that settle a set early. The step-by-step final ascent still follows.
 CLOCK_EVIDENCE_SCORE = 1.4
+# A slowly warming room pushes a settled Gamma 601 into the load guard, which cuts
+# 25 MHz and then needs clearly lower current to recover. Step down 5 MHz while the
+# baseline is still this far below the power budget and the current warning.
+EASE_POWER_W = 0.25
+EASE_CURRENT_A = 0.15
 
 
 class ClockPair(NamedTuple):
@@ -765,6 +770,9 @@ class HypertuneController:
         self.down_exhausted = False
         self.voltage_probe_attempted = False
         self.voltage_bridge_origin: Optional[OperatingPoint] = None
+        # The tested point left behind by an early step down, until it fits again.
+        self.eased_from: Optional[OperatingPoint] = None
+        self.eased_windows = 0
         self.frequency_gain_after_bridge = False
         self.last_rejection_unsafe = False
         self.last_frequency_rejection: Optional[TuningObservation] = None
@@ -804,6 +812,7 @@ class HypertuneController:
     def interrupt_search(self, reason: str, *, queue_retest=False) -> OperatingPoint:
         """Discard comparisons without adopting an unverified clock or voltage."""
         anchor = self.voltage_bridge_origin if self._voltage_climb_active() else self.champion
+        eased_from = self.eased_from if queue_retest else None
         target = self.pending_retest or self.shorter_target
         if target is None and self.challenger_kind == "max_frequency":
             target = self.sweep.target if self.sweep else self.challenger
@@ -812,6 +821,7 @@ class HypertuneController:
             self.audit.append(("interrupted", target or self.challenger or self.champion, {
                 "wins": self.pending_wins, "cause": "telemetry" if queue_retest else "protection_or_reset"}))
         self.reset(anchor, reason, preserve_profiles=False)
+        self.eased_from = eased_from
         if (queue_retest and target and target.voltage_mv == anchor.voltage_mv
                 and target.frequency_mhz > anchor.frequency_mhz):
             self.interrupted_target = (anchor, target, time.monotonic() + 1800)
@@ -925,6 +935,8 @@ class HypertuneController:
         self.down_exhausted = False
         self.voltage_probe_attempted = False
         self.voltage_bridge_origin = None
+        self.eased_from = None
+        self.eased_windows = 0
         self.frequency_gain_after_bridge = False
         self.last_rejection_unsafe = False
         self.last_frequency_rejection = None
@@ -1110,6 +1122,11 @@ class HypertuneController:
                 "external setting change detected; restoring the optimizer champion",
             )
 
+        if self.sustained_search:
+            step = self._ease_load(observation) or self._restore_eased(observation, runtime_max)
+            if step is not None:
+                return step
+
         if self.phase == TunePhase.MAXIMIZE:
             return self._next_maximum_trial(
                 observation, runtime_max, target_hashrate_cap
@@ -1149,6 +1166,58 @@ class HypertuneController:
         if self.phase == TunePhase.HOLD and self.sustained_search:
             return self._recheck_maximum(observation, runtime_max, target_hashrate_cap)
         return self._hold("qualified profile hold")
+
+    def _ease_load(self, o):
+        """Take one small step down before a slow rise reaches the load guard."""
+        peak_w, peak_a = o.peak_power_w, o.output_current_max_a
+        near = (peak_w is not None and peak_w >= self.max_power - EASE_POWER_W
+                or peak_a is not None and peak_a >= self.output_current_policy.warning_a - EASE_CURRENT_A)
+        if not near:
+            return None
+        origin = self.voltage_bridge_origin if self._voltage_climb_active() else None
+        lower = origin or OperatingPoint(self.champion.frequency_mhz - self.policy.min_frequency_step_mhz,
+                                         self.champion.voltage_mv)
+        if lower.frequency_mhz < self.min_frequency:
+            return None
+        # An untested voltage step has nothing to restore. A clock step does.
+        eased_from = self.eased_from or (None if origin else self.champion)
+        reason = (f"Load is close to its limit ({peak_w or 0:.2f} W, {peak_a or 0:.2f} A). "
+                  f"Stepping down to {self._point_text(lower)} early")
+        self.audit.append(("load_eased", lower, {"peak_w": peak_w, "peak_a": peak_a,
+                                                 "from_mhz": self.champion.frequency_mhz}))
+        self.reset(lower, reason)
+        self.phase = TunePhase.MAXIMIZE
+        self.eased_from = eased_from
+        return self._change(lower, reason)
+
+    def _restore_eased(self, o, runtime_max):
+        """Return to the tested point one step at a time once its load fits again."""
+        goal, now = self.eased_from, self.champion
+        if goal is None:
+            return None
+        if now.frequency_mhz >= goal.frequency_mhz or now.voltage_mv > goal.voltage_mv:
+            self.eased_from = None
+            return None
+        # Voltage first. The next clock was only tested at the original voltage.
+        if now.voltage_mv < goal.voltage_mv:
+            step = OperatingPoint(now.frequency_mhz, min(goal.voltage_mv, now.voltage_mv + self.policy.voltage_step_mv))
+        else:
+            step = OperatingPoint(now.frequency_mhz + self.policy.min_frequency_step_mhz, now.voltage_mv)
+        clock = now.frequency_mhz + self.policy.min_frequency_step_mhz
+        if (self._voltage_climb_active() or self.pending_wins or self.clock_evidence or clock > runtime_max
+                or not self._sweep_ready(o, timing=True)
+                or not self._projected_headroom(o, clock, goal.voltage_mv)):
+            self.eased_windows = 0
+            return None
+        self.eased_windows += 1
+        if self.eased_windows < 2:
+            return self._hold(f"{self._point_text(goal)} may fit again. Checking one more window")
+        reason = f"Load fits again. Returning toward the tested {self._point_text(goal)}"
+        self.audit.append(("load_restored", step, {"goal_mhz": goal.frequency_mhz}))
+        self.reset(step, reason)
+        self.phase = TunePhase.MAXIMIZE
+        self.eased_from = goal
+        return self._change(step, reason)
 
     @property
     def sustained_search(self):
@@ -1907,6 +1976,7 @@ class HypertuneController:
                 "stale_retry": self.stale_retry_point.as_dict() if self.stale_retry_point else None,
                 "hold_replacement_pending": self._hold_replacement_pending,
                 "voltage_target_mhz": self.voltage_target_mhz,
+                "eased_from": self.eased_from.as_dict() if self.eased_from else None,
                 "verifying_promotion": bool(self.sweep and self.sweep.promoting),
                 "recheck_windows": self.recheck_windows,
                 "required_windows": self.recheck_required,

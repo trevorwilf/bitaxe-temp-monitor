@@ -1162,6 +1162,12 @@ rejected share or override an electrical limit.
   misses too, the tuner evaluates a separate voltage test under the usual
   guards. An eligibility gap cancels the shorter wait. A configured longer
   qualification period takes precedence.
+- In sustained search, a baseline within 0.25 W of the power budget or 0.15 A of
+  the current warning steps down 5 MHz early, for example when the room warms.
+  Without this, the load guard would cut 25 MHz moments later. The tuner returns
+  to the tested setting, voltage first and one step at a time, after two clean
+  windows in which it fits the usual headroom check. The load guard and all
+  hard limits are unchanged.
 - Upward writes also check the peak power scaled by positive clock change
   and the square of positive voltage change, plus 0.5 W and one minute of
   positive power trend. Three consecutive readings at the exploration budget

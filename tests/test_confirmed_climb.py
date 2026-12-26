@@ -57,7 +57,9 @@ class ConfirmedRouteTests(unittest.TestCase):
                 c.policy.min_input_voltage_mv = 5000
                 c.max_temperature = 65
                 c.confirmed_points = ((1040, 1285),)
-                self.assertFalse(baseline(c, **bad).changed)
+                # Just under the current warning the only allowed move is down.
+                down = OperatingPoint(1015, 1280) if "output_current_max_a" in bad else None
+                self.assertEqual(baseline(c, **bad).point, down)
                 self.assertIsNone(c.voltage_target_mhz)
 
 

@@ -349,6 +349,9 @@
             if (search.shorter_target) {
                 row(control, 'Shorter comparison', point(search.shorter_target));
             }
+            if (search.eased_from) {
+                row(control, 'Stepped down early from', point(search.eased_from));
+            }
             if (search.clock_evidence > 0) {
                 row(control, 'Pooled clock comparisons',
                     search.clock_evidence + ' of up to ' + search.clock_evidence_limit);
