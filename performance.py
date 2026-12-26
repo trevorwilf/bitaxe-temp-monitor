@@ -34,6 +34,11 @@ EVENTS = {
     "share_counter_reset", "current_warning", "current_trip", "clock_discontinuity",
     "emergency_pause", "pause_verified", "current_unavailable", "limits_updated",
 }
+# A setting left for an update stays worth returning to for this long, unless
+# anything but a controller change or a gap in contact happened since.
+PARK_MEMORY = 6 * HOUR
+PARK_NEUTRAL = {"controller_start", "controller_stop", "reattached", "outage", "reconnected",
+                "pool_disconnected", "pool_reconnected"}
 
 
 def number(value):
@@ -491,6 +496,32 @@ class OperatingHistory:
             self.note(now, "request", point, source=source, purpose=purpose, dispatched=dispatched)
         except sqlite3.Error as exc:
             self._disable(exc)
+
+    def parked_from(self, now, current, uptime):
+        """The tested setting left behind when a worker parked for an update."""
+        if self.db is None or uptime is None:
+            return None
+        try:
+            notes = self.db.execute(
+                "SELECT at,kind,freq,volt,details FROM tuning_notes WHERE at>=? "
+                "AND kind IN ('request','readback') ORDER BY at,rowid", (now - PARK_MEMORY,)).fetchall()
+            events = self.db.execute("SELECT at,kind FROM events WHERE at>=?", (now - PARK_MEMORY,)).fetchall()
+            reached = None
+            for index, (at, kind, freq, volt, details) in enumerate(notes):
+                if kind == "readback":
+                    reached = (freq, volt)
+                    continue
+                if (json.loads(details).get("purpose") != "maintenance_park" or reached is None
+                        or uptime <= now - at
+                        # Without a faster clock there is nothing to regain.
+                        or reached[0] <= current.frequency_mhz or reached[1] < current.voltage_mv
+                        or any(when >= at and event not in PARK_NEUTRAL for when, event in events)
+                        or any(row[1] == "readback" and row[2] >= reached[0] for row in notes[index:])):
+                    continue
+                return type(current)(*reached)
+        except (sqlite3.Error, ValueError, TypeError, AttributeError) as exc:
+            self.error = type(exc).__name__
+        return None
 
     def _interrupt_decisions(self):
         # SQL NULL means in progress. JSON null means the writer stopped

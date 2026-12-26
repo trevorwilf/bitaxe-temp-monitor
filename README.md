@@ -1943,6 +1943,12 @@ waits for a saved checkpoint and two fresh reconnect checks. Readiness
 expires after 12 seconds without renewal. Use **Resume comparisons** to cancel.
 The controller can still reduce load or stop mining for protection.
 
+After the update, or after a cancelled one, a Gamma 601 worker returns to the
+faster setting it left. It moves one verified step at a time, after two full
+windows with room for that load, and needs no new comparison. A miner restart,
+a protective event, changed limits or six hours end this. The ordinary search
+then decides.
+
 The dashboard shows Bronze, Silver, Gold and Platinum for each miner's exact
 settings. Bronze starts at 30 continuous eligible minutes. Silver and Gold add
 verified restarts for a guarded climb after an operator restart. Platinum

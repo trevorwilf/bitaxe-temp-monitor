@@ -5628,6 +5628,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     return_after = None  # Wait until the ordinary climb has passed this failed step.
     return_quiet = 0.0   # Wait for steady contact, so a burst of gaps costs one retry.
     settled_check = 0.0  # When a settled search may next look for a better proven setting.
+    park_check = initial_write_source == "verified_checkpoint"  # An update may have left a faster setting.
 
     def _ramp_supported():
         return bool(hypertune_mode == "active" and current_policy and optimizer.sustained_search
@@ -8842,6 +8843,16 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 active_bridge_frontier = None
                 log_callback(f"{bitaxe_ip} -> {optimizer.last_reason}. The earlier failures have cooled down.",
                              "info")
+            if (park_check and hypertune_mode == "active" and can_optimize_now and controller is optimizer
+                    and optimizer.sustained_search and not optimizer.maintenance
+                    and optimizer.role == TrialRole.CHAMPION):
+                park_check = False
+                left = None if optimizer.eased_from else history.parked_from(
+                    now, tuning_observation.point, _coerce_float(info.get("uptimeSeconds")))
+                if left:
+                    optimizer.eased_from = left
+                    log_callback(f"{bitaxe_ip} -> Update finished. Returning toward the tested "
+                                 f"{left.frequency_mhz}MHz/{left.voltage_mv}mV in checked steps.", "info")
             if (
                 controller is optimizer
                 and optimizer.phase == TunePhase.MAXIMUM_SOAK
@@ -9703,7 +9714,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                 point, allowed=park_allowed, mhz=adaptive_frequency_step, floor=min_freq)
                             if park_step:
                                 new_frequency, new_voltage = park_step.frequency_mhz, park_step.voltage_mv
-                                maintenance_park = True
+                                maintenance_park = park_check = True
                                 decision_note = (f"{bitaxe_ip} -> Moving down one verified step so the load "
                                                  "is low enough to reconnect.")
                         else:
@@ -9715,7 +9726,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                 mhz=adaptive_frequency_step, mv=adaptive_voltage_step)
                             if park_step:
                                 new_frequency, new_voltage = park_step.frequency_mhz, park_step.voltage_mv
-                                maintenance_park = True
+                                maintenance_park = park_check = True
                                 decision_note = f"{bitaxe_ip} -> Moving down one verified step for controller maintenance."
                             elif not history.saved_checkpoint():
                                 optimizer.handoff.block("Collecting three consecutive checkpoint windows")
