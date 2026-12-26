@@ -119,6 +119,22 @@ class UpdateHandoff:
             self.block("Parking at the selected setting")
             return step
 
+    def lighten(self, current, *, allowed, mhz, floor):
+        """Step down once when only load keeps a healthy setting from reconnecting."""
+        with self._lock:
+            if not self.requested or not self.validator:
+                return None
+            self.target = self.tier = self.prepared_at = None
+            step = type(current)(current.frequency_mhz - min(5, mhz), current.voltage_mv)
+            if step.frequency_mhz < floor:
+                self.block("Load is too high to reconnect at the lowest clock")
+                return None
+            if not allowed(step):
+                self.block("The next lower setting is restricted")
+                return None
+            self.block("Stepping down until the load is low enough to reconnect")
+            return step
+
     def check(self, point, proof, now, uptime, validate):
         with self._lock:
             if not self.requested or not self.validator:

@@ -7937,15 +7937,16 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 )
                 if not load_guard.reason:
                     log_callback(f"{bitaxe_ip} -> Load recovery verified. Resuming guarded exploration.", "info")
-            stable = bool(
+            steady = bool(
                 preflight["eligible"] and not load_guard.reason and current_policy
                 and timing_margin.active_trial is None and not timing_margin.pending_rollback
                 and not timing_margin.derating and startup_soak_complete
                 and tuning_observation.error_pct is not None
                 and tuning_observation.error_pct <= configured_max_error_pct * 0.5
-                and window_peak_a and window_peak_a < current_policy.warning_a * 0.98
+                and window_peak_a
                 and timing_margin.resume_allowed(tuning_observation.point, now)
             )
+            stable = steady and window_peak_a < current_policy.warning_a * 0.98
             baseline = history.qualify(
                 now, tuning_observation, eligible=stable, uptime=info.get("uptimeSeconds"),
                 allow_checkpoint=bool(
@@ -9654,23 +9655,35 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     elif optimizer.maintenance and optimizer.handoff.requested:
                         point = tuning_observation.point
                         denied = _limit_edit_denial(point)
-                        if (denied or not stable or not history.last_qualified or tier_list
-                                or not hardening_observation.get("eligible") or cooling_monitor.warning
+
+                        def park_allowed(p):
+                            return (timing_margin.resume_allowed(p, now)
+                                    and recovery_tracker.authorize_candidate(
+                                        p.frequency_mhz, p.voltage_mv, now=now,
+                                        source="warm_resume").allowed)
+
+                        # A replacement worker refuses this load, and waiting cannot lower it.
+                        loaded = steady and (not stable or (window_peak_w or 0) >= _checkpoint_power_limit_w(
+                            info, limits, timing_margin.policy))
+                        if (denied or not steady or tier_list or cooling_monitor.warning
                                 or point != optimizer.champion or not _setting_matches(
-                                    info, current_frequency, current_voltage, measured=True)):
+                                    info, current_frequency, current_voltage, measured=True)
+                                or not loaded and not (history.last_qualified
+                                                       and hardening_observation.get("eligible"))):
                             optimizer.handoff.block(denied or "Waiting for a clean baseline window")
+                        elif loaded:
+                            park_step = optimizer.handoff.lighten(
+                                point, allowed=park_allowed, mhz=adaptive_frequency_step, floor=min_freq)
+                            if park_step:
+                                new_frequency, new_voltage = park_step.frequency_mhz, park_step.voltage_mv
+                                maintenance_park = True
+                                decision_note = (f"{bitaxe_ip} -> Moving down one verified step so the load "
+                                                 "is low enough to reconnect.")
                         else:
                             parked = optimizer.handoff.target
                             candidate = hardened_registry.tier_target(point, purpose="park",
                                 outdoor=None, cap=effective_max_frequency, max_mv=max_volt, now=now,
                                 exact=parked.as_dict() if parked else None, minimum=(min_freq, min_volt))
-
-                            def park_allowed(p):
-                                return (timing_margin.resume_allowed(p, now)
-                                        and recovery_tracker.authorize_candidate(
-                                            p.frequency_mhz, p.voltage_mv, now=now,
-                                            source="warm_resume").allowed)
-
                             park_step = optimizer.handoff.plan(point, candidate, now=now, allowed=park_allowed,
                                 mhz=adaptive_frequency_step, mv=adaptive_voltage_step)
                             if park_step:

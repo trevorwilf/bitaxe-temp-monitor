@@ -995,6 +995,50 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.writes, [(1050, 1250), (1045, 1250)])
         self.assertFalse(self.restarts)
 
+    def _prepare_loaded(self, *, watts_at, amps_at, count=260):
+        """Hold 1050 MHz too close to its limits to reconnect, then ask for an update."""
+        ready = []
+
+        def observe():
+            f = self.info["frequency"]
+            self.info.update(power=watts_at(f), current=amps_at(f) * 1000)
+            for key, controller in tuple(autotune._active_hypertune_controllers.items()):
+                if not autotune._active_device_metadata[key].get("telemetry"):
+                    continue
+                if not controller.handoff.requested:
+                    autotune.request_maintenance(key, True, prepare_update=True)
+                h = controller.handoff.status()
+                if h["ready"]:
+                    ready.append((h["point"], self.info["frequency"]))
+
+        self._run_comparisons(count, on_poll=observe, reject_final=False)
+        return ready
+
+    def test_update_preparation_steps_down_when_current_is_too_high_to_reconnect(self):
+        # Warning 25 A: a reconnect needs less than 24.5 A.
+        ready = self._prepare_loaded(watts_at=lambda f: 34, amps_at=lambda f: 24.7 - (1050 - f) * .03)
+        self.assertEqual(self.writes, [(1050, 1250), (1045, 1250), (1040, 1250)], self.messages[-6:])
+        self.assertTrue(any("load is low enough to reconnect" in m for m in self.messages))
+        self.assertEqual(ready[0], ({"frequency_mhz": 1040, "voltage_mv": 1250}, 1040))
+        self.assertFalse(self.restarts or self.pauses)
+
+    def test_update_preparation_steps_down_when_power_is_too_high_to_reconnect(self):
+        # Budget 40 W: a reconnect needs less than 38 W.
+        ready = self._prepare_loaded(watts_at=lambda f: 38.1 - (1050 - f) * .05, amps_at=lambda f: 23)
+        self.assertEqual(self.writes, [(1050, 1250), (1045, 1250)], self.messages[-6:])
+        self.assertEqual(ready[0][1], 1045)
+
+    def test_a_plain_maintenance_hold_keeps_a_loaded_setting(self):
+
+        def observe():
+            self.info.update(power=34, current=24700)
+            for key, controller in tuple(autotune._active_hypertune_controllers.items()):
+                if autotune._active_device_metadata[key].get("telemetry") and not controller.maintenance:
+                    autotune.request_maintenance(key, True)
+
+        self._run_comparisons(200, on_poll=observe, reject_final=False)
+        self.assertEqual(self.writes, [(1050, 1250)], self.messages[-6:])
+
     def test_ordinary_checkpoint_handoff_is_revoked_on_high_errors(self):
         results = self._prepare_controller(120, disrupt=True)
         self.assertEqual(results[0][1]["tier"], "checkpoint")

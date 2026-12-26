@@ -80,6 +80,25 @@ class HandoffTests(unittest.TestCase):
         self.h.request(False)
         self.assertFalse(self.poll(155))
 
+    def test_a_loaded_setting_steps_down_and_forgets_the_old_target(self):
+        self.park(self.point)
+        self.assertTrue(self.poll(105) or self.poll(110))
+        lighter = self.h.lighten(self.point, allowed=lambda _: True, mhz=25, floor=1000)
+        self.assertEqual(lighter, OperatingPoint(1020, 1250))
+        self.assertFalse(self.h.status(111)["ready"])
+        self.assertIsNone(self.h.target)
+        self.assertFalse(self.poll(115))
+        self.assertEqual(self.h.lighten(self.point, allowed=lambda _: True, mhz=2, floor=1000),
+                         OperatingPoint(1023, 1250))
+
+    def test_a_loaded_setting_stays_put_without_a_permitted_step(self):
+        self.assertIsNone(self.h.lighten(self.point, allowed=lambda _: True, mhz=5, floor=1025))
+        self.assertIn("lowest clock", self.h.status(100)["reason"])
+        self.assertIsNone(self.h.lighten(self.point, allowed=lambda _: False, mhz=5, floor=1000))
+        self.assertIn("restricted", self.h.status(100)["reason"])
+        self.h.request(False)
+        self.assertIsNone(self.h.lighten(self.point, allowed=lambda _: True, mhz=5, floor=1000))
+
     def test_withdrawn_bronze_cannot_silently_reuse_the_old_proof(self):
         self.park(self.point)
         self.poll(105)

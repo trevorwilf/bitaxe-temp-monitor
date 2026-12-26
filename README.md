@@ -1932,7 +1932,9 @@ to release it. The API accepts a Boolean `enabled` in a JSON object at
 
 **Prepare for update** also allows the selected worker to park at a proven
 setting. It can reduce clock or voltage by up to 5 MHz or 5 mV per verified
-step. It waits for a saved checkpoint and two fresh reconnect checks. Readiness
+step. If the present current or power is too high for a replacement worker to
+reconnect, it first steps the clock down until the load is low enough. It then
+waits for a saved checkpoint and two fresh reconnect checks. Readiness
 expires after 12 seconds without renewal. Use **Resume comparisons** to cancel.
 The controller can still reduce load or stop mining for protection.
 
