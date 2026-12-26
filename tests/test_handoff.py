@@ -121,10 +121,10 @@ class GateTests(unittest.TestCase):
                    "miners": {str(i): deepcopy(s) for i, s in enumerate(states)}}
         return Mock(status_code=200, json=lambda: payload)
 
-    def run_gate(self, *reads, devices=("one",), launch=True):
+    def run_gate(self, *reads, devices=("one",), launch=True, wait=0):
         self.client.request.side_effect = list(reads)
         return gate.prepare("http://example.invalid/", devices, session=self.client,
-                            rollout=self.launch if launch else None, wait_seconds=0, sleep=lambda _: None)
+                            rollout=self.launch if launch else None, wait_seconds=wait, sleep=lambda _: None)
 
     def replacement(self):
         after = deepcopy(self.state)
@@ -163,6 +163,16 @@ class GateTests(unittest.TestCase):
                 with self.assertRaises(gate.Blocked):
                     self.run_gate(self.reply(self.state), self.reply(), self.reply(bad))
                 self.launch.assert_not_called()
+
+    def test_one_dropped_request_does_not_end_the_wait_but_the_deadline_does(self):
+        ok, drop = self.reply(self.state), gate.requests.ConnectionError()
+        result = self.run_gate(ok, self.reply(), drop, ok, self.reply(self.replacement()), wait=60)
+        self.launch.assert_called_once_with()
+        self.assertIn("Replacement verified", result)
+        self.launch.reset_mock()
+        with self.assertRaises(gate.requests.ConnectionError):
+            self.run_gate(ok, self.reply(), drop, ok)
+        self.launch.assert_not_called()
 
     def test_preparation_only_never_launches_and_unsupported_fleet_never_patches(self):
         ok = self.reply(self.state)

@@ -88,7 +88,14 @@ def prepare(url, devices, *, wait_seconds=1800, rollout=None, session=None, slee
                 json={"enabled": True, "prepare_update": True})
     deadline = time.monotonic() + wait_seconds
     while True:
-        states, now = snapshot(), time.time()
+        try:
+            states, now = snapshot(), time.time()
+        except requests.RequestException:
+            # Nothing has been replaced yet. One dropped request must not end the wait.
+            if time.monotonic() >= deadline:
+                raise
+            sleep(2)
+            continue
         for key in devices:
             h = states.get(key, {}).get("handoff") or {}
             if not h.get("requested") or h.get("worker") != owners[key]:
