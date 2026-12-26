@@ -401,6 +401,36 @@ class ProvenReturnTests(unittest.TestCase):
                         bounds=self.bounds, limits=self.limits, allowed=lambda a, b: True)
         self.assertEqual(ramp.reason, "miner restarted recently")
 
+    def test_three_full_windows_near_the_same_clock_answer_an_ordinary_load_cut(self):
+        blocked = "unanswered load cut"
+        cut = OperatingPoint(1000, 1180)
+        # Current at the warning level: the setting before the cut, then the lower clock.
+        self.history.event(self.now - 2000, "current_warning", OperatingPoint(1025, 1180))
+        self.history.event(self.now - 2000, "derate", cut)
+        self.assertEqual(self.plan()[0].reason, blocked)
+        self.windows(1000, 1175, 2, age=100)
+        self.windows(950, 1175, 3, age=100)
+        self.windows(1000, 1175, 1, age=100, asic=60)
+        self.windows(1000, 1175, 1, age=100, context="other")
+        self.windows(1000, 1175, 5, age=3000)
+        self.assertEqual(self.plan()[0].reason, blocked)
+        self.windows(1000, 1175, 1, age=100)
+        self.assertTrue(self.plan()[0].active, self.plan()[0].reason)
+        # A second cut needs its own evidence.
+        self.history.event(self.now - 50, "derate", cut)
+        self.assertEqual(self.plan()[0].reason, blocked)
+
+    def test_a_drop_below_the_tuning_range_or_a_trip_still_blocks_for_a_day(self):
+        for kind, point in (("derate", self.bounds["safe"]), ("derate", OperatingPoint(995, 1175)), ("derate", None),
+                            ("current_trip", OperatingPoint(1000, 1175)), ("recovery", OperatingPoint(1000, 1175))):
+            with self.subTest(kind=kind, point=point):
+                self.history.event(self.now - 2000, kind, point)
+                self.windows(1000, 1180, 6, age=100)
+                self.assertEqual(self.plan()[0].reason, "recent protective event")
+                self.history.db.execute("DELETE FROM events WHERE kind=?", (kind,))
+                self.history.db.execute("DELETE FROM windows WHERE at>?", (self.now - 1000,))
+        self.assertTrue(self.plan()[0].active)
+
     def test_three_full_windows_at_the_same_load_answer_a_cooling_warning(self):
         blocked = "unanswered cooling warning"
         self.history.event(self.now - 2000, "cooling_warning", OperatingPoint(1000, 1175))

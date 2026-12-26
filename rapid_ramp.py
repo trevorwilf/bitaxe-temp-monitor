@@ -563,11 +563,23 @@ class RapidRamp:
             _require((info.get("uptimeSeconds") or 0) >= 600, "miner restarted recently")
             _require(not self.history.db.execute("""
                 SELECT 1 FROM events e WHERE at >= ? AND (kind IN
-                ('unexpected_reboot','current_trip','emergency_pause','pause_verified',
-                 'current_warning','recovery')
-                OR kind='derate' AND NOT EXISTS (SELECT 1 FROM events p WHERE p.kind IN
+                ('unexpected_reboot','current_trip','emergency_pause','pause_verified','recovery')
+                OR kind='derate' AND COALESCE(freq, 0) < ? AND NOT EXISTS (SELECT 1 FROM events p WHERE p.kind IN
                    ('pool_disconnected','pool_reconnected') AND ABS(p.at - e.at) <= 180)) LIMIT 1
-            """, (now - 86400,)).fetchone(), "recent protective event")
+            """, (now - 86400, bounds["boundary"])).fetchone(), "recent protective event")
+            # Only the load guard's own small clock step stays inside the tuning range.
+            # Faults, hard limits and rapid heating drop to the recovery pair and are
+            # blocked above. Full windows record peaks below the warning, so three of
+            # them near that clock show the step was enough. Every target still needs
+            # its own wider load margin.
+            _require(not self.history.db.execute("""
+                SELECT 1 FROM events e WHERE at >= ? AND (kind='current_warning'
+                OR kind='derate' AND freq >= ? AND NOT EXISTS (SELECT 1 FROM events p WHERE p.kind IN
+                   ('pool_disconnected','pool_reconnected') AND ABS(p.at - e.at) <= 180))
+                AND (SELECT COUNT(*) FROM windows w WHERE w.context=? AND w.at > e.at AND w.at <= ?
+                 AND w.freq >= e.freq - 50 AND w.asic < ? AND w.vr < ?) < 3 LIMIT 1
+            """, (now - 86400, bounds["boundary"], self.history.context, now,
+                  limits["asic_c"] - 6, limits["vr_c"] - 10)).fetchone(), "unanswered load cut")
             # A warmer room raises this warning too. Full windows since then at the
             # same load or more, still well below both limits, answer it. Rapid
             # heating also derates the miner, which the check above still blocks.
