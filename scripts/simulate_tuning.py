@@ -164,7 +164,7 @@ class VirtualMiner:
             coreVoltage=v, coreVoltageActual=0 if idle else v - 7,
             hashRate=reported, expectedHashrate=expected, errorPercentage=error, miningPaused=self.paused,
             temp=round(self.asic*4)/4, vrTemp=round(self.vr), current=round(amperage * 1000),
-            power=power, maxPower=40, voltage=5290 - (amperage - 11) * 7, uptimeSeconds=t-self.boot,
+            power=power, maxPower=40, voltage=5290 - (amperage - 11) * 7, uptimeSeconds=int(t - self.boot),
             hashrateMonitor={"asics": [{"domains": domains}]},
             poolDifficulty=DIFFICULTY, sharesAccepted=self.shares, sharesRejected=0, sharesRejectedReasons=[],
             poolConnectionInfo="SV2: Connection lost" if self.pool_down and cut < 0 else "IPv4 (TLS)",

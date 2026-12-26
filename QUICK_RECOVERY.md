@@ -269,6 +269,12 @@ the exact recovery pair. All of the same checks apply, whatever clock
 was reported while the core was off. A core still at the old voltage
 keeps the rollback pending.
 
+The clock takes several seconds to wind down before the core loses power. A
+reading saved in those seconds, such as 140 MHz while 1,040 MHz was still
+requested, also makes 525 MHz look like an increase. Any saved clock more than
+5 MHz below its own request therefore needs the same full verification. The
+core voltage must still show its fall to the recovery pair.
+
 ## Two goals, one set of protections
 
 | Goal | How the planner chooses among eligible, reachable profiles | After arrival |

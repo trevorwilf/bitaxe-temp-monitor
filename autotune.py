@@ -2202,6 +2202,8 @@ class _BootRollbackProof:
     ESP-Miner v2.15.4 initializes actualFrequency to 50 MHz even when
     frequency still holds the pre-boot request. A downshift from that
     transient reading cannot demonstrate reversal of the old request.
+    Neither can a clock that had already left its own request: AxeOS winds
+    it down for several seconds before it cuts VCORE after losing the pool.
     A reading taken with the regulator off cannot either, on any clock.
     Keep ordinary movement checks for all other references and axes.
     """
@@ -2219,11 +2221,13 @@ class _BootRollbackProof:
         ref = reference or {}
         prior_f = _coerce_float(ref.get("frequency"))
         prior_v = _coerce_float(ref.get("coreVoltage"))
+        clock = _coerce_float(ref.get("actualFrequency"))
         measured_v = _coerce_float(ref.get("coreVoltageActual"))
         actual_v = _coerce_float(info.get("coreVoltageActual"))
         unpowered = core_unpowered(ref)
+        drifting = bool(clock and prior_f and 50 <= clock < prior_f - 5)
         if (not current_policy or not policy.enabled or not supports_extended_limits(info)
-                or (f, v) != safe_pair or not (unpowered or ref.get("actualFrequency") == 50)
+                or (f, v) != safe_pair or not (unpowered or drifting)
                 or not prior_f or not 50 < f <= prior_f or (f == prior_f and not unpowered)
                 or not prior_v or prior_v < v
                 or not _setting_matches(info, f, v, measured=True)
@@ -2238,7 +2242,7 @@ class _BootRollbackProof:
                 or not uptime or (_coerce_float(info.get("power")) or 0) <= 0):
             self.reset()
             return None
-        key = (f, v, prior_f, prior_v, measured_v)
+        key = (f, v, prior_f, prior_v, clock, measured_v)
         if self.last is not None:
             last_at, last_up, last_accepted, last_rejected, old_key = self.last
             if (key != old_key or not 0 < now - last_at <= 1.75 * poll_seconds

@@ -220,8 +220,23 @@ class BootRollbackTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertIsNone(self.poll(0, **change))
 
-    def test_only_the_firmware_boot_reference_at_the_exact_safe_point(self):
-        for key, value in (("actualFrequency", 49), ("actualFrequency", 525),
+    def test_clock_already_winding_down_requires_the_same_full_verification(self):
+        # AxeOS lowers the clock for about 17 s before it cuts VCORE. A reference
+        # taken in those seconds can never show a fall to 525 MHz.
+        for clock in (140, 262.5, 525, 568.75, 700):
+            with self.subTest(clock=clock):
+                self.proof.reset()
+                self.ref.update(actualFrequency=clock)
+                self.assertFalse(autotune._setting_matches(self.info, 525, 1150, measured=True, previous=self.ref))
+                for change in (dict(actualFrequency=clock + 9), dict(coreVoltageActual=1328), dict(hashRate=4),
+                               dict(hardwareFault=True), dict(current=None), dict(voltage=4999)):
+                    self.assertIsNone(self.poll(0, **change))
+                for seconds in range(0, 120, 5):
+                    self.assertIs(self.poll(seconds), False)
+                self.assertIs(self.poll(120), True)
+
+    def test_only_a_boot_or_drifting_reference_at_the_exact_safe_point(self):
+        for key, value in (("actualFrequency", 49), ("actualFrequency", 1131), ("actualFrequency", None),
                            ("actualFrequency", 1135), ("frequency", 525),
                            ("coreVoltage", 1145), ("coreVoltageActual", 1142)):
             with self.subTest(key=key, value=value), patch.dict(self.ref, {key: value}):
@@ -630,6 +645,21 @@ class WorkerTests(unittest.TestCase):
         self.assertIsNone(self._pending_boot_rollback(stuck=False, reference=reference), self.messages[-6:])
         self.assertEqual(self.writes, [], self.messages[-6:])
         self.assertTrue(any("Rollback verified at 525MHz" in line for line in self.messages))
+
+    def test_inherited_drifting_clock_is_requalified_without_a_write(self):
+        reference = dict(frequency=1040, coreVoltage=1205, actualFrequency=140, coreVoltageActual=1198)
+        self.assertIsNone(self._pending_boot_rollback(stuck=False, reference=reference), self.messages[-6:])
+        self.assertEqual(self.writes, [], self.messages[-6:])
+        self.assertTrue(any("Rollback verified at 525MHz" in line for line in self.messages))
+
+    def test_drifting_reference_never_releases_a_clock_or_core_that_did_not_follow(self):
+        reference = dict(frequency=1040, coreVoltage=1205, actualFrequency=140, coreVoltageActual=1198)
+        for live in (dict(actualFrequency=1040, hashRate=2100), dict(coreVoltageActual=1198)):
+            with self.subTest(live=live):
+                self.setUp()
+                pending = self._pending_boot_rollback(stuck=True, reference=reference, live=live)
+                self.assertEqual(pending, OperatingPoint(525, 1150))
+                self.assertFalse(any("Rollback verified" in line for line in self.messages))
 
     def test_unpowered_reference_never_releases_a_core_still_at_the_old_voltage(self):
         reference = dict(frequency=1045, coreVoltage=1290, actualFrequency=50, coreVoltageActual=21)
