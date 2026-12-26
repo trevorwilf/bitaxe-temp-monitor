@@ -86,6 +86,11 @@ same load or more, below both temperature stops, have followed it. A warmer
 room raises that warning too. Rapid heating also derates the miner and keeps
 the full 24 hours. The return waits while a cooling warning is showing.
 
+The same return runs in two cases without a drop. After a controller switch
+that kept the live setting, the worker looks once for a faster proven setting.
+It also looks when the search settles on a maximum, at most every two hours,
+because short comparisons are noisy. It never plans a route to a lower clock.
+
 The worker plans once, after every hold from the interruption has cleared:
 
 - The target is the fastest reachable setting with room below the ramp's

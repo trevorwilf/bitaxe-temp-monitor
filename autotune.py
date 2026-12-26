@@ -5574,6 +5574,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     return_retries = 0
     return_after = None  # Wait until the ordinary climb has passed this failed step.
     return_quiet = 0.0   # Wait for steady contact, so a burst of gaps costs one retry.
+    settled_check = 0.0  # When a settled search may next look for a better proven setting.
 
     def _ramp_supported():
         return bool(hypertune_mode == "active" and current_policy and optimizer.sustained_search
@@ -5589,7 +5590,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     fine=optimizer.policy.min_frequency_step_mhz,
                     mv=min(config.get("voltage_step", 5), optimizer.policy.voltage_step_mv))
 
-    if (initial_write_source in {"startup_recovery_profile", "resume_pending_rollback"}
+    if (initial_write_source in {"startup_recovery_profile", "resume_pending_rollback", "verified_checkpoint"}
             and startup_soak_required and startup_soak_seconds >= 120
             and not recent_recovery_state and not recovery_enforcement_required and _ramp_supported()):
         if initial_write_source == "startup_recovery_profile":
@@ -7691,6 +7692,11 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 rapid.interrupted, rapid.failed_step = False, None
                 if return_retries < 5:
                     return_until, return_retries = now + 7200, return_retries + 1
+            if (optimizer.phase == TunePhase.MAX_CONFIRM and now >= settled_check and startup_soak_complete
+                    and not rapid.active and _ramp_supported()):
+                # Short comparisons are noisy, so the search can settle below a
+                # setting this board has already proven. Look for one every two hours.
+                settled_check, return_until, return_after = now + 7200, max(return_until, now + 600), None
             if now < return_until and not rapid.active and startup_soak_complete:
                 _arm_return()
             if rapid.active and startup_soak_complete:

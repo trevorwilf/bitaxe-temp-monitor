@@ -472,7 +472,7 @@ class ReturnWorkerTests(unittest.TestCase):
     chain = [(800, 1175), (825, 1175), (850, 1175), (875, 1175), (900, 1175), (925, 1175), (950, 1175), (975, 1175),
              (1000, 1175), (1005, 1175), (1010, 1175)]
 
-    def run_worker(self, polls, on_poll=None, tier="bronze", seed=True, failed=None):
+    def run_worker(self, polls, on_poll=None, tier="bronze", seed=True, failed=None, live=None):
         from unittest.mock import patch
         import autotune
         from tests import test_safety_governor
@@ -488,6 +488,10 @@ class ReturnWorkerTests(unittest.TestCase):
                           hypertune_sustained_search_enabled=True, hypertune_coarse_frequency_step_mhz=25, voltage_step=5)
         worker.info.update(version="v2.15.4", maxPower=40, sharesAccepted=50, sharesRejected=0, uptimeSeconds=5000)
         chain, first, ramps = self.chain, worker.now, []
+        if live:  # Already running here, with a fresh checkpoint from the previous controller.
+            worker.info.update(frequency=live[0], coreVoltage=live[1], actualFrequency=live[0], coreVoltageActual=live[1] - 7,
+                               hashRate=live[0] * 2.04, expectedHashrate=live[0] * 2.04,
+                               hashrateMonitor={"asics": [{"domains": [live[0] * .51] * 4}]})
 
         class Seeded(autotune.OperatingHistory):
             def __init__(self, *args, **kwargs):
@@ -497,12 +501,16 @@ class ReturnWorkerTests(unittest.TestCase):
                                     "VALUES(?,?,?,?,45,55,26,18,19,?)", (first - 7200 - n, self.context, f, v, f * 2.04))
                 if failed:
                     self.note(first - 3600, "ramp_failed", failed, reason="Impaired hashrate, domains or error rate")
+                if live:
+                    self.checkpoint = dict(context=self.context, at=first - 60, uptime=4940, freq=live[0], volt=live[1],
+                                           asic=45, vr=55, weather=None, streak=3)
 
         status = autotune.HardenedProfileRegistry.status
 
         def tiers(registry, *args, **kwargs):
             result = status(registry, *args, **kwargs)
-            return dict(result, profiles=[ProvenReturnTests.profile(1010, 1175, tier)])
+            name = tier(worker.now) if callable(tier) else tier
+            return dict(result, profiles=[ProvenReturnTests.profile(1010, 1175, name)])
 
         arm = RapidRamp.arm_proven
 
@@ -532,6 +540,37 @@ class ReturnWorkerTests(unittest.TestCase):
         plain, none = self.run_worker(130, seed=False)
         self.assertFalse(none[0].active)
         self.assertLess(max(f for f, _ in plain.writes or [(800, 0)]), 900)
+
+    def test_a_controller_switch_without_a_drop_still_returns_to_a_better_proven_setting(self):
+        worker, ramps = self.run_worker(80, live=(1000, 1175))
+        self.assertTrue(any("Verified live checkpoint" in str(m) for m in worker.messages), worker.messages[-6:])
+        self.assertEqual([r.phase for r in ramps], ["completed"], ([r.status for r in ramps], worker.messages[-6:]))
+        self.assertEqual(worker.writes[:2], [(1005, 1175), (1010, 1175)])
+        # Nothing better is proven above the best target. Never plan a way down.
+        best, none = self.run_worker(80, live=(1010, 1175))
+        self.assertFalse(any(r.active or r.path for r in none))
+        self.assertGreaterEqual(min(f for f, _ in best.writes or [(1010, 0)]), 1010)
+
+    def test_a_search_that_settles_below_a_proven_setting_looks_for_it_every_two_hours(self):
+        from unittest.mock import patch
+        import autotune
+        made = []
+
+        class Spy(autotune.HypertuneController):
+            def __init__(controller, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                made.append(controller)
+
+        def settle(worker):
+            # Hold the search at its first setting, as noisy comparisons did on December 25.
+            if made and worker.now > 1800000000 + 160 and not worker.writes:
+                made[0].phase = autotune.TunePhase.MAX_CONFIRM
+        with patch.object(autotune, "HypertuneController", Spy):
+            worker, ramps = self.run_worker(140, on_poll=settle, live=(1000, 1175), tier=lambda now: (
+                "unrated" if now < 1800000000 + 150 else "bronze"))
+        self.assertEqual([r.phase for r in ramps], ["unavailable", "completed"],
+                         ([(r.phase, r.reason) for r in ramps], worker.writes, worker.messages[-6:]))
+        self.assertEqual(worker.writes[:2], [(1005, 1175), (1010, 1175)])
 
     def test_without_a_tier_the_ordinary_climb_keeps_control(self):
         worker, ramps = self.run_worker(130, tier="unrated")
