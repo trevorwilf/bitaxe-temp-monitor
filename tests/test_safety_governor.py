@@ -1,6 +1,7 @@
 import tempfile
 import threading
 import unittest
+from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -508,6 +509,63 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.writes[:5], [(f, 1250) for f in (1050, 1055, 1060, 1050, 1055)])
         self.assertTrue(any("Polling gap during comparison" in m for m in self.messages))
         self.assertTrue(any("Rollback verified at 1050MHz" in m for m in self.messages))
+
+    def _stall(self, count, *, seconds=14, at=((3, 10),), after=lambda: None, write=None):
+        """Freeze the controller at (step, poll) while the miner works on."""
+        self.info["sharesRejectedReasons"] = []
+        polls, lost = Counter(), []
+
+        def pause():
+            step = len(self.writes)
+            polls[step] += 1
+            if (step, polls[step]) in at:
+                lost.append(self.now)
+                self.now += seconds - 5
+            self.info["uptimeSeconds"] += len(lost) * (seconds - 5)
+            if lost:
+                after()
+
+        self._run_comparisons(count, on_poll=pause, write=write)
+        self.assertEqual(len(lost), len(at))
+        return lost
+
+    def test_stalled_controller_keeps_the_comparison_and_restarts_only_its_window(self):
+        sent = []
+
+        def write(f, v):
+            sent.append(self.now)
+            self.info.update(frequency=f, coreVoltage=v, actualFrequency=f, coreVoltageActual=v - 7)
+            return True, "ack"
+
+        # One stall is allowed in each window, so a second step may stall too.
+        lost = self._stall(330, at=((3, 10), (5, 20)), write=write)
+        self.assertEqual(self.writes[:7], [(f, 1250) for f in (1050, 1055, 1060, 1065, 1070, 1075, 1050)])
+        self.assertEqual(sum("Controller paused for 14s" in m for m in self.messages), 2)
+        self.assertFalse(any("Rollback" in m or "Polling gap" in m for m in self.messages))
+        # The partial windows earn nothing. Each next step waits for a full new one.
+        self.assertGreaterEqual(sent[3] - lost[0], 180)
+        self.assertGreaterEqual(sent[5] - lost[1], 180)
+
+    def test_stall_ends_the_comparison_without_proof_that_the_miner_ran_on(self):
+        def reject():
+            self.info.update(sharesRejected=1, sharesRejectedReasons=[{"message": "Stale", "count": 1}])
+
+        cases = dict(
+            reboot=dict(after=lambda: self.info.update(uptimeSeconds=20), back=(800, 1175)),
+            rejected=dict(after=reject),
+            reset=dict(after=lambda: self.info.update(sharesAccepted=3)),
+            changed=dict(after=lambda: self.info.update(frequency=1055, actualFrequency=1055)),
+            unknown=dict(after=lambda: self.info.pop("sharesRejectedReasons", None)),
+            long=dict(seconds=36),
+            repeated=dict(at=((3, 10), (3, 20)), kept=1))
+        for name, case in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                back, kept = case.pop("back", (1050, 1250)), case.pop("kept", 0)
+                self._stall(180, **case)
+                self.assertEqual(self.writes[:4], [(1050, 1250), (1055, 1250), (1060, 1250), back])
+                self.assertTrue(any("Polling gap during comparison" in m for m in self.messages))
+                self.assertEqual(sum("Controller paused" in m for m in self.messages), kept)
 
     def test_lost_acknowledgement_and_stuck_rollback_never_authorize_higher_clock(self):
         def write(f, v):

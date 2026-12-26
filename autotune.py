@@ -3136,6 +3136,10 @@ def _linear_slope_per_min(samples, value_key):
     return slope_per_second * 60.0
 
 
+# Longer than this, a stalled controller ends the comparison it was measuring.
+MAX_STALL_GAP = 30
+
+
 def _share_counters(info):
     """Only a complete, unambiguous AxeOS breakdown can identify a stale share."""
     accepted = info.get("sharesAccepted")
@@ -3156,6 +3160,16 @@ def _share_counters(info):
         if message.strip().casefold() == "stale":
             stale += count
     return ShareCounters(accepted, rejected, stale) if total == rejected else None
+
+
+def _ran_through_stall(before, after, elapsed):
+    """Prove from the miner's own counters that only the controller paused."""
+    old, new = _share_counters(before), _share_counters(after)
+    started, ended = (_coerce_float(info.get("uptimeSeconds")) for info in (before, after))
+    return bool(old and new and new.follows(old) and new.rejected == old.rejected
+                and started is not None and ended is not None
+                and abs(ended - started - elapsed) <= MAX_POLL_GAP
+                and all(after.get(k) and before.get(k) == after.get(k) for k in ("frequency", "coreVoltage")))
 
 
 def _window_share_counters(samples):
@@ -5861,13 +5875,17 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         log_callback(f"{bitaxe_ip} -> {reason}. Verifying return to "
                      f"{anchor.frequency_mhz}MHz/{anchor.voltage_mv}mV.", "warning")
 
+    def _comparison_open():
+        return (hypertune_mode == "active" and controller is optimizer and optimizer.staged_search
+                and bool(optimizer.role != TrialRole.CHAMPION or optimizer.pending_candidate
+                         or optimizer.voltage_bridge_origin))
+
     def _interrupt_comparison(reason, *, failed_command=False):
         """Break the whole comparison, including earlier wins, across a gap."""
         if controller is optimizer and optimizer.staged_search:
             optimizer.interrupt_hold_wait()
-        if (hypertune_mode != "active" or controller is not optimizer or not optimizer.staged_search
-                or (optimizer.role == TrialRole.CHAMPION and not optimizer.pending_candidate
-                    and not optimizer.voltage_bridge_origin and not failed_command)):
+        if not _comparison_open() and not (failed_command and hypertune_mode == "active"
+                                           and controller is optimizer and optimizer.staged_search):
             return False
         optimizer.interrupt_search(reason, queue_retest=(
             not failed_command and reason in {"API unavailable during comparison",
@@ -5885,15 +5903,25 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
 
     last_monitor_poll = None
     previous_poll_end = None
+    last_reading = None
+    window_restarted = False
     while not stop_event.is_set():
         try:
             now = time.time()
+            stalled = None
             _record_search_events(now)
             optimizer.handoff.begin_poll()
             if last_monitor_poll is not None and not 0 < now - last_monitor_poll <= MAX_POLL_GAP:
                 rapid.stop("Polling gap")
                 clean_climb.cancel("Polling gap")
-                _interrupt_comparison("Polling gap during comparison")
+                # A busy disk can stall this loop while the miner works on. Ask the
+                # miner before giving up the comparison. Allow one stall per window.
+                if (last_reading and last_reading[0] == last_monitor_poll and _comparison_open()
+                        and 0 < now - last_monitor_poll <= MAX_STALL_GAP
+                        and pending_setting_verification is None and not window_restarted):
+                    stalled = last_reading
+                else:
+                    _interrupt_comparison("Polling gap during comparison")
                 _reset_observation()
             last_monitor_poll = now
 
@@ -6217,6 +6245,18 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     "error",
                 )
                 break
+
+            if stalled and _comparison_open():
+                pause = now - stalled[0]
+                if _ran_through_stall(stalled[1], info, pause):
+                    window_restarted = True
+                    history.note(now, "window_restarted", OperatingPoint(int(current_frequency), int(current_voltage)),
+                                 seconds=round(pause, 3))
+                    log_callback(f"{bitaxe_ip} -> Controller paused for {pause:.0f}s while the miner kept running. "
+                                 "Restarting this measurement window, comparison kept.", "info")
+                else:
+                    _interrupt_comparison("Polling gap during comparison")
+            last_reading = (now, info)
 
             if restart_started_at is not None and (
                     (now > restart_started_at and (_coerce_float(info.get("hashRate")) or 0) > 1
@@ -7764,6 +7804,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
 
             # Observation window complete -> compute window averages
             samples_list = list(observation_samples)
+            window_restarted = False
 
             stats = _summarize_observation(samples_list)
             stats["window_duration_seconds"] = min(

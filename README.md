@@ -1083,6 +1083,14 @@ rejected share or override an electrical limit.
   A second rejection, a counter reset or a gap in those counters ends the
   attempt. The retry is shared across the comparison, confirmations and
   final verification. It never counts as a win.
+- A busy disk or host can **stall the controller** for a few seconds while the
+  miner works on. After a missed poll of up to 30 seconds during a sustained
+  comparison, the tuner checks the miner's own counters. Uptime must have moved
+  by the length of the stall, shares must continue with no new reject, and the
+  settings must be unchanged. The tuner then discards only the measurement in
+  progress and starts it again. Any other gap, a second stall in the same
+  measurement or a stall during a setting change still ends the comparison and
+  returns to the last verified profile. A stall always stops the fast return.
 - During the ordinary wait at a qualified profile, one confirmed stale share
   can also be discarded without losing the earlier eligible windows. The
   replacement must pass the usual hold checks with accepted work and zero
