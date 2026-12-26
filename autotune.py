@@ -2272,6 +2272,24 @@ class _BootRollbackProof:
                 and accepted > first_accepted)
 
 
+def _reopen_bridge_frontier(optimizer, timing_margin, observation, min_freq, now):
+    """Resume a climb that stopped below the tuning range after repeated failures.
+
+    Without this the stopping point is held as today's maximum until the worker
+    restarts, even if a passing condition caused both failures.
+    """
+    adopted = optimizer.frontier_adoption
+    if (not adopted or not optimizer.sustained_search or optimizer.phase != TunePhase.HOLD
+            or optimizer.role != TrialRole.CHAMPION
+            or observation.point.frequency_mhz >= int(min_freq)):
+        return False
+    blocked = OperatingPoint(**adopted["blocked_candidate"])
+    if not timing_margin.release_bridge_frontier(observation, blocked, now=now):
+        return False
+    optimizer.reset(observation.point, f"Trying the climb past {blocked.frequency_mhz}MHz again")
+    return True
+
+
 def _confirmed_clock(optimizer, info):
     """Attribute time only at a qualified point with matching registers and sensors."""
     point = optimizer.champion
@@ -3270,6 +3288,7 @@ def _summarize_observation(samples):
 
     # Optional board / ASIC temps
     asic_vals = [s.get("asic_temp") for s in samples if s.get("asic_temp") is not None]
+    vr_vals = [s.get("vr_temp") for s in samples if s.get("vr_temp") is not None]
     board_vals = [s.get("board_temp") for s in samples if s.get("board_temp") is not None]
 
     avg_temp = sum_temp / n
@@ -3535,7 +3554,8 @@ def _summarize_observation(samples):
         "avg_power": avg_power,
         "peak_power_w": max(s.get("power", 0.0) for s in samples),
         "peak_asic_temp_c": max(asic_vals, default=None),
-        "peak_vr_temp_c": max((s["vr_temp"] for s in samples if s.get("vr_temp") is not None), default=None),
+        "peak_vr_temp_c": max(vr_vals, default=None),
+        "vr_temp_range_c": max(vr_vals) - min(vr_vals) if vr_vals else None,
         "asic_tail_slope_c_per_min": _linear_slope_per_min(tail, "asic_temp"),
         "vr_tail_slope_c_per_min": _linear_slope_per_min(tail, "vr_temp"),
         "output_current_a": statistics.mean(valid_currents) if valid_currents else None,
@@ -3653,6 +3673,7 @@ def _build_tuning_observation(stats, requested_frequency, requested_voltage):
         peak_power_w=_coerce_float(stats.get("peak_power_w")),
         peak_asic_temp_c=_coerce_float(stats.get("peak_asic_temp_c")),
         peak_vr_temp_c=_coerce_float(stats.get("peak_vr_temp_c")),
+        vr_temp_range_c=_coerce_float(stats.get("vr_temp_range_c")),
         asic_tail_slope_c_per_min=_coerce_float(stats.get("asic_tail_slope_c_per_min")),
         vr_tail_slope_c_per_min=_coerce_float(stats.get("vr_tail_slope_c_per_min")),
         thermal_horizon_seconds=_coerce_float(stats.get("thermal_horizon_seconds")),
@@ -8815,6 +8836,12 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 if hypertune_mode == "active"
                 else None
             )
+            if (hypertune_mode == "active" and controller is optimizer and can_optimize_now
+                    and not error_recovery_mode
+                    and _reopen_bridge_frontier(optimizer, timing_margin, tuning_observation, min_freq, now)):
+                active_bridge_frontier = None
+                log_callback(f"{bitaxe_ip} -> {optimizer.last_reason}. The earlier failures have cooled down.",
+                             "info")
             if (
                 controller is optimizer
                 and optimizer.phase == TunePhase.MAXIMUM_SOAK

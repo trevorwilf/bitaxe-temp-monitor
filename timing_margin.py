@@ -925,6 +925,29 @@ class TimingMarginController:
             return None
         return dict(frontier)
 
+    def release_bridge_frontier(
+        self,
+        observation: TuningObservation,
+        blocked_candidate: OperatingPoint,
+        *,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Reopen a locked climb once the blocked step may be tried again.
+
+        The failure count stays, so another failure locks it for longer.
+        """
+        now = time.time() if now is None else float(now)
+        if self._pair_rejected(blocked_candidate, observation, now):
+            return False
+        self.bridge_frontier = None
+        self.last_reason = (
+            f"Reachable bridge frontier released. The cooldown at "
+            f"{blocked_candidate.frequency_mhz}MHz/"
+            f"{blocked_candidate.voltage_mv}mV has ended."
+        )
+        self._persist()
+        return True
+
     def _snapshot(self, observation: TuningObservation, signals: dict) -> dict:
         return {
             "point": observation.point.as_dict(),

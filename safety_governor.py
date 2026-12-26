@@ -37,6 +37,8 @@ def high_fan_duty(policy, speed_pct):
 
 
 NEAR_LIMIT_C = 2.0
+# Below this distance a one-degree regulator step still counts as heating.
+VR_STEP_ROOM_C = 10.0
 
 
 def temperature_guardbands(policy, *, pressure=False):
@@ -132,7 +134,13 @@ def temperature_trend(o, sensor, ceiling, policy, *, pressure,
     else:
         # A multi-window regression must not hide a fresh surge. Treat a
         # plateau as settled only away from the last five degrees.
-        if effective is not None and measured > effective:
+        # The regulator reports whole degrees. One step makes a short settling
+        # window look steep, although nothing is known to have heated by more.
+        one_step = (settling and sensor == "vr" and room >= VR_STEP_ROOM_C
+                    and _finite(o.vr_temp_range_c) and o.vr_temp_range_c <= 1)
+        if one_step:
+            passed = True
+        elif effective is not None and measured > effective:
             passed = False
         rising = max(0.0, measured, slope)
         if band == "cool" and _finite(recent):

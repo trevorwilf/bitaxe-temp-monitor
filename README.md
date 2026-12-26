@@ -1374,6 +1374,11 @@ failure. The persisted timing-margin state includes the
 blocked pair, reachable champion, failure count, environment, and firmware
 fingerprint, so a controller restart does not lose the handoff.
 
+With sustained search on, the handoff ends when that pair's cooldown ends. The
+climb then tries the blocked step again with all its usual checks. Another
+failure hands the point back for longer, 4 hours after the second failure and
+16 after the third by default, up to the configured maximum.
+
 On upgrade to the settling-aware rejection policy, cooldown/frontier counts created
 by the former immediate-slope rule are marked superseded and released. Their reason
 remains in the state file for audit. The episode-policy schema upgrade retains old
@@ -1433,7 +1438,7 @@ promoted when it improves efficiency without crossing that measured TH/s floor.
 | `hypertune_timing_retry_max_cooldown_seconds` | `86400` | Maximum failed-pair cooldown |
 | `hypertune_timing_settling_windows` | `2` | Post-VCORE windows classified as thermal settling |
 | `hypertune_timing_settling_max_temperature_slope_c_per_min` | `0.75` | Immediate ASIC runaway limit during settling |
-| `hypertune_timing_settling_max_vr_temperature_slope_c_per_min` | `1.0` | Immediate VR runaway limit during settling |
+| `hypertune_timing_settling_max_vr_temperature_slope_c_per_min` | `1.0` | Immediate VR runaway limit during settling. The regulator reports whole degrees, so a total rise of one degree does not count while it is at least 10 °C below its ceiling |
 | `hypertune_timing_thermal_regression_windows` | `4` | Settled samples retained for the thermal trend gate |
 | `hypertune_timing_aba_verification_enabled` | `true` | Requires A-B-A-B for healthy-domain error/yield probes, never a return to a dead-domain baseline |
 | `hypertune_maximum_soak_enabled` | `true` | Parks a confirmed maximum for long-horizon hardening |

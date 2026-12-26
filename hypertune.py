@@ -159,6 +159,7 @@ class TuningObservation:
     peak_power_w: Optional[float] = None
     peak_asic_temp_c: Optional[float] = None
     peak_vr_temp_c: Optional[float] = None
+    vr_temp_range_c: Optional[float] = None
     asic_tail_slope_c_per_min: Optional[float] = None
     vr_tail_slope_c_per_min: Optional[float] = None
     thermal_horizon_seconds: Optional[float] = None
@@ -228,6 +229,7 @@ class TuningObservation:
             "vr_temp_c": self.vr_temp_c,
             "peak_asic_temp_c": self.peak_asic_temp_c,
             "peak_vr_temp_c": self.peak_vr_temp_c,
+            "vr_temp_range_c": self.vr_temp_range_c,
             "asic_tail_slope_c_per_min": self.asic_tail_slope_c_per_min,
             "vr_tail_slope_c_per_min": self.vr_tail_slope_c_per_min,
             "thermal_horizon_seconds": self.thermal_horizon_seconds,
