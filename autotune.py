@@ -83,7 +83,7 @@ from notifications import send_alert
 from run_logging import RunLogger
 from performance import MAX_POLL_GAP, OperatingHistory, history_report, pool_disconnected
 from recovery_routes import RecoveryRoutes, interval_allowed, restore_step_allowed
-from rapid_ramp import NO_ROUTE, RapidRamp, Reading, step_denial
+from rapid_ramp import NO_ROUTE, RapidRamp, Reading, below_return_stops, step_denial
 from profile_tiers import CleanClimb
 from environment import configure_weather, get_weather_snapshot, get_weather_status
 
@@ -5670,7 +5670,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 or timing_margin.derating or pending_setting_verification is not None or not can_optimize_now
                 or cooling_monitor.warning
                 or controller is not optimizer or optimizer.role != TrialRole.CHAMPION or optimizer.pending_candidate
-                or not _setting_matches(info, current_frequency, current_voltage, measured=True)):
+                or not _setting_matches(info, current_frequency, current_voltage, measured=True)
+                # A return would end at its first reading and count as a failed step.
+                or not below_return_stops(output_current_amps(info, current_policy) or 0,
+                                          power_consumption or 0, limits)):
             return
         deadline, return_until, return_after = return_until, 0.0, None
 

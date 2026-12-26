@@ -2,6 +2,7 @@
 from dataclasses import replace
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from hypertune import OperatingPoint
 from rapid_ramp import MinuteMeter, RapidRamp, Reading, Step
@@ -385,6 +386,48 @@ class ProvenReturnTests(unittest.TestCase):
                     self.assertEqual(self.plan()[1][-1], (1000, 1175))
                 self.history.db.execute(f"UPDATE windows SET {column}=? WHERE freq=1010", (old,))
 
+    def room(self, air, watts=40, age=600, count=3, **changes):
+        """Full windows at another setting. They show how warm the room is now."""
+        self.windows(1000, 1185, count, age=age, asic=air + .87 * watts, watts=watts, **changes)
+
+    def test_old_loads_are_corrected_for_the_room(self):
+        # Dec 26: an update parked at 1090/1315 in a warm afternoon, 27.81 A and 41.3 W.
+        # That hid it from the next 05:00 return, when the room is cooler.
+        warm = dict(watts=41.3, peak=27.81, asic=16.7 + .87 * 41.3)
+        self.windows(1010, 1180, 3, age=3000, **warm)
+        self.assertEqual(self.plan()[1][-1], (1000, 1175))
+        self.room(14.7)
+        ramp, route = self.plan()
+        self.assertEqual(route[-1], (1010, 1180))
+        # The highest reading still bounds the live load at that step.
+        self.assertEqual((ramp.path[-1].peak_a, ramp.path[-1].peak_w), (27.81, 41.3))
+
+    def test_a_warmer_room_removes_a_setting_that_fitted_before(self):
+        self.windows(1010, 1180, 3, age=3000, watts=40.9, peak=27, asic=14 + .87 * 40.9)
+        self.assertEqual(self.plan()[1][-1], (1010, 1180))
+        self.room(16.5)
+        self.assertEqual(self.plan()[1][-1], (1000, 1175))
+
+    def test_the_room_needs_three_recent_windows_in_the_tuning_range(self):
+        self.windows(1010, 1180, 3, age=11000, watts=41.3, peak=27.81, asic=16.7 + .87 * 41.3)
+        self.history.db.execute("DELETE FROM windows WHERE at>?", (self.now - 10900,))
+        for f, v in ((950, 1170), (950, 1175), (975, 1175), (1000, 1175), (1000, 1180), (1005, 1175), (1005, 1180)):
+            self.windows(f, v, age=12000)
+        for note, seen in (("two windows", dict(count=2)), ("old", dict(age=10801)), ("other setup", dict(context="x"))):
+            with self.subTest(note):
+                self.room(14, **seen)
+                self.assertEqual(self.plan()[1][-1], (1000, 1175))
+                self.history.db.execute("DELETE FROM windows WHERE volt=1185")
+        self.windows(975, 1175, 3, age=600, asic=30)
+        self.assertEqual(self.plan()[1][-1], (1000, 1175))
+        self.room(14)
+        self.assertEqual(self.plan()[1][-1], (1010, 1180))
+
+    def test_the_correction_is_bounded(self):
+        self.windows(1010, 1180, 3, age=3000, watts=41.9, peak=30.5, asic=30 + .87 * 41.9)
+        self.room(5)  # 25 C cooler counts as 7 C: 30.5 A still leaves 27.84 A.
+        self.assertEqual(self.plan()[1][-1], (1000, 1175))
+
     def test_protective_events_block_but_a_pool_loss_derate_does_not(self):
         self.history.event(self.now - 600, "derate", self.bounds["safe"])
         self.assertEqual(self.plan()[0].reason, "recent protective event")
@@ -597,6 +640,22 @@ class ReturnWorkerTests(unittest.TestCase):
         best, none = self.run_worker(80, live=(1010, 1175))
         self.assertFalse(any(r.active or r.path for r in none))
         self.assertGreaterEqual(min(f for f, _ in best.writes or [(1010, 0)]), 1010)
+
+    def test_a_return_waits_while_the_load_is_already_above_its_stops(self):
+        # Dec 26, 12:53: a return armed at 42.5 W, above its 41.8 W stop, and counted as a failed step.
+        planned = []
+
+        def cool(worker):
+            warm = worker.now - 1800000000 < 300
+            worker.info["power"] = 42.2 if warm else 26
+            planned.append((warm, len(ramps_seen)))
+
+        ramps_seen, arm = [], RapidRamp.arm_proven
+        with patch.object(RapidRamp, "arm_proven", lambda r, *a, **k: ramps_seen.append(r) or arm(r, *a, **k)):
+            worker, ramps = self.run_worker(120, on_poll=cool, live=(1000, 1175))
+        self.assertTrue(any("Verified live checkpoint" in str(m) for m in worker.messages), worker.messages[-6:])
+        self.assertEqual({n for warm, n in planned if warm}, {0})
+        self.assertEqual([r.phase for r in ramps], ["completed"], [r.status for r in ramps])
 
     def test_a_search_that_settles_below_a_proven_setting_looks_for_it_every_two_hours(self):
         from unittest.mock import patch

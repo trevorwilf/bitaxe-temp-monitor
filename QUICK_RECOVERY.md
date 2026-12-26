@@ -101,8 +101,11 @@ The worker plans once, after every hold from the interruption has cleared:
   optimizer with at least twelve and no recorded failure.
 - Every step must be a setting with qualified windows on the same setup in the
   last 14 days. Its three latest windows must sit below the return's current
-  and power stops, so one warm evening does not bar it. The live reading must
-  stay below the same stops at every step.
+  and power stops, so one warm evening does not bar it. From the tuning range
+  up, those readings are corrected for the change in room temperature since,
+  by 0.5 W and 0.38 A per °C. The room comes from the last three full windows,
+  if they are under three hours old. The live reading must stay below the same
+  stops at every step. A return does not start above them.
   A voltage step can also sit between two proven voltages at the
   same clock. Below the tuning range it can rely on a higher proven clock at
   that voltage. Learned minimums and cooldowns still apply.
