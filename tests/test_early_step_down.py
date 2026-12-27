@@ -2,8 +2,8 @@
 
 import unittest
 
-from hypertune import (EASE_CURRENT_A, EASE_POWER_W, SPARE_ERROR_SHARE, SPARE_ERROR_WINDOWS, OperatingPoint,
-                       TrialRole, TunePhase)
+from hypertune import (EASE_CURRENT_A, EASE_POWER_W, SPARE_ERROR_SHARE, SPARE_ERROR_WINDOWS, TRADE_ERROR_SHARE,
+                       OperatingPoint, TrialRole, TunePhase)
 from tests.test_sustained_search import tick, tuner
 
 TESTED = OperatingPoint(1020, 1280)
@@ -134,7 +134,7 @@ class TradeTests(unittest.TestCase):
                 self.assertGreater(tick(c, 1020, 1275, error_pct=0.1).point.frequency_mhz, 1020)
 
     def test_voltage_stays_while_a_clock_fits_or_errors_need_it(self):
-        for name, changes in (("errors", dict(error_pct=0.09)), ("unknown errors", dict(error_pct=None)),
+        for name, changes in (("errors", dict(error_pct=TRADE_ERROR_SHARE + 0.001)), ("unknown errors", dict(error_pct=None)),
                               ("reject", dict(rejected_delta=1))):
             with self.subTest(name):
                 c = settled()
@@ -164,7 +164,7 @@ class TradeTests(unittest.TestCase):
         self.hold(c)
         for _ in range(8):  # The new voltage has four times the errors and no room above it.
             c.phase, c.role, c.champion = TunePhase.HOLD, TrialRole.CHAMPION, UNDERVOLT
-            tick(c, 1020, 1275, **{**BLOCKED, "error_pct": 0.09})
+            tick(c, 1020, 1275, **{**BLOCKED, "error_pct": 0.05})
         self.assertEqual(sum(a[0] == "voltage_traded" for a in c.audit), 1)
 
 

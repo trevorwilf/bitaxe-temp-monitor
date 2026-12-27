@@ -652,6 +652,10 @@ EASE_CURRENT_A = 0.15
 # four. 5 MHz less frees 0.23 W and 0.18 A. When load is the limit, giving up voltage
 # therefore delivers more work until errors reach about this share of their limit.
 SPARE_ERROR_SHARE = 0.08
+# Spending the freed power on a faster clock multiplies errors by about ten. A clock
+# comparison may not see that loss, because the reported hashrate may still count errors.
+# From this share down the trade pays either way.
+TRADE_ERROR_SHARE = 0.03
 SPARE_ERROR_WINDOWS = 3
 
 
@@ -1175,13 +1179,13 @@ class HypertuneController:
             return self._recheck_maximum(observation, runtime_max, target_hashrate_cap)
         return self._hold("qualified profile hold")
 
-    def _spare_voltage(self, o, windows=1):
+    def _spare_voltage(self, o, share=SPARE_ERROR_SHARE, windows=1):
         """The next lower voltage at this clock, if recent errors leave room for it."""
         f, v = self.champion.frequency_mhz, self.champion.voltage_mv - self.policy.voltage_step_mv
         risk = self.chip_caution
         errors = [x.error_pct for x in self._profile(self.champion).observations[-SPARE_ERROR_WINDOWS:]]
         if (o.point != self.champion or len(errors) < windows or None in errors or o.error_pct is None
-                or max(o.error_pct, statistics.fmean(errors or [o.error_pct])) > SPARE_ERROR_SHARE * self.max_error_pct
+                or max(o.error_pct, statistics.fmean(errors or [o.error_pct])) > share * self.max_error_pct
                 or v < max(self.min_voltage, self._efficiency_floor(f))
                 or risk and v <= risk["voltage_mv"] and f >= risk["frequency_mhz"]):
             return None
@@ -1198,7 +1202,7 @@ class HypertuneController:
                 or (o.sample_count or 0) < 35
                 or any(self._projected_headroom(x, clock, self.champion.voltage_mv) for x in (o, *recent))):
             return None
-        lower = self._spare_voltage(o, SPARE_ERROR_WINDOWS)
+        lower = self._spare_voltage(o, TRADE_ERROR_SHARE, SPARE_ERROR_WINDOWS)
         if lower is None:
             return None
         reason = (f"Load blocks {clock} MHz and errors are only {o.error_pct:.3f}%. "

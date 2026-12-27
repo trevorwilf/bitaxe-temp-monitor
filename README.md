@@ -1171,9 +1171,9 @@ rejected share or override an electrical limit.
   in which it fits the usual headroom check. The load guard and all hard limits
   are unchanged.
 - The same trade applies when load alone has blocked the next clock for three
-  windows. The baseline gives up 5 mV if errors stay that low, and an ordinary
-  comparison then decides whether the next clock pays. Configured and learned
-  voltage floors still apply.
+  windows. The baseline gives up 5 mV if errors stay within 3% of their limit,
+  and an ordinary comparison then decides whether the next clock pays.
+  Configured and learned voltage floors still apply.
 - Upward writes also check the peak power scaled by positive clock change
   and the square of positive voltage change, plus 0.5 W and one minute of
   positive power trend. Three consecutive readings at the exploration budget
