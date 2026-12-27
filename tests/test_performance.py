@@ -290,11 +290,69 @@ class HistoryTests(unittest.TestCase):
         baseline = self.qualify(26, asic_temp_c=61, vr_temp_c=76)
         monitor = CoolingMonitor()
         for _ in range(2):
-            monitor.compare(healthy(asic_temp_c=61, vr_temp_c=76), baseline)
+            monitor.compare(healthy(asic_temp_c=65, vr_temp_c=80), baseline)
         self.assertIn("airflow", monitor.warning)
-        self.assertIsNone(self.qualify(27, power_w=39))
+        self.assertIsNone(self.qualify(27, power_w=41))
         monitor.compare(healthy(), baseline)
         self.assertFalse(monitor.warning)
+
+    def test_a_warm_room_alone_is_not_a_cooling_fault(self):
+        """December 27: twelve warnings in nine hours, 5 to 6 C above readings from a cooler week."""
+        monitor = CoolingMonitor()
+        baseline = dict(asic_c=53, vr_c=66, watts=35)
+        for n in range(4):
+            monitor.compare(healthy(asic_temp_c=59, vr_temp_c=74), baseline, now=n * 200, warmth=(17.3, 16.1))
+        self.assertFalse(monitor.warning)
+
+    def test_sudden_warming_is_reported_and_stays_until_it_cools_or_ages(self):
+        monitor = CoolingMonitor()
+        def window(now, warmth, baseline=None):
+            monitor.compare(healthy(), baseline, now=now, warmth=warmth)
+            return monitor.warning
+        self.assertFalse(window(0, (18.8, 16.0)))
+        self.assertIn("faster than a room", window(200, (18.9, 16.0)))
+        # Two hours later the fault is the new normal. The start is remembered.
+        self.assertTrue(window(9000, (18.9, 18.9)))
+        self.assertTrue(window(9200, None))
+        self.assertFalse(window(9400, (17.4, 18.9)))
+        window(20000, (18.9, 16.0))
+        self.assertTrue(window(20200, (18.9, 16.0)))
+        self.assertTrue(window(20200 + 6 * 3600 - 1, (18.9, 18.9)))
+        self.assertFalse(window(20200 + 6 * 3600, (18.9, 18.9)))
+
+    def test_one_warm_window_or_a_gap_is_not_enough(self):
+        monitor = CoolingMonitor()
+        for now, warmth in ((0, (18.9, 16.0)), (200, (18.0, 16.0)), (400, (18.9, 16.0)), (600, None),
+                            (800, (18.6, 16.0))):
+            monitor.compare(healthy(), None, now=now, warmth=warmth)
+            self.assertFalse(monitor.warning, now)
+
+    def test_a_large_loss_is_compared_although_it_raises_the_power(self):
+        for n in range(3):
+            self.qualify(n)
+        base = healthy()
+        self.assertIsNotNone(self.qualify(30, power_w=base.power_w * 1.08))
+        self.assertIsNone(self.qualify(31, power_w=base.power_w * 1.17))
+
+    def minutes(self, end, count, asic, watts, settled=60):
+        for i in range(count):
+            start = int(end // 60) * 60 - 60 * (i + 1)
+            self.log.db.execute("INSERT OR REPLACE INTO minutes VALUES (?,?)", (start, json.dumps({
+                "settled_seconds": settled, "asic_c": asic * 60, "asic_c_seconds": 60,
+                "watts": watts * 60, "watts_seconds": 60})))
+
+    def test_warmth_removes_the_load_and_needs_both_ends(self):
+        now = 1784232000 + 86400
+        self.minutes(now, 5, 57.0, 43.0)
+        self.assertIsNone(self.log.warmth(now))
+        self.minutes(now - 6700, 12, 52.0, 41.0)
+        current, earlier = self.log.warmth(now)
+        self.assertAlmostEqual(current - earlier, 5 - .87 * 2)
+        # A climb changes the load too much for the simple slope.
+        self.minutes(now - 6700, 12, 45.0, 37.0)
+        self.assertIsNone(self.log.warmth(now))
+        self.minutes(now - 6700, 12, 52.0, 41.0, settled=20)
+        self.assertIsNone(self.log.warmth(now))
 
     def test_low_quality_telemetry_cannot_seed_history(self):
         for i, update in enumerate(({"rejected_delta": 1}, {"domain_hashrates_ghs": None},

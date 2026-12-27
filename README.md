@@ -1213,8 +1213,13 @@ python scripts/simulate_tuning.py --scenario measured --hours 36 --seed 601 --fi
 #### Cooling faults and recovery
 
 Fast temperature rises at comparable power trigger an early reduction.
-Two windows at least 5 °C warmer than a comparable historical point raise an
-airflow warning. A local ambient sensor is optional. With an external fan
+An airflow warning has two triggers, each in two windows in a row. Either the
+chip has warmed at least 2.75 °C more than its load explains within two hours,
+which a room does not do. Or it is at least 9 °C warmer than the past week at
+the same clock and voltage, for slow causes such as dust. The first stays until
+the chip cools to within 1.5 °C of where it started, or for six hours. A room
+that is only warmer than last week raises neither. A local ambient sensor is
+optional. With an external fan
 supply the controller cannot directly detect motor failure or restore airflow.
 On verified Gamma 601 firmware v2.15.3 and v2.15.4 in Active or Commission, two
 consecutive measured hard temperature, power or current breaches trigger a

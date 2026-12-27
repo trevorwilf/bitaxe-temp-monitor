@@ -14,7 +14,7 @@ from statistics import mean, median
 
 from capabilities import clock_matches
 from hypertune import OperatingPoint
-from performance import MAX_POLL_GAP, pool_disconnected
+from performance import CHIP_C_PER_W, MAX_POLL_GAP, pool_disconnected
 from recovery_routes import restore_step_allowed
 
 
@@ -29,7 +29,6 @@ LATEST_LOAD_WINDOWS = 3
 # 1000 MHz and above: the chip runs 0.87 C per watt above its intake air, and air
 # one degree warmer adds about 0.5 W and 0.38 A. Over 1,184 later windows and room
 # changes up to 7 C this cut the typical error from 1.03 W to 0.41 W.
-CHIP_C_PER_W = 0.87
 ROOM_W_PER_C, ROOM_A_PER_C = 0.5, 0.38
 ROOM_AGE_SECONDS, ROOM_CHANGE_C = 3 * 3600, 7
 ROOM_MINUTES = 10

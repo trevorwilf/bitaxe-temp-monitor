@@ -754,7 +754,7 @@ class ReturnWorkerTests(unittest.TestCase):
                 super().__init__()
                 monitor.warning = "Warmer at comparable load."
 
-            def compare(monitor, observation, baseline):
+            def compare(monitor, observation, baseline, **_):
                 cleared.append(observation.point)
                 monitor.warning = ""
         with patch.object(autotune, "CoolingMonitor", Warm):

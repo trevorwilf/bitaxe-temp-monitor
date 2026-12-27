@@ -7986,7 +7986,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             )
             optimizer.current_forecast.fit(history.points)
             prior_warning = cooling_monitor.warning
-            cooling_monitor.compare(tuning_observation, baseline)
+            cooling_monitor.compare(tuning_observation, baseline, now=now, warmth=history.warmth(now))
             if cooling_monitor.warning and not prior_warning:
                 history.event(now, "cooling_warning", tuning_observation.point)
                 log_callback(f"{bitaxe_ip} -> {cooling_monitor.warning}", "warning")

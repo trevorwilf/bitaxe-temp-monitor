@@ -23,6 +23,7 @@ PERIODS = {"1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800}
 RETENTION = PERIODS["7d"]
 HOUR = PERIODS["1h"]
 MAX_POLL_GAP = 12
+CHIP_C_PER_W = 0.87  # Measured on the recorded Gamma 601. Good for differences, not for absolute air.
 HOUR_FIELDS = ("observed", "counter_seconds", "accepted", "rejected", "gh", "pool_gh",
                "tracked", "generation_seconds", "changing", "hashing", "recovering", "offline", "pool_down",
                "asic_c", "asic_c_seconds", "vr_c", "vr_c_seconds")
@@ -497,6 +498,30 @@ class OperatingHistory:
         except sqlite3.Error as exc:
             self._disable(exc)
 
+    def warmth(self, now):
+        """Chip temperature its load does not explain, now and two hours ago. Works across restarts."""
+        if self.db is None:
+            return None
+        found = []
+        try:
+            for start, end in ((now - 360, now), (now - 7800, now - 6600)):
+                values = []
+                for (payload,) in self.db.execute("SELECT payload FROM minutes WHERE minute>=? AND minute<?",
+                                                  (start, end)):
+                    m = json.loads(payload)
+                    if min(m.get("settled_seconds", 0), m.get("asic_c_seconds", 0), m.get("watts_seconds", 0)) >= 55:
+                        watts = m["watts"] / m["watts_seconds"]
+                        values.append((m["asic_c"] / m["asic_c_seconds"] - CHIP_C_PER_W * watts, watts))
+                if len(values) < 3:
+                    return None
+                found.append((statistics.mean(v[0] for v in values), statistics.mean(v[1] for v in values)))
+        except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+            self.error = type(exc).__name__
+            return None
+        # The slope is only good enough for similar loads.
+        (current, watts), (earlier, before) = found
+        return (current, earlier) if abs(watts - before) <= 5 else None
+
     def unanswered_cooling_warning(self, since, now, limits):
         """A warmer room raises this warning too. Three full windows at a similar load or more, still well
         below both limits, answer it. A clock test or an early step for load can leave the miner one or two
@@ -708,7 +733,7 @@ class OperatingHistory:
                 SELECT AVG(asic), AVG(vr), AVG(watts), COUNT(*) FROM windows
                 WHERE context=? AND at BETWEEN ? AND ? AND freq=? AND volt=?
                 AND ABS(watts-?) <= ? AND (? IS NULL OR ABS(outdoor-?) <= 4)
-            """, (self.context, now - RETENTION, now - 3600, f, v, o.power_w, o.power_w * 0.05,
+            """, (self.context, now - RETENTION, now - 3600, f, v, o.power_w, o.power_w * 0.12,
                   weather, weather)).fetchone()
             if baseline[3] >= 3:
                 return dict(asic_c=baseline[0], vr_c=baseline[1], watts=baseline[2])

@@ -852,7 +852,7 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(any(f > 800 or v > 1175 for f, v in self.thermal_window(tick=18)))
 
     def test_cool_bridge_respects_active_cooling_warning(self):
-        def warning(monitor, *_):
+        def warning(monitor, *_, **__):
             monitor.warning = "Check airflow"
         with patch.object(autotune.CoolingMonitor, "compare", warning):
             self.assertEqual(self.thermal_window(tick=18), [(805, 1175)])

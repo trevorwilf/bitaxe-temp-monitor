@@ -234,6 +234,13 @@ class CurrentForecast:
         return 0
 
 
+# A room warms slowly and a failing fan does not. In the recorded week the Gamma 601 warmed
+# at most 2.6 C more than its load explains within two hours. Against the week before, a
+# warm room alone often passed 5 C. Only one evening and one night passed 8 C.
+FAST_WARMING_C, FAST_CLEAR_C, FAST_WARNING_SECONDS = 2.75, 1.5, 6 * 3600
+SLOW_WARMING_C = 9
+
+
 class CoolingMonitor:
     """Watch heating at constant load without assuming an intake temperature."""
 
@@ -243,6 +250,9 @@ class CoolingMonitor:
         self.rise = None
         self.warm_windows = 0
         self.baseline_delta = None
+        self.warming = None
+        self.fast_windows = 0
+        self.fast_since = self.fast_anchor = None
 
     def reset(self):
         self.readings.clear()
@@ -280,7 +290,21 @@ class CoolingMonitor:
             self.reset()
             return f"rapid heating at {watts:.1f}W (ASIC {da:+.1f} C, regulator {dv:+.1f} C)"
 
-    def compare(self, o, baseline):
+    def _fast(self, now, warmth):
+        """Has it warmed faster than a room does? A fault soon looks normal, so remember the start."""
+        self.warming = warmth and {"now_c": round(warmth[0], 2), "earlier_c": round(warmth[1], 2)}
+        if self.fast_since is not None:
+            if (now - self.fast_since >= FAST_WARNING_SECONDS
+                    or warmth and warmth[0] < self.fast_anchor + FAST_CLEAR_C):
+                self.fast_since = self.fast_anchor = None
+                self.fast_windows = 0
+        elif warmth:
+            self.fast_windows = self.fast_windows + 1 if warmth[0] - warmth[1] >= FAST_WARMING_C else 0
+            if self.fast_windows >= 2:
+                self.fast_since, self.fast_anchor = now, warmth[1]
+        return self.fast_since is not None
+
+    def compare(self, o, baseline, *, now=0.0, warmth=None):
         self.baseline_delta = None
         if baseline is not None:
             self.baseline_delta = {
@@ -288,15 +312,19 @@ class CoolingMonitor:
                 "vr_c": round(o.vr_temp_c - baseline["vr_c"], 2),
                 "watts": round(baseline["watts"], 2),
             }
-        warm = self.baseline_delta and max(self.baseline_delta["asic_c"], self.baseline_delta["vr_c"]) >= 5
+        warm = self.baseline_delta and max(self.baseline_delta["asic_c"],
+                                           self.baseline_delta["vr_c"]) >= SLOW_WARMING_C
         self.warm_windows = self.warm_windows + 1 if warm else 0
-        if self.warm_windows >= 2:
+        if self._fast(now, warmth):
+            self.warning = "Warming faster than a room does. Check the fan, its power and the airflow."
+        elif self.warm_windows >= 2:
             self.warning = "Warmer at comparable load. Check airflow, fan power, heatsinks and room temperature."
-        elif self.baseline_delta and not warm:
+        elif not warm and (self.baseline_delta or self.warning.startswith("Warming faster")):
             self.warning = ""
 
     def status(self):
-        return {"rise": self.rise, "baseline_delta": self.baseline_delta, "warning": self.warning}
+        return {"rise": self.rise, "baseline_delta": self.baseline_delta, "warming": self.warming,
+                "warning": self.warning}
 
 
 def _settled_cool_bridge(o, samples, forecast, step, current_policy, max_temp, max_vr_temp, max_power):
