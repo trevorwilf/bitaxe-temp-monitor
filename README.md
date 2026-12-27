@@ -1184,6 +1184,10 @@ rejected share or override an electrical limit.
   windows. The baseline gives up 5 mV if errors stay within 3% of their limit,
   and an ordinary comparison then decides whether the next clock pays.
   Configured and learned voltage floors still apply.
+- The reverse applies when the room cools. Load falls but errors rise, so a baseline
+  that gave up voltage can hold a setting that no clock test passes. If errors average
+  more than a quarter of their limit over three windows and every check for a voltage
+  step passes, the baseline takes back 5 mV without waiting for the next test.
 - The efficiency stage tests 5 mV less only while the present setting would also
   pass the check for upward writes, because that check decides the way back. If
   the load rises during the test and blocks the return, the tuner keeps the lower

@@ -3,7 +3,7 @@
 import unittest
 
 import autotune
-from hypertune import (EASE_CURRENT_A, EASE_POWER_W, SPARE_ERROR_SHARE, SPARE_ERROR_WINDOWS, TRADE_ERROR_SHARE,
+from hypertune import (EASE_CURRENT_A, EASE_POWER_W, REGAIN_ERROR_SHARE, SPARE_ERROR_SHARE, SPARE_ERROR_WINDOWS, TRADE_ERROR_SHARE,
                        OperatingPoint, TrialRole, TunePhase)
 from tests.test_sustained_search import tick, tuner
 
@@ -242,6 +242,71 @@ class BlockedReturnTests(unittest.TestCase):
         self.assertEqual(tick(c, 1020, 1275, error_pct=0.8, **self.BLOCKED).point, TESTED)
         c = self.at_lower_voltage(TrialRole.CHAMPION)
         self.assertEqual(tick(c, 1020, 1275, error_pct=0.8, peak_power_w=None, **self.BLOCKED).point, TESTED)
+
+
+class RegainTests(unittest.TestCase):
+    HIGHER = OperatingPoint(1020, 1285)
+
+    def run_windows(self, c, *errors, **changes):
+        for error in errors:
+            d = tick(c, 1020, 1280, error_pct=error, **changes)
+            if d.changed:
+                break
+        return d
+
+    def test_errors_that_block_the_next_clock_take_back_voltage(self):
+        # On December 27 a warm room left the Gamma 601 at 1110 MHz / 1315 mV with 0.45% errors.
+        for phase in (TunePhase.HOLD, TunePhase.MAX_CONFIRM, TunePhase.EFFICIENCY_CONFIRM):
+            with self.subTest(phase):
+                c = settled(phase)
+                c.recheck_misses = 20  # The next clock check is 24 windows away.
+                d = self.run_windows(c, 0.4, 0.4, 0.4)
+                self.assertEqual((d.point, c.champion, c.role, c.phase),
+                                 (self.HIGHER, self.HIGHER, TrialRole.CHAMPION, TunePhase.MAXIMIZE))
+                self.assertEqual(c.audit[-1][:2], ("voltage_regained", self.HIGHER))
+
+    def test_three_windows_and_their_average_decide(self):
+        c = settled()
+        self.assertFalse(self.run_windows(c, 0.4, 0.4).changed)
+        c = settled()
+        self.run_windows(c, 0.3, 0.2, REGAIN_ERROR_SHARE)
+        self.assertEqual(c.champion, TESTED)
+
+    def test_load_ceiling_rejects_and_open_work_keep_the_voltage(self):
+        def ceiling(c): c.max_voltage = 1280
+        def evidence(c): c.pending_wins = 1
+        def climb(c): c.voltage_bridge_origin = OperatingPoint(1020, 1275)
+        for name, setup, changes in (("current", None, dict(output_current_max_a=24.7)),
+                                     ("power", None, dict(power_w=39.0, peak_power_w=39.3)),
+                                     ("reject", None, dict(rejected_delta=1)), ("ceiling", ceiling, {}),
+                                     ("evidence", evidence, {}), ("climb", climb, {})):
+            with self.subTest(name):
+                c = settled()
+                c.policy.voltage_probe_max_power_fraction = 1.0
+                tick(c, 1020, 1280, error_pct=0.4)
+                tick(c, 1020, 1280, error_pct=0.4)
+                if setup:
+                    setup(c)
+                c.audit.clear()
+                tick(c, 1020, 1280, error_pct=0.4, **changes)
+                self.assertNotIn("voltage_regained", [x[0] for x in c.audit])
+
+    def test_the_trade_and_the_return_do_not_chase_each_other(self):
+        c = settled()
+        self.assertEqual(tick(c, 1020, 1280, error_pct=0.05, **LOADED).point, UNDERVOLT)
+        # The room is as warm as before. Errors grew, but the load leaves no room to go back.
+        for _ in range(4):
+            tick(c, 1020, 1275, error_pct=0.3, power_w=39.3, peak_power_w=39.4)
+        self.assertEqual(c.champion, UNDERVOLT)
+
+    def test_a_clock_given_up_earlier_is_still_remembered(self):
+        c = eased()
+        for _ in range(3):
+            d = tick(c, 1015, 1280, error_pct=0.4)
+            if d.changed:
+                break
+        self.assertIn(c.champion, (OperatingPoint(1015, 1285), OperatingPoint(1020, 1280)))
+        self.assertEqual(c.eased_from, TESTED)
 
 
 class ReturnTests(unittest.TestCase):

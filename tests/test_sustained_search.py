@@ -127,10 +127,10 @@ class SustainedSearchTests(unittest.TestCase):
         c.maximum_champion = c.champion
         self.assertFalse(tick(c, 1000, error_pct=0.6, output_current_max_a=24.8).changed)
         self.assertEqual(c.recheck_windows, 0)
-        for _ in range(5):
-            self.assertFalse(tick(c, 1000, error_pct=0.6).changed)
+        self.assertFalse(tick(c, 1000, error_pct=0.6).changed)
+        # Three windows settle it. The hold does not wait for its next clock check.
         self.assertEqual(tick(c, 1000, error_pct=0.6).point, OperatingPoint(1000, 1205))
-        self.assertEqual(c.challenger_kind, "max_voltage")
+        self.assertEqual((c.champion, c.role), (OperatingPoint(1000, 1205), TrialRole.CHAMPION))
 
     def test_reduced_headroom_on_return_retests_a_shorter_clock_from_scratch(self):
         c = tuner()

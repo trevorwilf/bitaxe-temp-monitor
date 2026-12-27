@@ -662,6 +662,9 @@ SPARE_ERROR_SHARE = 0.08
 # From this share down the trade pays either way.
 TRADE_ERROR_SHARE = 0.03
 SPARE_ERROR_WINDOWS = 3
+# A 5 MHz step about doubles the error rate, and a clock test allows half the limit.
+# Above a quarter of the limit, errors rather than load hold up the next clock.
+REGAIN_ERROR_SHARE = 0.25
 
 
 class ClockPair(NamedTuple):
@@ -1143,6 +1146,7 @@ class HypertuneController:
 
         if self.sustained_search:
             step = (self._ease_load(observation) or self._restore_eased(observation, runtime_max)
+                    or self._regain_voltage(observation)
                     or self._trade_voltage(observation, runtime_max, target_hashrate_cap))
             if step is not None:
                 return step
@@ -1220,6 +1224,28 @@ class HypertuneController:
         self.reset(lower, reason)
         self.phase = TunePhase.MAXIMIZE
         return self._change(lower, reason)
+
+    def _regain_voltage(self, o):
+        """Take back 5 mV once errors hold up the next clock and the load has room for it.
+
+        A warm room makes the baseline give up voltage. When the room cools the load falls but
+        errors rise, and a waiting hold would stay at a voltage that no clock test can pass.
+        """
+        higher = OperatingPoint(self.champion.frequency_mhz, self.champion.voltage_mv + self.policy.voltage_step_mv)
+        errors = [x.error_pct for x in self._profile(self.champion).observations[-SPARE_ERROR_WINDOWS:]]
+        if (self._voltage_climb_active() or self.pending_wins or self.clock_evidence
+                or len(errors) < SPARE_ERROR_WINDOWS or None in errors
+                or statistics.fmean(errors) <= REGAIN_ERROR_SHARE * self.max_error_pct
+                or higher.voltage_mv > self._voltage_climb_ceiling() or not self._voltage_step_safe(o)[0]):
+            return None
+        average = statistics.fmean(errors)
+        reason = f"Errors average {average:.3f}% and the load has room. Returning to {self._point_text(higher)}"
+        self.audit.append(("voltage_regained", higher, {"from_mv": self.champion.voltage_mv, "error_pct": average,
+                                                        "peak_w": o.peak_power_w, "peak_a": o.output_current_max_a}))
+        eased_from = self.eased_from
+        self.reset(higher, reason)
+        self.phase, self.eased_from = TunePhase.MAXIMIZE, eased_from
+        return self._change(higher, reason)
 
     def _near_load_limit(self, o):
         peak_w, peak_a = o.peak_power_w, o.output_current_max_a
