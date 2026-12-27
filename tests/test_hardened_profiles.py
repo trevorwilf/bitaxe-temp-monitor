@@ -2,10 +2,13 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
-from hardened_profiles import HardenedProfileRegistry, HardeningPolicy
+from hardened_profiles import HardenedProfileRegistry, HardeningPolicy, _FileWriter
 from capabilities import OutputCurrentPolicy
 
 
@@ -102,16 +105,14 @@ class HardenedProfileRegistryTests(unittest.TestCase):
             max_profile_age_seconds=86400.0,
             restore_min_level="restart_qualified",
         )
-        self.registry = HardenedProfileRegistry(
-            self.path,
-            "mac:00005e0053ab",
-            DEVICE_CONTEXT,
-            "garage-summer",
-            self.policy,
-        )
+        self.registry = self.make_registry()
         self.point = {"frequency_mhz": 1000, "voltage_mv": 1250}
 
+    def make_registry(self):
+        return HardenedProfileRegistry(self.path, "mac:00005e0053ab", DEVICE_CONTEXT, "garage-summer", self.policy)
+
     def tearDown(self):
+        _FileWriter.for_path(self.path).flush()
         self.temp.cleanup()
 
     def record(
@@ -189,10 +190,92 @@ class HardenedProfileRegistryTests(unittest.TestCase):
         self.assertEqual(
             second["profile"]["performance"]["output_current_max_a"], 23.0
         )
+        _FileWriter.for_path(self.path).flush()
         self.assertTrue(os.path.exists(self.path))
         with open(self.path, "r", encoding="utf-8") as handle:
             persisted = json.load(handle)
         self.assertEqual(persisted["device_id"], "mac:00005e0053ab")
+
+    def on_disk(self):
+        with open(self.path, "r", encoding="utf-8") as handle:
+            return json.load(handle)["updated_at_epoch"]
+
+    def stalled_disk(self):
+        """A disk that holds every synced write until released."""
+        busy, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def fsync(_):
+            busy.set()
+            release.wait(10)
+        return patch("hardened_profiles.os.fsync", fsync), busy, release
+
+    def test_a_stalled_disk_does_not_hold_the_poll_loop(self):
+        """December 27, 06:20: a 13.6 second pause at the end of a window threw away a clock test."""
+        disk, busy, release = self.stalled_disk()
+        with disk:
+            for now in (1000.0, 1060.0, 1120.0):
+                started = time.monotonic()
+                self.assertTrue(self.record(now=now)["persisted"])
+                self.assertLess(time.monotonic() - started, 2)
+                self.assertTrue(busy.wait(5))
+            self.assertFalse(os.path.exists(self.path))
+            release.set()
+            _FileWriter.for_path(self.path).flush()
+        self.assertEqual(self.on_disk(), 1120.0)
+
+    def test_a_write_that_must_finish_waits_and_is_never_replaced_by_an_older_one(self):
+        disk, busy, release = self.stalled_disk()
+        with disk:
+            self.record(now=1000.0)
+            self.assertTrue(busy.wait(5))
+            self.record(now=1060.0)
+            threading.Timer(.3, release.set).start()
+            started = time.monotonic()
+            self.assertTrue(self.registry._save(1200.0))
+            self.assertGreater(time.monotonic() - started, .2)
+            self.assertEqual(self.on_disk(), 1200.0)
+            _FileWriter.for_path(self.path).flush()
+        self.assertEqual(self.on_disk(), 1200.0)
+
+    def test_a_failed_background_write_is_reported_and_then_retried_at_once(self):
+        with patch("hardened_profiles.os.replace", side_effect=OSError("disk full")):
+            self.record(now=1000.0)
+            _FileWriter.for_path(self.path).flush()
+            self.assertFalse(self.record(now=1060.0)["persisted"])
+            self.assertIn("disk full", self.registry.last_error)
+        self.assertTrue(self.record(now=1120.0)["persisted"])
+        self.assertIsNone(self.registry.last_error)
+        self.assertEqual(self.on_disk(), 1120.0)
+        self.assertEqual(os.listdir(self.temp.name), ["hardened.json"])
+
+    def test_a_new_worker_reads_what_the_last_one_was_still_writing(self):
+        disk, busy, release = self.stalled_disk()
+        with disk:
+            self.record(now=1000.0)
+            self.assertTrue(busy.wait(5))
+            threading.Timer(.3, release.set).start()
+            again = self.make_registry()
+        self.assertEqual(again.data["updated_at_epoch"], 1000.0)
+
+    def test_saves_from_many_windows_and_reloads_end_with_the_newest(self):
+        for n in range(40):
+            self.record(now=1000.0 + 60 * n)
+            if n % 5 == 0:
+                self.assertEqual(self.make_registry().data["updated_at_epoch"], 1000.0 + 60 * n)
+        self.assertEqual(self.make_registry().data["updated_at_epoch"], 1000.0 + 60 * 39)
+
+    def test_a_save_while_the_process_stops_is_written_directly(self):
+        with patch("hardened_profiles.ThreadPoolExecutor.submit", side_effect=RuntimeError("shutdown")):
+            self.assertTrue(self.record(now=1000.0)["persisted"])
+        self.assertEqual(self.on_disk(), 1000.0)
+
+    def test_a_pending_test_is_on_disk_before_the_worker_goes_on(self):
+        self.soak_qualify()
+        self.registry.begin_restart_test(self.point, source="test", now=1070.0)
+        with patch.object(_FileWriter, "write", return_value=None) as write:
+            self.record(now=1140.0)
+        self.assertTrue(write.call_args.kwargs["wait"])
 
     def test_optimizer_soak_and_restart_accreditation_are_distinct(self):
         qualified = self.soak_qualify()

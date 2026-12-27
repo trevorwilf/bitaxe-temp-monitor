@@ -18,6 +18,7 @@ import os
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -94,6 +95,82 @@ def _json_safe(value):
     if value is None or isinstance(value, (str, int, bool)):
         return value
     return str(value)
+
+
+class _FileWriter:
+    """Atomic, ordered writes of one registry file, shared by every registry that uses it.
+
+    The file is large and a busy disk can hold a synced write for 20 seconds. That is
+    longer than the poll loop may pause, and a pause throws away a running comparison.
+    Routine evidence is therefore written behind the loop. The newest snapshot wins.
+    """
+    _all: dict = {}
+    _all_lock = threading.Lock()
+
+    @classmethod
+    def for_path(cls, path):
+        key = os.path.abspath(path)
+        with cls._all_lock:
+            return cls._all.setdefault(key, cls(key))
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()  # Held for the whole write.
+        self.state = threading.Lock()
+        self.issued = self.written = 0
+        self.waiting = None
+        self.pool = None
+        self.error = None
+
+    def write(self, text, *, wait):
+        """Return an error text or None. Without wait it reports the last finished write."""
+        with self.state:
+            self.issued += 1
+            job = (self.issued, text)
+            if not wait:
+                try:
+                    # Threads of this pool are joined at exit, so a normal stop finishes the write.
+                    self.pool = self.pool or ThreadPoolExecutor(1, thread_name_prefix="profiles")
+                    self.pool.submit(self.flush)
+                    self.waiting = job
+                    return self.error
+                except RuntimeError:
+                    pass  # The process is already stopping. Write it here.
+        with self.lock:
+            self._write(*job)
+            return self.error
+
+    def flush(self):
+        """Finish a waiting write. Nobody can hold the lock with a job taken but not yet written."""
+        with self.lock:
+            with self.state:
+                job, self.waiting = self.waiting, None
+            if job:
+                self._write(*job)
+            return self.error
+
+    def _write(self, number, text):
+        if number <= self.written:
+            return  # A newer snapshot is already on disk.
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=os.path.dirname(self.path),
+                                             prefix=".hardened-profiles-", suffix=".tmp", delete=False) as handle:
+                temporary = handle.name
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.path)
+            temporary = None
+            self.written, self.error = number, None
+        except OSError as error:
+            self.error = f"{type(error).__name__}: {error}"
+        finally:
+            if temporary:
+                try:
+                    os.remove(temporary)
+                except FileNotFoundError:
+                    pass
 
 
 def _point_dict(point) -> dict:
@@ -345,7 +422,10 @@ class HardenedProfileRegistry:
             self._refresh_all_levels(time.time())
 
     def _load(self) -> None:
-        if not self.path or not os.path.exists(self.path):
+        if not self.path:
+            return
+        _FileWriter.for_path(self.path).flush()
+        if not os.path.exists(self.path):
             return
         try:
             with open(self.path, "r", encoding="utf-8") as handle:
@@ -450,49 +530,25 @@ class HardenedProfileRegistry:
             profiles[key] = profile
         return profile
 
-    def _save(self, now: Optional[float] = None) -> bool:
+    def _save(self, now: Optional[float] = None, *, wait: bool = True) -> bool:
+        """Persist everything. Without wait, a routine update is written behind the poll loop."""
         if not self.path:
             return True
         now = time.time() if now is None else float(now)
         self.data["updated_at_epoch"] = now
         self.data["updated_at_utc"] = _utc_iso(now)
-        parent = os.path.dirname(self.path)
-        temporary = None
         try:
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            with tempfile.NamedTemporaryFile(
-                "w",
-                encoding="utf-8",
-                dir=parent or ".",
-                prefix=".hardened-profiles-",
-                suffix=".tmp",
-                delete=False,
-            ) as handle:
-                temporary = handle.name
-                json.dump(
-                    _json_safe(self.data),
-                    handle,
-                    indent=2,
-                    sort_keys=True,
-                    allow_nan=False,
-                )
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, self.path)
-            temporary = None
-            self.last_error = None
-            return True
-        except (OSError, TypeError, ValueError) as error:
+            text = json.dumps(_json_safe(self.data), sort_keys=True, allow_nan=False, separators=(",", ":")) + "\n"
+        except (TypeError, ValueError) as error:
             self.last_error = f"{type(error).__name__}: {error}"
             return False
-        finally:
-            if temporary:
-                try:
-                    os.remove(temporary)
-                except FileNotFoundError:
-                    pass
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+        except OSError as error:
+            self.last_error = f"{type(error).__name__}: {error}"
+            return False
+        self.last_error = _FileWriter.for_path(self.path).write(text, wait=wait)
+        return self.last_error is None
 
     @staticmethod
     def _update_range(container: dict, low_key: str, high_key: str, value) -> None:
@@ -769,6 +825,10 @@ class HardenedProfileRegistry:
 
         with self._lock:
             profile = self._profile(normalized, now=now)
+            # A test or restore in progress must be on disk before the worker acts on it.
+            request = (self._context().get("restore_request") or {}).get("status")
+            critical = bool(profile["restart_tests"].get("pending") or profile["recovery_tests"].get("pending")
+                            or request not in (None, "completed", "cancelled") or self.last_error)
             evidence = profile["evidence"]
             if window_id and evidence.get("last_window_id") == window_id:
                 return {
@@ -969,7 +1029,7 @@ class HardenedProfileRegistry:
             profile["updated_at_epoch"] = now
             self._refresh_level(profile, now)
             self._complete_restore_request_if_ready(profile, now)
-            saved = self._save(now)
+            saved = self._save(now, wait=critical)
             return {
                 **eligibility,
                 "recorded": True,
