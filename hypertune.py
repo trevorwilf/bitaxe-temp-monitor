@@ -648,6 +648,11 @@ CLOCK_EVIDENCE_SCORE = 1.4
 # baseline is still this far below the power budget and the current warning.
 EASE_POWER_W = 0.25
 EASE_CURRENT_A = 0.15
+# On a recorded Gamma 601, 5 mV less frees 0.54 W and 0.30 A but multiplies errors by
+# four. 5 MHz less frees 0.23 W and 0.18 A. When load is the limit, giving up voltage
+# therefore delivers more work until errors reach about this share of their limit.
+SPARE_ERROR_SHARE = 0.08
+SPARE_ERROR_WINDOWS = 3
 
 
 class ClockPair(NamedTuple):
@@ -1125,7 +1130,8 @@ class HypertuneController:
             )
 
         if self.sustained_search:
-            step = self._ease_load(observation) or self._restore_eased(observation, runtime_max)
+            step = (self._ease_load(observation) or self._restore_eased(observation, runtime_max)
+                    or self._trade_voltage(observation, runtime_max, target_hashrate_cap))
             if step is not None:
                 return step
 
@@ -1169,6 +1175,40 @@ class HypertuneController:
             return self._recheck_maximum(observation, runtime_max, target_hashrate_cap)
         return self._hold("qualified profile hold")
 
+    def _spare_voltage(self, o, windows=1):
+        """The next lower voltage at this clock, if recent errors leave room for it."""
+        f, v = self.champion.frequency_mhz, self.champion.voltage_mv - self.policy.voltage_step_mv
+        risk = self.chip_caution
+        errors = [x.error_pct for x in self._profile(self.champion).observations[-SPARE_ERROR_WINDOWS:]]
+        if (o.point != self.champion or len(errors) < windows or None in errors or o.error_pct is None
+                or max(o.error_pct, statistics.fmean(errors or [o.error_pct])) > SPARE_ERROR_SHARE * self.max_error_pct
+                or v < max(self.min_voltage, self._efficiency_floor(f))
+                or risk and v <= risk["voltage_mv"] and f >= risk["frequency_mhz"]):
+            return None
+        return OperatingPoint(f, v)
+
+    def _trade_voltage(self, o, runtime_max, target):
+        """Give up voltage that only lowers errors when load alone keeps blocking the next clock."""
+        clock = self.champion.frequency_mhz + self.policy.min_frequency_step_mhz
+        recent = self._profile(self.champion).observations[-SPARE_ERROR_WINDOWS:]
+        if (self.phase not in (TunePhase.HOLD, TunePhase.EFFICIENCY) or self._voltage_climb_active()
+                or self.pending_wins or self.clock_evidence or clock > runtime_max
+                or (target and target > 0 and o.median_hashrate_ghs >= target)
+                or not o.valid or o.rejected_delta or (o.window_duration_seconds or 0) < 175
+                or (o.sample_count or 0) < 35
+                or any(self._projected_headroom(x, clock, self.champion.voltage_mv) for x in (o, *recent))):
+            return None
+        lower = self._spare_voltage(o, SPARE_ERROR_WINDOWS)
+        if lower is None:
+            return None
+        reason = (f"Load blocks {clock} MHz and errors are only {o.error_pct:.3f}%. "
+                  f"Trying {self._point_text(lower)} to make room")
+        self.audit.append(("voltage_traded", lower, {"from_mv": self.champion.voltage_mv, "error_pct": o.error_pct,
+                                                     "peak_w": o.peak_power_w, "peak_a": o.output_current_max_a}))
+        self.reset(lower, reason)
+        self.phase = TunePhase.MAXIMIZE
+        return self._change(lower, reason)
+
     def _ease_load(self, o):
         """Take one small step down before a slow rise reaches the load guard."""
         peak_w, peak_a = o.peak_power_w, o.output_current_max_a
@@ -1177,16 +1217,18 @@ class HypertuneController:
         if not near:
             return None
         origin = self.voltage_bridge_origin if self._voltage_climb_active() else None
-        lower = origin or OperatingPoint(self.champion.frequency_mhz - self.policy.min_frequency_step_mhz,
-                                         self.champion.voltage_mv)
+        lower = origin or self._spare_voltage(o) or OperatingPoint(
+            self.champion.frequency_mhz - self.policy.min_frequency_step_mhz, self.champion.voltage_mv)
         if lower.frequency_mhz < self.min_frequency:
             return None
-        # An untested voltage step has nothing to restore. A clock step does.
-        eased_from = self.eased_from or (None if origin else self.champion)
+        # Only a clock step leaves something to restore.
+        eased_from = self.eased_from or (
+            None if lower.frequency_mhz == self.champion.frequency_mhz else self.champion)
         reason = (f"Load is close to its limit ({peak_w or 0:.2f} W, {peak_a or 0:.2f} A). "
                   f"Stepping down to {self._point_text(lower)} early")
         self.audit.append(("load_eased", lower, {"peak_w": peak_w, "peak_a": peak_a,
-                                                 "from_mhz": self.champion.frequency_mhz}))
+                                                 "from_mhz": self.champion.frequency_mhz,
+                                                 "from_mv": self.champion.voltage_mv}))
         self.reset(lower, reason)
         self.phase = TunePhase.MAXIMIZE
         self.eased_from = eased_from

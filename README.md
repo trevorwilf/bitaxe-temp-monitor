@@ -1163,11 +1163,17 @@ rejected share or override an electrical limit.
   guards. An eligibility gap cancels the shorter wait. A configured longer
   qualification period takes precedence.
 - In sustained search, a baseline within 0.25 W of the power budget or 0.15 A of
-  the current warning steps down 5 MHz early, for example when the room warms.
-  Without this, the load guard would cut 25 MHz moments later. The tuner returns
-  to the tested setting, voltage first and one step at a time, after two clean
-  windows in which it fits the usual headroom check. The load guard and all
-  hard limits are unchanged.
+  the current warning takes one small step down early, for example when the room
+  warms. Without this, the load guard would cut 25 MHz moments later. While
+  recent errors stay within 8% of their limit it gives up 5 mV, which frees more
+  than twice the power of 5 MHz. Otherwise it gives up 5 MHz, and returns to the
+  tested setting, voltage first and one step at a time, after two clean windows
+  in which it fits the usual headroom check. The load guard and all hard limits
+  are unchanged.
+- The same trade applies when load alone has blocked the next clock for three
+  windows. The baseline gives up 5 mV if errors stay that low, and an ordinary
+  comparison then decides whether the next clock pays. Configured and learned
+  voltage floors still apply.
 - Upward writes also check the peak power scaled by positive clock change
   and the square of positive voltage change, plus 0.5 W and one minute of
   positive power trend. Three consecutive readings at the exploration budget
@@ -1187,6 +1193,8 @@ Reproduce a synthetic comparison with network access blocked by the simulator.
 The `measured` scenario approximates two historical current readings and
 extrapolates beyond them. The `headroom` scenario assumes lower current.
 Use `power` and `power_stuck` for single and sustained hard power readings.
+The `power_limited` scenario follows readings from one Gamma 601 between 1085
+and 1145 MHz. Pair it with `--budget-w 44` and that board's current limits.
 
 ```sh
 python scripts/simulate_tuning.py --scenario measured --hours 36 --seed 601 --firmware v2.15.4 --policy-file scripts/gamma-601-sustained.json --trip-w 42 --assert-guards

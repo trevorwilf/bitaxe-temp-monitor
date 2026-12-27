@@ -127,6 +127,16 @@ class VirtualMiner:
         if idle:
             amperage = 0
         power = 5 + amperage * (v - 7) / 1000
+        limited = self.args.scenario == "power_limited"
+        if limited:
+            # Fitted to 142 quarter hours recorded on one Gamma 601 at 1085 to 1145 MHz
+            # in December 2026. A clock step costs less than half the power of a voltage
+            # step. The rest of the range is extrapolation.
+            intake = 15.9 + 1.6 * math.sin(2 * math.pi * t / 86400)
+            amperage = 0 if idle else (28.71 * (f / 1110)**1.39 * (v / 1325)**2.81
+                                       + 0.416 * (intake - 16) + self.rng.gauss(0, 0.04))
+            power = 1 if idle else (42.84 * (f / 1110)**1.21 * (v / 1325)**3.33
+                                    + 0.545 * (intake - 16) + self.rng.gauss(0, 0.04))
         if (self.args.scenario == "power" and t == 4 * HOUR
                 or self.args.scenario == "power_stuck" and t >= 4 * HOUR and not idle):
             power = self.args.trip_w
@@ -143,9 +153,15 @@ class VirtualMiner:
         collapse = (voltage_deficit >= 14 or (stress and 6 * HOUR + 15 <= t < 6 * HOUR + 225))
         error = min(15.0, 0.055 + max(0, voltage_deficit) * 0.3)
         efficiency = 0.992 - min(0.20, max(0, voltage_deficit) * 0.004)
+        if limited:
+            collapse = False
+            error = min(15.0, math.exp(-2.481 + 0.812 * (f - 1110) / 5 - 1.464 * (v - 1325) / 5
+                                       - 0.17 * (min(56, max(47, self.asic)) - 52)))
+            efficiency = 0.9969 - 0.0053 * error
+            error = min(15.0, self.rng.expovariate(1 / max(error, 1e-6)))
         expected = 0 if idle else 2.04 * f
         rate = expected * efficiency * (0.75 if collapse else 1)
-        noisy = self.args.scenario in {"noisy", "marginal", "headroom", "measured", "router_restart"}
+        noisy = self.args.scenario in {"noisy", "marginal", "headroom", "measured", "router_restart", "power_limited"}
         noise = 0.001 if self.args.scenario == "quiet" else 0.041 if noisy else 0.023
         reported = rate * (1 + self.rng.gauss(0, noise))
         domain = reported / (3 if collapse else 4)
@@ -322,7 +338,7 @@ def main():
     parser.add_argument("--firmware", choices=("v2.15.3", "v2.15.4"), default="v2.15.3")
     parser.add_argument("--scenario", choices=("winter", "warming", "faults", "low_current", "quiet", "uncooled",
                                                 "noisy", "marginal", "sag", "headroom", "measured",
-                                                "power", "power_stuck", "current_stuck", "router_restart"),
+                                                "power", "power_stuck", "current_stuck", "router_restart", "power_limited"),
                         default="winter")
     parser.add_argument("--assert-guards", action="store_true", help="Fail on unsafe simulated load increases or missed containment")
     parser.add_argument("--restart-at", type=int, default=0, help="Restart the controller once at this hour")
@@ -360,6 +376,8 @@ def main():
         if args.bridge is not None:
             overrides["hypertune_bridge_frequency_step_mhz"] = args.bridge
         args.bridge = overrides["hypertune_bridge_frequency_step_mhz"]
+        # The recorded response only describes clocks near 1100 MHz, so start close to it.
+        args.start_f, args.start_v = (1070, 1300) if args.scenario == "power_limited" else (1000, 1175)
         args.staged = overrides.get("hypertune_sustained_search_enabled", False)
         board = dict(version=args.firmware, boardVersion="601", ASICModel="BM1370",
                      maxPower=40, miningPaused=False)
@@ -373,7 +391,7 @@ def main():
             parser.error("The sag scenario requires a policy with recovery_min_input_voltage_mv set to 5000")
         miner = config._new_miner("Gamma", HOST, "Simulated Gamma", MAC)
         miner.update(enabled=True, mode="active", min_freq=1000, max_freq=1200, min_volt=1175, max_volt=1340,
-                     start_freq=1000, start_volt=1175, max_watts=args.budget_w, hard_max_watts=args.trip_w, max_temp=65,
+                     start_freq=args.start_f, start_volt=args.start_v, max_watts=args.budget_w, hard_max_watts=args.trip_w, max_temp=65,
                      max_vr_temp=89, max_error_pct=1, target_hashrate=2400,
                      policy_overrides=overrides)
         if args.budget_w > 40:
@@ -398,7 +416,7 @@ def main():
             model.stop.clear()
             autotune.monitor_and_adjust(
                 HOST, "Gamma", 5, model.log, 1000, 1200, 1175, 1340,
-                65, args.budget_w, 1000, 1175, 89, MAC, "Simulated Gamma", model.stop, hard_max_watts=args.trip_w)
+                65, args.budget_w, args.start_f, args.start_v, 89, MAC, "Simulated Gamma", model.stop, hard_max_watts=args.trip_w)
             if model.faults or not model.stop.is_set():
                 raise RuntimeError(f"Simulation stopped at {model.elapsed}s: {model.faults or list(model.logs)}")
         if args.trace:

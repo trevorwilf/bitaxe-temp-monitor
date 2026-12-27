@@ -1,14 +1,20 @@
-"""A slow rise in load costs one 5 MHz step instead of the load guard's 25 MHz cut."""
+"""A slow rise in load costs one small step instead of the load guard's 25 MHz cut."""
 
 import unittest
 
-from hypertune import EASE_CURRENT_A, EASE_POWER_W, OperatingPoint, TrialRole, TunePhase
+from hypertune import (EASE_CURRENT_A, EASE_POWER_W, SPARE_ERROR_SHARE, SPARE_ERROR_WINDOWS, OperatingPoint,
+                       TrialRole, TunePhase)
 from tests.test_sustained_search import tick, tuner
 
 TESTED = OperatingPoint(1020, 1280)
 LOWER = OperatingPoint(1015, 1280)
+UNDERVOLT = OperatingPoint(1020, 1275)
 # The fixture's budget is 40 W and its current warning is 25 A.
-NEAR = dict(power_w=39.7, peak_power_w=39.8)
+LOADED = dict(power_w=39.7, peak_power_w=39.8)
+# At 0.2% errors the clock has no voltage to spare, so the clock goes down.
+NEAR = dict(LOADED, error_pct=0.2)
+# Too much load for another 5 MHz, but not yet close enough to step down.
+BLOCKED = dict(power_w=39.4, peak_power_w=39.5, error_pct=0.02)
 
 
 def settled(phase=TunePhase.HOLD):
@@ -32,7 +38,7 @@ class StepDownTests(unittest.TestCase):
                          dict(output_current_max_a=25 - EASE_CURRENT_A + 0.001)):
                 with self.subTest(phase=phase, **load):
                     c = settled(phase)
-                    d = tick(c, 1020, 1280, **load)
+                    d = tick(c, 1020, 1280, **{"error_pct": 0.2, **load})
                     self.assertTrue(d.changed)
                     self.assertEqual((d.point, c.champion, c.role), (LOWER, LOWER, TrialRole.CHAMPION))
                     self.assertEqual(c.eased_from, TESTED)
@@ -59,6 +65,39 @@ class StepDownTests(unittest.TestCase):
         self.assertEqual(c.champion, origin)
         self.assertIsNone(c.eased_from)
 
+    def test_low_errors_give_up_voltage_and_keep_the_clock(self):
+        c = settled()
+        d = tick(c, 1020, 1280, error_pct=SPARE_ERROR_SHARE, **LOADED)
+        self.assertEqual((d.point, c.champion, c.role), (UNDERVOLT, UNDERVOLT, TrialRole.CHAMPION))
+        name, point, details = c.audit[-1]
+        self.assertEqual((name, point, details["from_mhz"], details["from_mv"]), ("load_eased", UNDERVOLT, 1020, 1280))
+        # The clock never dropped, so nothing is waiting to be restored.
+        tick(c, 1020, 1275)
+        self.assertIsNone(c.eased_from)
+
+    def test_a_second_rise_takes_the_clock_once_errors_have_grown(self):
+        c = settled()
+        tick(c, 1020, 1280, error_pct=0.05, **LOADED)
+        self.assertEqual(tick(c, 1020, 1275, **NEAR).point, OperatingPoint(1015, 1275))
+        self.assertEqual(c.eased_from, UNDERVOLT)
+
+    def test_voltage_is_kept_when_errors_a_floor_or_a_weak_clock_need_it(self):
+        def floor(c): c.learned_voltage_floors = ((1000, 1280),)
+        def minimum(c): c.min_voltage = 1280
+        def weak(c): c.chip_caution = {"frequency_mhz": 1015, "voltage_mv": 1275}
+        for name, setup, error in (("errors", lambda c: None, SPARE_ERROR_SHARE + 0.001), ("unknown", lambda c: None, None),
+                                   ("learned floor", floor, 0.02), ("minimum", minimum, 0.02), ("weak clock", weak, 0.02)):
+            with self.subTest(name):
+                c = settled()
+                setup(c)
+                self.assertEqual(tick(c, 1020, 1280, error_pct=error, **LOADED).point, LOWER)
+
+    def test_one_clean_window_does_not_hide_earlier_errors(self):
+        c = settled()
+        for _ in range(2):
+            tick(c, 1020, 1280, error_pct=0.15)
+        self.assertEqual(tick(c, 1020, 1280, error_pct=0.01, **LOADED).point, LOWER)
+
     def test_never_below_the_configured_minimum(self):
         c = settled()
         c.min_frequency = 1020
@@ -73,6 +112,60 @@ class StepDownTests(unittest.TestCase):
         c.policy.sustained_search_enabled = False
         self.assertFalse(tick(c, 1020, 1280, **NEAR).changed)
         self.assertIsNone(c.eased_from)
+
+
+class TradeTests(unittest.TestCase):
+    def hold(self, c, windows=SPARE_ERROR_WINDOWS, **changes):
+        for _ in range(windows):
+            d = tick(c, 1020, 1280, **{**BLOCKED, **changes})
+        return d
+
+    def test_a_loaded_hold_with_low_errors_gives_up_voltage_for_the_next_clock(self):
+        for phase in (TunePhase.HOLD, TunePhase.EFFICIENCY):
+            with self.subTest(phase=phase):
+                c = settled()
+                self.assertFalse(self.hold(c, SPARE_ERROR_WINDOWS - 1).changed)
+                c.phase = phase
+                d = self.hold(c, 1)
+                self.assertEqual((d.point, c.champion, c.role, c.phase),
+                                 (UNDERVOLT, UNDERVOLT, TrialRole.CHAMPION, TunePhase.MAXIMIZE))
+                self.assertEqual(c.audit[-1][0], "voltage_traded")
+                # With the power that freed, the ordinary comparison tries the next clock.
+                self.assertGreater(tick(c, 1020, 1275, error_pct=0.1).point.frequency_mhz, 1020)
+
+    def test_voltage_stays_while_a_clock_fits_or_errors_need_it(self):
+        for name, changes in (("errors", dict(error_pct=0.09)), ("unknown errors", dict(error_pct=None)),
+                              ("reject", dict(rejected_delta=1))):
+            with self.subTest(name):
+                c = settled()
+                self.hold(c, 6, **changes)
+                self.assertGreaterEqual(c.champion.voltage_mv, 1280)
+                self.assertNotIn("voltage_traded", [a[0] for a in c.audit])
+        c = settled()
+        self.hold(c, 2)
+        tick(c, 1020, 1280, error_pct=0.02)  # One window with room for the next clock.
+        self.assertFalse(self.hold(c, 2).changed)
+        self.assertEqual(c.champion, TESTED)
+
+    def test_clock_target_and_open_work_block_the_trade(self):
+        for name, kw, setup in (("clock cap", dict(cap=1020), lambda c: None), ("target", dict(target=2000), lambda c: None),
+                                ("maximum not confirmed", {}, lambda c: setattr(c, "phase", TunePhase.MAX_CONFIRM)),
+                                ("not opted in", {}, lambda c: setattr(c.policy, "sustained_search_enabled", False))):
+            with self.subTest(name):
+                c = settled()
+                self.hold(c, 2, **kw)
+                c.phase = TunePhase.HOLD
+                setup(c)
+                self.hold(c, 1, **kw)
+                self.assertNotIn("voltage_traded", [a[0] for a in c.audit])
+
+    def test_it_ends_once_errors_reach_the_share(self):
+        c = settled()
+        self.hold(c)
+        for _ in range(8):  # The new voltage has four times the errors and no room above it.
+            c.phase, c.role, c.champion = TunePhase.HOLD, TrialRole.CHAMPION, UNDERVOLT
+            tick(c, 1020, 1275, **{**BLOCKED, "error_pct": 0.09})
+        self.assertEqual(sum(a[0] == "voltage_traded" for a in c.audit), 1)
 
 
 class ReturnTests(unittest.TestCase):
