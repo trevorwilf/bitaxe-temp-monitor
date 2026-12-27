@@ -1218,12 +1218,20 @@ class HypertuneController:
         self.phase = TunePhase.MAXIMIZE
         return self._change(lower, reason)
 
+    def _near_load_limit(self, o):
+        peak_w, peak_a = o.peak_power_w, o.output_current_max_a
+        return (peak_w is not None and peak_w >= self.max_power - EASE_POWER_W
+                or peak_a is not None and peak_a >= self.output_current_policy.warning_a - EASE_CURRENT_A)
+
+    def _load_can_stay(self, o):
+        """Would this load keep its place if adopted, with its present trend and reserve?"""
+        return (not self._near_load_limit(o)
+                and self._projected_headroom(o, o.point.frequency_mhz, o.point.voltage_mv))
+
     def _ease_load(self, o):
         """Take one small step down before a slow rise reaches the load guard."""
         peak_w, peak_a = o.peak_power_w, o.output_current_max_a
-        near = (peak_w is not None and peak_w >= self.max_power - EASE_POWER_W
-                or peak_a is not None and peak_a >= self.output_current_policy.warning_a - EASE_CURRENT_A)
-        if not near:
+        if not self._near_load_limit(o):
             return None
         origin = self.voltage_bridge_origin if self._voltage_climb_active() else None
         lower = origin or self._spare_voltage(o) or OperatingPoint(
@@ -1653,10 +1661,16 @@ class HypertuneController:
                 and 0 < (o.peak_power_w or 0) < self.max_power)
 
     def _timing_retest_worthwhile(self, anchor, step):
-        """Screen the last clean step before spending a voltage bridge on a retest."""
-        if (self.shorter_target or self.challenger_kind != "max_frequency"
-                or not self._voltage_climb_active() or self.chip_caution
-                or step.point.frequency_mhz - self.champion.frequency_mhz < 15):
+        """Is the last clean step worth its own comparison after errors stopped the climb?
+
+        A cool room lets the load forecast aim past the point where errors rise. The
+        step below that point ran cleanly, so test it instead of starting over.
+        """
+        climbing = self._voltage_climb_active()
+        kinds = ("max_frequency",) if climbing else ("max_frequency", "headroom_frequency")
+        if (self.shorter_target or self.chip_caution or self.challenger_kind not in kinds
+                or not climbing and not self.sustained_search
+                or step.point.frequency_mhz - self.champion.frequency_mhz < (15 if climbing else 10)):
             return False
         # Only the opening baseline is available. Use its noise allowance
         # to veto a regression, never to award a win without a fresh return.
@@ -1781,7 +1795,14 @@ class HypertuneController:
         self._note_trial_result(anchor, o.point, missed=False)
         if o.point != sweep.target:
             if not self._sweep_span(o, 5, runtime_max, target):
-                return stop("insufficient headroom for the next step")
+                if self.gamma602_search or sweep.promoting or not self._load_can_stay(o):
+                    return stop("insufficient headroom for the next step")
+                # This step ran cleanly and fits. Judge it instead of starting over.
+                self.audit.append(("sweep_shortened", o.point, {"wanted_mhz": sweep.target.frequency_mhz}))
+                self._clear_comparison_evidence()
+                self.shorter_target = o.point
+                self.sweep = None
+                return None
             sweep.previous_clock = o.actual_frequency_mhz
             sweep.last_clean = o
             sweep.waited = False

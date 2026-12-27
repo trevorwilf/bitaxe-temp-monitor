@@ -225,11 +225,57 @@ class SustainedSearchTests(unittest.TestCase):
         self.assertIsNone(c.voltage_bridge_origin)
         self.assertEqual(tick(c, 1040, 1285).point, OperatingPoint(1045, 1285))
 
-    def test_clean_shares_with_elevated_errors_keep_the_voltage_diagnosis(self):
+    def test_errors_after_a_long_clean_climb_retest_the_last_clean_step(self):
+        """December 27, 08:28: 1125 MHz erred and a clean 1120 MHz was forgotten."""
         c = tuner()
         for f in (1000, 1005, 1010, 1015):
             tick(c, f)
-        self.assertEqual(tick(c, 1020, error_pct=0.6).point, c.champion)
+        self.assertEqual(tick(c, 1020, error_pct=0.6).point, OperatingPoint(1000, 1200))
+        self.assertEqual(c.pending_retest, OperatingPoint(1015, 1200))
+        self.assertEqual(c.pending_wins, 0)
+        self.assertEqual(tick(c, 1000).point, OperatingPoint(1005, 1200))
+        self.assertEqual(c.sweep.target, OperatingPoint(1015, 1200))
+        # Errors on the shorter climb keep the ordinary voltage diagnosis.
+        self.assertEqual(tick(c, 1005, error_pct=0.6).point, OperatingPoint(1000, 1200))
+        self.assertIsNone(c.pending_retest)
+        self.assertEqual(tick(c, 1000).point, OperatingPoint(1000, 1205))
+
+    def test_a_clean_step_that_lost_hashrate_is_not_retested(self):
+        c = tuner()
+        for f in (1000, 1005, 1010):
+            tick(c, f)
+        tick(c, 1015, median_hashrate_ghs=2005, mean_hashrate_ghs=2005)
+        self.assertEqual(tick(c, 1020, error_pct=0.6).point, OperatingPoint(1000, 1200))
+        self.assertIsNone(c.pending_retest)
+
+    def test_a_climb_that_runs_out_of_headroom_judges_the_step_it_reached(self):
+        """December 27, 06:34: 1120 MHz ran cleanly, 1125 did not fit, and the climb started over."""
+        c = tuner()
+        for f in (1000, 1005, 1010):
+            tick(c, f)
+        decision = tick(c, 1015, output_current_max_a=24.7)
+        self.assertEqual((decision.point, c.role), (OperatingPoint(1000, 1200), TrialRole.RETURN))
+        self.assertEqual(c.challenger, OperatingPoint(1015, 1200))
+        self.assertIn(("sweep_shortened", OperatingPoint(1015, 1200), {"wanted_mhz": 1025}), c.audit)
+        tick(c, 1000)
+        self.assertEqual(c.last_comparison["candidate_hashrate_ghs"], 2.04 * 1015)
+        self.assertEqual(c.champion, OperatingPoint(1000, 1200))
+
+    def test_a_step_that_could_not_keep_its_load_still_starts_over(self):
+        for load in (dict(output_current_max_a=24.9), dict(peak_power_w=39.8), dict(power_slope_w_per_min=5)):
+            with self.subTest(load):
+                c = tuner()
+                for f in (1000, 1005, 1010):
+                    tick(c, f)
+                self.assertEqual(tick(c, 1015, **load).point, OperatingPoint(1000, 1200))
+                self.assertIsNone(c.challenger_observation)
+                self.assertEqual(c.role, TrialRole.CHAMPION)
+
+    def test_clean_shares_with_elevated_errors_keep_the_voltage_diagnosis(self):
+        c = tuner()
+        for f in (1000, 1005):
+            tick(c, f)
+        self.assertEqual(tick(c, 1010, error_pct=0.6).point, c.champion)
         self.assertIsNone(c.pending_retest)
         self.assertEqual(tick(c, 1000).point, OperatingPoint(1000, 1205))
         self.assertEqual(c.challenger_kind, "max_voltage")

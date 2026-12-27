@@ -1115,6 +1115,13 @@ rejected share or override an electrical limit.
   telemetry cannot request this retest. Every sample needs a hardware error
   reading and all four domain readings. A reject percentage estimated from
   share counters cannot replace missing hardware error data.
+- **A climb that ends early keeps what it proved.** If only errors stop a Gamma
+  601 climb and the last clean step was at least 10 MHz up without losing
+  hashrate, the worker returns to the baseline and compares that step next. If
+  the next step no longer fits the power or current budget, the comparison ends
+  at the step it has reached. That step must itself fit with its present trend,
+  0.25 W and 0.15 A below the limits. Neither case adopts a clock without the
+  usual comparison and final ascent.
 - If the miner refuses a return or loses the connection during an ascent,
   the worker discards the comparison. It checks the lower clock and measured
   voltage before another increase. A failed command cannot make the
