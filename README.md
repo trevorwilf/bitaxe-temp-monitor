@@ -1184,6 +1184,11 @@ rejected share or override an electrical limit.
   windows. The baseline gives up 5 mV if errors stay within 3% of their limit,
   and an ordinary comparison then decides whether the next clock pays.
   Configured and learned voltage floors still apply.
+- The efficiency stage tests 5 mV less only while the present setting would also
+  pass the check for upward writes, because that check decides the way back. If
+  the load rises during the test and blocks the return, the tuner keeps the lower
+  voltage when its errors are within half their limit. Otherwise it gives up
+  5 MHz and returns to the tested setting once the load fits again.
 - Upward writes also check the peak power scaled by positive clock change
   and the square of positive voltage change, plus 0.5 W and one minute of
   positive power trend. Three consecutive readings at the exploration budget

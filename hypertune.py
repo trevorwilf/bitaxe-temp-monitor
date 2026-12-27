@@ -1109,6 +1109,9 @@ class HypertuneController:
                 step = self._advance_sweep(observation, runtime_max, target_hashrate_cap)
                 if step is not None:
                     return step
+            blocked = self._settle_below(observation)
+            if blocked is not None:
+                return blocked
             self.challenger_observation = observation
             self.role = TrialRole.RETURN
             reason = (
@@ -1120,7 +1123,7 @@ class HypertuneController:
 
         if self.role == TrialRole.RETURN:
             if observation.point != self.champion:
-                return self._change(
+                return self._settle_below(observation) or self._change(
                     self.champion,
                     "return-to-champion observation is not yet at the champion point",
                 )
@@ -1133,7 +1136,7 @@ class HypertuneController:
             )
 
         if observation.point != self.champion:
-            return self._change(
+            return self._settle_below(observation) or self._change(
                 self.champion,
                 "external setting change detected; restoring the optimizer champion",
             )
@@ -1227,6 +1230,41 @@ class HypertuneController:
         """Would this load keep its place if adopted, with its present trend and reserve?"""
         return (not self._near_load_limit(o)
                 and self._projected_headroom(o, o.point.frequency_mhz, o.point.voltage_mv))
+
+    def _return_fits(self, o):
+        """Would the write check allow this same point again after a test below it?"""
+        peak_a, trend = o.output_current_max_a, o.output_current_slope_a_per_min or 0
+        return (peak_a is not None and self._projected_headroom(o, o.point.frequency_mhz, o.point.voltage_mv)
+                and peak_a + self.current_forecast.MIN_RESERVE_A + max(0, trend) < self.output_current_policy.warning_a)
+
+    def _settle_below(self, o):
+        """Settle when the load no longer allows the return from a lower voltage.
+
+        The write check refuses that return. Asking again in every window would stop the search
+        and leave the clock at a voltage that may have failed its test.
+        """
+        goal, now = self.champion, o.point
+        if (not self.sustained_search or self._voltage_climb_active() or not o.valid
+                or o.peak_power_w is None or now.frequency_mhz != goal.frequency_mhz
+                or now.voltage_mv >= goal.voltage_mv
+                or self._projected_headroom(o, goal.frequency_mhz, goal.voltage_mv)):
+            return None
+        clean = o.error_pct is not None and o.error_pct <= self.max_error_pct / 2 and not o.rejected_delta
+        lower = now if clean else OperatingPoint(
+            now.frequency_mhz - self.policy.min_frequency_step_mhz, now.voltage_mv)
+        if lower.frequency_mhz < self.min_frequency:
+            return None
+        eased_from = None if clean else self.eased_from or goal
+        reason = (f"The load leaves no room to return to {self._point_text(goal)}. "
+                  + (f"Keeping the clean {self._point_text(lower)}" if clean
+                     else f"Stepping down to {self._point_text(lower)}"))
+        self.audit.append(("return_blocked", lower, {"from_mhz": goal.frequency_mhz, "from_mv": goal.voltage_mv,
+                                                     "peak_w": o.peak_power_w, "peak_a": o.output_current_max_a,
+                                                     "error_pct": o.error_pct}))
+        self.reset(lower, reason)
+        self.phase = TunePhase.MAXIMIZE
+        self.eased_from = eased_from
+        return self._hold(reason) if clean else self._change(lower, reason)
 
     def _ease_load(self, o):
         """Take one small step down before a slow rise reaches the load guard."""
@@ -3908,7 +3946,8 @@ class HypertuneController:
                 self._efficiency_floor(self.champion.frequency_mhz),
                 self.champion.voltage_mv - self.policy.voltage_step_mv,
             )
-            if lower_voltage < self.champion.voltage_mv:
+            if (lower_voltage < self.champion.voltage_mv
+                    and (not self.sustained_search or self._return_fits(reference))):
                 point = OperatingPoint(self.champion.frequency_mhz, lower_voltage)
                 skipped = self._repeated_miss(reference, (point,))
                 if not skipped:

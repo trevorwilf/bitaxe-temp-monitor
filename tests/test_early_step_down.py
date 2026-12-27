@@ -2,6 +2,7 @@
 
 import unittest
 
+import autotune
 from hypertune import (EASE_CURRENT_A, EASE_POWER_W, SPARE_ERROR_SHARE, SPARE_ERROR_WINDOWS, TRADE_ERROR_SHARE,
                        OperatingPoint, TrialRole, TunePhase)
 from tests.test_sustained_search import tick, tuner
@@ -166,6 +167,81 @@ class TradeTests(unittest.TestCase):
             c.phase, c.role, c.champion = TunePhase.HOLD, TrialRole.CHAMPION, UNDERVOLT
             tick(c, 1020, 1275, **{**BLOCKED, "error_pct": 0.05})
         self.assertEqual(sum(a[0] == "voltage_traded" for a in c.audit), 1)
+
+
+class BlockedReturnTests(unittest.TestCase):
+    """The write check keeps 0.25 A and 0.5 W free, so a lower voltage can be a one-way step."""
+
+    # After the drop the current is only a little lower. The way back needs 25.05 A of the 25 A allowed.
+    BLOCKED = dict(output_current_max_a=24.7)
+
+    def at_lower_voltage(self, role=TrialRole.CHALLENGER):
+        c = settled(TunePhase.EFFICIENCY)
+        c.role, c.challenger, c.challenger_kind = role, UNDERVOLT, "eff_voltage"
+        return c
+
+    def test_the_lower_voltage_test_needs_room_to_return(self):
+        for load, starts in ((dict(output_current_max_a=24.7), True), (dict(output_current_max_a=24.76), False),
+                             (dict(output_current_max_a=24.7, output_current_slope_a_per_min=0.1), False),
+                             (dict(power_w=39.4, peak_power_w=39.48), True), (dict(power_w=39.4, peak_power_w=39.51), False)):
+            with self.subTest(**load):
+                c = settled(TunePhase.EFFICIENCY)
+                c.efficiency_voltage_exhausted = False
+                c.policy.voltage_probe_max_power_fraction = 1.0
+                d = tick(c, 1020, 1280, error_pct=0.2, **load)
+                self.assertEqual(d.point, UNDERVOLT if starts else None)
+                self.assertEqual(c.phase, TunePhase.EFFICIENCY if starts else TunePhase.EFFICIENCY_CONFIRM)
+                self.assertEqual(c.champion, TESTED)
+
+    def test_the_write_check_refuses_what_the_tuner_gives_up(self):
+        info = dict(frequency=1020, coreVoltage=1275, coreVoltageActual=1270, actualFrequency=1020, hashRate=2000,
+                    temp=55, vrTemp=65, power=39, isUsingFallbackStratum=0)
+        for amps, refused in ((24.7, True), (24.5, False)):
+            with self.subTest(amps):
+                c = self.at_lower_voltage()
+                denial = autotune._upward_write_denial(
+                    dict(info, current=amps * 1000), 1280, 1020, c.output_current_policy,
+                    {"current_forecast": c.current_forecast, "window_peak_a": amps, "current_slope": 0})
+                self.assertEqual("lacks headroom" in (denial or ""), refused, denial)
+                d = tick(c, 1020, 1275, error_pct=0.8, output_current_max_a=amps)
+                self.assertEqual(d.point, OperatingPoint(1015, 1275) if refused else TESTED)
+
+    def test_a_failed_voltage_costs_one_clock_step_when_the_return_is_blocked(self):
+        # A refused write leaves the champion role with the miner still at the lower voltage.
+        for role in (TrialRole.CHALLENGER, TrialRole.RETURN, TrialRole.CHAMPION):
+            with self.subTest(role):
+                c = self.at_lower_voltage(role)
+                d = tick(c, 1020, 1275, error_pct=0.8, **self.BLOCKED)
+                lower = OperatingPoint(1015, 1275)
+                self.assertEqual((d.point, c.champion, c.role, c.phase),
+                                 (lower, lower, TrialRole.CHAMPION, TunePhase.MAXIMIZE))
+                self.assertEqual(c.eased_from, TESTED)
+                self.assertEqual(c.audit[-1][:2], ("return_blocked", lower))
+
+    def test_a_clean_lower_voltage_is_kept(self):
+        for role in (TrialRole.CHALLENGER, TrialRole.RETURN, TrialRole.CHAMPION):
+            with self.subTest(role):
+                c = self.at_lower_voltage(role)
+                d = tick(c, 1020, 1275, error_pct=0.3, **self.BLOCKED)
+                self.assertFalse(d.changed)
+                self.assertEqual((c.champion, c.eased_from), (UNDERVOLT, None))
+                self.assertFalse(tick(c, 1020, 1275, error_pct=0.3, **self.BLOCKED).changed)
+
+    def test_the_ordinary_return_is_unchanged(self):
+        for role in (TrialRole.CHALLENGER, TrialRole.RETURN, TrialRole.CHAMPION):
+            with self.subTest(role):
+                c = self.at_lower_voltage(role)
+                self.assertEqual(tick(c, 1020, 1275, error_pct=0.8).point, TESTED)
+                self.assertEqual(c.champion, TESTED)
+
+    def test_other_mismatches_and_the_minimum_clock_still_ask_for_the_tested_point(self):
+        c = self.at_lower_voltage(TrialRole.CHAMPION)
+        self.assertEqual(tick(c, 1015, 1280, **self.BLOCKED).point, TESTED)
+        c = self.at_lower_voltage(TrialRole.CHAMPION)
+        c.min_frequency = 1020
+        self.assertEqual(tick(c, 1020, 1275, error_pct=0.8, **self.BLOCKED).point, TESTED)
+        c = self.at_lower_voltage(TrialRole.CHAMPION)
+        self.assertEqual(tick(c, 1020, 1275, error_pct=0.8, peak_power_w=None, **self.BLOCKED).point, TESTED)
 
 
 class ReturnTests(unittest.TestCase):
