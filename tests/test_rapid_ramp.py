@@ -491,12 +491,13 @@ class ProvenReturnTests(unittest.TestCase):
                 self.history.db.execute("DELETE FROM windows WHERE at>?", (self.now - 1000,))
         self.assertTrue(self.plan()[0].active)
 
-    def test_three_full_windows_at_the_same_load_answer_a_cooling_warning(self):
+    def test_three_full_windows_at_a_similar_load_answer_a_cooling_warning(self):
         blocked = "unanswered cooling warning"
         self.history.event(self.now - 2000, "cooling_warning", OperatingPoint(1000, 1175))
         self.assertEqual(self.plan()[0].reason, blocked)
         self.windows(975, 1175, 5, age=100)
-        self.windows(1000, 1175, 2, age=100)
+        self.windows(1000, 1160, 5, age=100)
+        self.windows(990, 1165, 2, age=100)
         self.assertEqual(self.plan()[0].reason, blocked)
         self.windows(1005, 1180, 1, age=100, asic=60)
         self.windows(1005, 1180, 1, age=100, vr=80)

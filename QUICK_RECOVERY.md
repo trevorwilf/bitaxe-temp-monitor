@@ -83,7 +83,7 @@ ten minutes. A crash, an unexpected reboot, a current trip, an emergency pause,
 or a drop below the tuning range unrelated to a pool loss in the last 24 hours
 leaves the ordinary climb in charge. An ordinary load cut also does, until three
 full windows within 50 MHz of it have followed. So does a cooling warning, until
-three full windows at the same load or more have. Those windows must be below
+three full windows at most 10 MHz and 10 mV lower have. Those windows must be below
 both temperature stops. A warmer
 room raises that warning too. Rapid heating also derates the miner and keeps
 the full 24 hours. The return waits while a cooling warning is showing.

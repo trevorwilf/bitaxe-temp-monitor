@@ -1956,8 +1956,8 @@ faster setting it left. It moves one verified step at a time, after two full
 windows with room for that load, and needs no new comparison. A miner restart,
 a protective event, changed limits or six hours end this. The ordinary search
 then decides. A cooling warning alone only delays it, until three full windows
-at no less voltage and at most 10 MHz slower stay at least 6 C below the ASIC
-limit and 10 C below the regulator limit.
+at most 10 MHz and 10 mV lower stay at least 6 C below the ASIC limit and 10 C
+below the regulator limit.
 
 The dashboard shows Bronze, Silver, Gold and Platinum for each miner's exact
 settings. Bronze starts at 30 continuous eligible minutes. Silver and Gold add

@@ -90,7 +90,7 @@ class LookupTests(unittest.TestCase):
 
     def test_hot_or_lighter_windows_do_not_answer_the_warning(self):
         for changed in ({"asic": LIMITS["asic_c"] - 6}, {"vr": LIMITS["vr_c"] - 10},
-                        {"point": OperatingPoint(1075, 1315)}, {"point": OperatingPoint(1090, 1310)}):
+                        {"point": OperatingPoint(1075, 1315)}, {"point": OperatingPoint(1090, 1300)}):
             with self.subTest(changed):
                 self.setUp()
                 self.park()

@@ -497,14 +497,16 @@ class OperatingHistory:
         except sqlite3.Error as exc:
             self._disable(exc)
 
-    def unanswered_cooling_warning(self, since, now, limits, slack_mhz=0):
-        """A warmer room raises this warning too. Three full windows at the same load or more, still well
-        below both limits, answer it. Rapid heating also derates the miner, which callers check themselves."""
+    def unanswered_cooling_warning(self, since, now, limits):
+        """A warmer room raises this warning too. Three full windows at a similar load or more, still well
+        below both limits, answer it. A clock test or an early step for load can leave the miner one or two
+        steps lower for hours, so a similar load allows 10 MHz and 10 mV (about 1.5 W).
+        Rapid heating also derates the miner, which callers check themselves."""
         return self.db.execute("""
             SELECT 1 FROM events e WHERE at >= ? AND kind='cooling_warning' AND
             (SELECT COUNT(*) FROM windows w WHERE w.context=? AND w.at > e.at AND w.at <= ?
-             AND w.freq >= e.freq - ? AND w.volt >= e.volt AND w.asic < ? AND w.vr < ?) < 3 LIMIT 1
-        """, (since, self.context, now, slack_mhz, limits["asic_c"] - 6, limits["vr_c"] - 10)).fetchone() is not None
+             AND w.freq >= e.freq - 10 AND w.volt >= e.volt - 10 AND w.asic < ? AND w.vr < ?) < 3 LIMIT 1
+        """, (since, self.context, now, limits["asic_c"] - 6, limits["vr_c"] - 10)).fetchone() is not None
 
     def parked_from(self, now, current, uptime, limits):
         """The tested setting left behind when a worker parked for an update."""
@@ -528,8 +530,7 @@ class OperatingHistory:
                         or any(when >= at and event not in PARK_NEUTRAL for when, event in events)
                         or any(row[1] == "readback" and row[2] >= reached[0] for row in notes[index:])):
                     continue
-                # A clock test raises it a step or two above the setting it returns to.
-                if self.unanswered_cooling_warning(at, now, limits, slack_mhz=10):
+                if self.unanswered_cooling_warning(at, now, limits):
                     self.park_waiting = True  # A few more windows can still answer it.
                     continue
                 return type(current)(*reached)
