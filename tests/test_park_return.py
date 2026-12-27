@@ -90,7 +90,7 @@ class LookupTests(unittest.TestCase):
 
     def test_hot_or_lighter_windows_do_not_answer_the_warning(self):
         for changed in ({"asic": LIMITS["asic_c"] - 6}, {"vr": LIMITS["vr_c"] - 10},
-                        {"point": OperatingPoint(1085, 1315)}, {"point": OperatingPoint(1090, 1310)}):
+                        {"point": OperatingPoint(1075, 1315)}, {"point": OperatingPoint(1090, 1310)}):
             with self.subTest(changed):
                 self.setUp()
                 self.park()
@@ -98,6 +98,13 @@ class LookupTests(unittest.TestCase):
                 self.windows(100, 200, 290, **changed)
                 self.assertIsNone(self.look())
                 self.assertTrue(self.log.park_waiting)
+
+    def test_a_warning_during_a_clock_test_is_answered_from_the_setting_it_left(self):
+        """December 27, 02:45: raised at 1075 MHz, then the test ended and 1070 MHz ran on."""
+        self.park()
+        self.log.event(self.at + 60, "cooling_warning", OperatingPoint(1095, 1315))
+        self.windows(100, 200, 290)
+        self.assertEqual(self.look(), LEFT)
 
     def test_rapid_heating_still_ends_it(self):
         self.park()
