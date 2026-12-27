@@ -7962,15 +7962,15 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 )
                 if not load_guard.reason:
                     log_callback(f"{bitaxe_ip} -> Load recovery verified. Resuming guarded exploration.", "info")
-            steady = bool(
+            measured = bool(
                 preflight["eligible"] and not load_guard.reason and current_policy
                 and timing_margin.active_trial is None and not timing_margin.pending_rollback
                 and not timing_margin.derating and startup_soak_complete
                 and tuning_observation.error_pct is not None
-                and tuning_observation.error_pct <= configured_max_error_pct * 0.5
                 and window_peak_a
                 and timing_margin.resume_allowed(tuning_observation.point, now)
             )
+            steady = measured and tuning_observation.error_pct <= configured_max_error_pct * 0.5
             stable = steady and window_peak_a < current_policy.warning_a * 0.98
             baseline = history.qualify(
                 now, tuning_observation, eligible=stable, uptime=info.get("uptimeSeconds"),
@@ -9704,10 +9704,11 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                         p.frequency_mhz, p.voltage_mv, now=now,
                                         source="warm_resume").allowed)
 
-                        # A replacement worker refuses this load, and waiting cannot lower it.
-                        loaded = steady and (not stable or (window_peak_w or 0) >= _checkpoint_power_limit_w(
+                        # A replacement worker refuses this load or error rate, and waiting
+                        # cannot lower it. A lower clock reduces both.
+                        loaded = measured and (not stable or (window_peak_w or 0) >= _checkpoint_power_limit_w(
                             info, limits, timing_margin.policy))
-                        if (denied or not steady or tier_list or cooling_monitor.warning
+                        if (denied or not measured or tier_list or cooling_monitor.warning
                                 or point != optimizer.champion or not _setting_matches(
                                     info, current_frequency, current_voltage, measured=True)
                                 or not loaded and not (history.last_qualified
@@ -9719,8 +9720,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                             if park_step:
                                 new_frequency, new_voltage = park_step.frequency_mhz, park_step.voltage_mv
                                 maintenance_park = park_check = True
-                                decision_note = (f"{bitaxe_ip} -> Moving down one verified step so the load "
-                                                 "is low enough to reconnect.")
+                                decision_note = (f"{bitaxe_ip} -> Moving down one verified step so the "
+                                                 f"{'load is' if steady else 'errors are'} low enough to reconnect.")
                         else:
                             parked = optimizer.handoff.target
                             candidate = hardened_registry.tier_target(point, purpose="park",

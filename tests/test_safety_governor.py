@@ -995,13 +995,15 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.writes, [(1050, 1250), (1045, 1250)])
         self.assertFalse(self.restarts)
 
-    def _prepare_loaded(self, *, watts_at, amps_at, count=260):
+    def _prepare_loaded(self, *, watts_at=lambda f: 34, amps_at=lambda f: 23, errors_at=None, count=260):
         """Hold 1050 MHz too close to its limits to reconnect, then ask for an update."""
         ready = []
 
         def observe():
             f = self.info["frequency"]
             self.info.update(power=watts_at(f), current=amps_at(f) * 1000)
+            if errors_at:
+                self.info["errorPercentage"] = errors_at(f)
             for key, controller in tuple(autotune._active_hypertune_controllers.items()):
                 if not autotune._active_device_metadata[key].get("telemetry"):
                     continue
@@ -1027,6 +1029,15 @@ class WorkerTests(unittest.TestCase):
         ready = self._prepare_loaded(watts_at=lambda f: 38.1 - (1050 - f) * .05, amps_at=lambda f: 23)
         self.assertEqual(self.writes, [(1050, 1250), (1045, 1250)], self.messages[-6:])
         self.assertEqual(ready[0][1], 1045)
+
+    def test_update_preparation_steps_down_when_errors_are_too_high_to_reconnect(self):
+        # Limit 1%: a saved checkpoint needs 0.5% or less. On December 27 the Gamma 601
+        # held 0.8% at a light enough load, and the update waited 40 minutes for nothing.
+        ready = self._prepare_loaded(errors_at=lambda f: .8 if f >= 1050 else .3)
+        self.assertEqual(self.writes, [(1050, 1250), (1045, 1250)], self.messages[-6:])
+        self.assertTrue(any("errors are low enough to reconnect" in m for m in self.messages))
+        self.assertEqual(ready[0][1], 1045)
+        self.assertFalse(self.restarts or self.pauses)
 
     def test_a_plain_maintenance_hold_keeps_a_loaded_setting(self):
 
