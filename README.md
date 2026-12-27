@@ -1065,9 +1065,12 @@ rejected share or override an electrical limit.
   With continuous share counters and maximum soak off, the tuner therefore
   **adds up to five comparisons** at the same clock. After each one it weighs
   "the step gains what its clock promises" against "it gains nothing". Mean
-  work counts twice as much as the median. A clear answer settles the set
-  early. After five, the more likely side wins. The average 10th percentile
-  may not fall by more than the measured noise.
+  work counts twice as much as the median. The set starts from the odds that
+  59 recorded Gamma 601 tests support, about 70% for a real gain. A mean above
+  half the promised gain therefore settles it at once. Turning a step down
+  takes clear evidence, or five comparisons that lean against it. The average
+  10th percentile may not fall by more than the measured noise. The history
+  names what kept a comparison out of the set.
 - A settled set counts as two confirmations, and the final step-by-step ascent
   must still pass. A gap, reset or reject in the share counters, an
   interruption or a change of target empties the set. Without continuous

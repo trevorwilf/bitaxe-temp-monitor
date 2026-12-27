@@ -164,7 +164,10 @@ def clock_pair(c, gain, *, step=10, mean=None, tail=None, **updates):
 
 
 class PooledEvidenceTests(unittest.TestCase):
-    """A step of 10 MHz promises 20 GH/s. One comparison scatters by about 23."""
+    """A step of 10 MHz promises 20 GH/s. One comparison scatters by about 23.
+
+    Recorded steps were real at least 70% of the time, so a set starts from there. A
+    mean above half the promise settles it. Turning a step down takes clear evidence."""
 
     def route(self):
         c = narrow_route()
@@ -174,16 +177,25 @@ class PooledEvidenceTests(unittest.TestCase):
     def pool(self, c):
         return c.status()["sustained_search"]["clock_evidence"]
 
+    def test_half_the_promise_is_enough_at_once_but_less_is_repeated(self):
+        for gain, outcome in ((11, "win"), (9, "remeasure"), (-30, "remeasure")):
+            with self.subTest(gain=gain):
+                c = self.route()
+                clock_pair(c, gain)
+                self.assertEqual(c.last_comparison["outcome"], outcome)
+                self.assertEqual(c.sweep.promoting, outcome == "win")
+                self.assertEqual(c.champion, OperatingPoint(1020, 1280))
+
     def test_small_gains_settle_after_five_and_final_ascent_is_still_measured(self):
         c = self.route()
         for n in range(1, 6):
-            d = clock_pair(c, 15)
+            d = clock_pair(c, 8)
             self.assertEqual(c.last_comparison["clock_comparisons"], n)
             self.assertEqual(self.pool(c), n % 5)
             self.assertEqual(c.champion, OperatingPoint(1020, 1280))
             self.assertEqual(d.point, OperatingPoint(1025, 1280))
             self.assertEqual(c.sweep.promoting, n == 5)
-        self.assertAlmostEqual(c.last_comparison["pooled_gain_ghs"], 15)
+        self.assertAlmostEqual(c.last_comparison["pooled_gain_ghs"], 8)
         self.assertEqual(c.last_comparison["outcome"], "win")
         self.assertEqual(counted(c, 1025).point.frequency_mhz, 1030)
         self.assertTrue(counted(c, 1030).details["promoted"])
@@ -201,7 +213,7 @@ class PooledEvidenceTests(unittest.TestCase):
         self.assertEqual(c.champion, OperatingPoint(1020, 1280))
 
     def test_one_unlucky_comparison_no_longer_ends_a_paying_climb(self):
-        for gains in ((-5, 44, 40), (44, -5, 40), (30, -5, 20, 20, 20)):
+        for gains in ((-5, 44), (-10, 5, 40), (-5, 9, 15, 20, 20)):
             with self.subTest(gains=gains):
                 c = self.route()
                 for gain in gains:
@@ -210,7 +222,7 @@ class PooledEvidenceTests(unittest.TestCase):
                 self.assertTrue(c.sweep.promoting)
 
     def test_no_gain_or_a_loss_ends_the_climb(self):
-        for gains in ((-30,), (0, 0, 0, 0), (10, 8, 11, 9, 8), (44, -30, -25)):
+        for gains in ((-40, -20), (-30, -30), (0, 0, 0, 0, 0), (2, 1, 3, 2, 1), (-20, 5, -30)):
             with self.subTest(gains=gains):
                 c = self.route()
                 for gain in gains:
@@ -221,7 +233,7 @@ class PooledEvidenceTests(unittest.TestCase):
                 self.assertEqual(c.champion, OperatingPoint(1020, 1280))
 
     def test_higher_median_cannot_hide_lost_work_or_a_weak_lower_tail(self):
-        for changes, metric in ((dict(mean=0), "median_gain"), (dict(tail=-45), "lower_tail")):
+        for changes, metric in ((dict(mean=-15), "median_gain"), (dict(tail=-45), "lower_tail")):
             with self.subTest(**changes):
                 c = self.route()
                 for _ in range(5):
@@ -234,10 +246,11 @@ class PooledEvidenceTests(unittest.TestCase):
         for counters in (None, ShareCounters(1, 0, 0), ShareCounters(168, 1, 1)):
             with self.subTest(counters=counters):
                 c = self.route()
-                clock_pair(c, 15)
+                clock_pair(c, 5)
                 self.assertEqual(self.pool(c), 1)
                 clock_pair(c, 50, share_counts=counters)
                 self.assertNotIn("clock_score", c.last_comparison)
+                self.assertIn("shares", c.last_comparison["pool_skipped"])
                 self.assertEqual((c.pending_wins, self.pool(c)), (1, 0))
                 self.assertFalse(c.sweep.promoting)
 
@@ -245,7 +258,7 @@ class PooledEvidenceTests(unittest.TestCase):
         for interrupt in ("policy", "blocked", "current"):
             with self.subTest(interrupt):
                 c = self.route()
-                clock_pair(c, 15)
+                clock_pair(c, 5)
                 if interrupt == "policy":
                     c.interrupt_search("policy change")
                 elif interrupt == "blocked":
@@ -259,7 +272,7 @@ class PooledEvidenceTests(unittest.TestCase):
 
     def test_stale_share_discards_the_set_and_requires_a_clean_replacement(self):
         c = self.route()
-        clock_pair(c, 15)
+        clock_pair(c, 5)
         self.assertEqual(self.pool(c), 1)
         d = counted(c, 1025, share_counts=ShareCounters(140, 1, 1), stale_delta=1, rejected_delta=1)
         self.assertFalse(d.changed)
@@ -272,9 +285,9 @@ class PooledEvidenceTests(unittest.TestCase):
 
     def test_evidence_for_another_clock_never_counts(self):
         c = self.route()
-        clock_pair(c, 15)
+        clock_pair(c, 5)
         c.clock_evidence[0] = c.clock_evidence[0]._replace(point=OperatingPoint(1035, 1280), gain=500)
-        clock_pair(c, 15)
+        clock_pair(c, 5)
         self.assertEqual((c.last_comparison["clock_comparisons"], self.pool(c)), (1, 1))
         self.assertFalse(c.sweep.promoting)
 

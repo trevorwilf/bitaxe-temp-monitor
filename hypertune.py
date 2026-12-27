@@ -643,6 +643,11 @@ CLOCK_SCATTER = 0.011
 CLOCK_EVIDENCE_LIMIT = 5
 # Log odds that settle a set early. The step-by-step final ascent still follows.
 CLOCK_EVIDENCE_SCORE = 1.4
+# Of 59 recorded Gamma 601 clock tests with errors in range, about 70 to 85% fit the
+# promised gain better than none. Start from the lower figure, not from even odds.
+CLOCK_PRIOR_SCORE = 0.85
+# Turning down a real 5 MHz step loses about 10 GH/s. Taking an empty one costs 0.2 W.
+CLOCK_ACCEPT_SCORE = 0.85
 # A slowly warming room pushes a settled Gamma 601 into the load guard, which cuts
 # 25 MHz and then needs clearly lower current to recover. Step down 5 MHz while the
 # baseline is still this far below the power budget and the current warning.
@@ -2412,6 +2417,8 @@ class HypertuneController:
         if not healthy or any(e.point != candidate.point for e in self.clock_evidence):
             self.clock_evidence.clear()
         if not healthy:
+            if self.sustained_search and self._staged_trial(kind, candidate.point):
+                c["pool_skipped"] = self._pool_blockers(before, candidate, after)
             return None
         promised = before.expected_hashrate_ghs * step / before.point.frequency_mhz
         work = candidate.mean_hashrate_ghs - (before.mean_hashrate_ghs + after.mean_hashrate_ghs) / 2
@@ -2420,14 +2427,15 @@ class HypertuneController:
                                                  c["p10_delta_ghs"]))
         n = len(self.clock_evidence)
         scatter = CLOCK_SCATTER * c["reference_hashrate_ghs"]
-        score = promised / scatter ** 2 * sum(e.gain - promised / 2 for e in self.clock_evidence)
+        score = CLOCK_PRIOR_SCORE + promised / scatter ** 2 * sum(
+            e.gain - promised / 2 for e in self.clock_evidence)
         gain = statistics.mean(e.gain for e in self.clock_evidence)
         tail_ok = statistics.mean(e.tail for e in self.clock_evidence) >= -c["noise_requirement_ghs"]
         c.update(clock_comparisons=n, clock_score=round(score, 2), pooled_gain_ghs=gain, inconclusive=False)
         self.consistent_gains = 0
         summary = f"{n} pooled clock comparison{'s' * (n > 1)} averaged {gain:+.1f} of {promised:.1f} GH/s"
         last = n >= CLOCK_EVIDENCE_LIMIT
-        if tail_ok and (score >= CLOCK_EVIDENCE_SCORE or last and score > 0):
+        if tail_ok and (score >= CLOCK_ACCEPT_SCORE or last and score > 0):
             self.clock_evidence.clear()
             c.pop("failed_metric", None)
             return "win", summary
@@ -2495,6 +2503,22 @@ class HypertuneController:
                            f"above {threshold:.1f} GH/s uncertainty. One confirmation earned")
         c.update(inconclusive=True, failed_metric="paired_gain")
         return "reject", f"{n} paired comparisons did not establish a sustained clock gain"
+
+    def _pool_blockers(self, before, candidate, after):
+        """Name what kept a clock comparison out of the pool. For the record only."""
+        c, legs = self.last_comparison, (before, candidate, after)
+        checks = {
+            "shares": candidate.continuous_shares(before.share_counts)
+                      and after.continuous_shares(candidate.share_counts),
+            "caution": not self.chip_caution, "unsafe": not self.last_rejection_unsafe,
+            "baseline": before.point == after.point == self.champion,
+            "windows": all(self._sweep_ready(o) for o in legs),
+            "candidate_drop": (candidate.median_hashrate_ghs >= c["reference_hashrate_ghs"] * 0.98
+                               and candidate.p10_hashrate_ghs >= c["reference_p10_ghs"] * 0.96),
+            "baseline_drift": (after.mean_hashrate_ghs >= before.mean_hashrate_ghs * 0.98
+                               and after.p10_hashrate_ghs >= before.p10_hashrate_ghs * 0.96),
+        }
+        return [name for name, ok in checks.items() if not ok] or ["other"]
 
     def _performance_miss(self, before, candidate, after):
         """Permit a different experiment only after an intact, healthy A-B-A."""
@@ -2623,6 +2647,7 @@ class HypertuneController:
                 "gates": (details.get("preflight") or {}).get("failed_gates", []),
                 "error_pct": candidate.error_pct, "wins_before": self.pending_wins,
                 "return_mhz": after.point.frequency_mhz, "return_mv": after.point.voltage_mv,
+                **{k: details[k] for k in ("clock_score", "pool_skipped") if k in details},
             }))
 
         if self.maintenance:
