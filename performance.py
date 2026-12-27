@@ -38,7 +38,7 @@ EVENTS = {
 # anything but a controller change or a gap in contact happened since.
 PARK_MEMORY = 6 * HOUR
 PARK_NEUTRAL = {"controller_start", "controller_stop", "reattached", "outage", "reconnected",
-                "pool_disconnected", "pool_reconnected"}
+                "pool_disconnected", "pool_reconnected", "cooling_warning"}  # The warning has its own check.
 
 
 def number(value):
@@ -497,8 +497,18 @@ class OperatingHistory:
         except sqlite3.Error as exc:
             self._disable(exc)
 
-    def parked_from(self, now, current, uptime):
+    def unanswered_cooling_warning(self, since, now, limits):
+        """A warmer room raises this warning too. Three full windows at the same load or more, still well
+        below both limits, answer it. Rapid heating also derates the miner, which callers check themselves."""
+        return self.db.execute("""
+            SELECT 1 FROM events e WHERE at >= ? AND kind='cooling_warning' AND
+            (SELECT COUNT(*) FROM windows w WHERE w.context=? AND w.at > e.at AND w.at <= ?
+             AND w.freq >= e.freq AND w.volt >= e.volt AND w.asic < ? AND w.vr < ?) < 3 LIMIT 1
+        """, (since, self.context, now, limits["asic_c"] - 6, limits["vr_c"] - 10)).fetchone() is not None
+
+    def parked_from(self, now, current, uptime, limits):
         """The tested setting left behind when a worker parked for an update."""
+        self.park_waiting = False
         if self.db is None or uptime is None:
             return None
         try:
@@ -517,6 +527,9 @@ class OperatingHistory:
                         or reached[0] <= current.frequency_mhz or reached[1] < current.voltage_mv
                         or any(when >= at and event not in PARK_NEUTRAL for when, event in events)
                         or any(row[1] == "readback" and row[2] >= reached[0] for row in notes[index:])):
+                    continue
+                if self.unanswered_cooling_warning(at, now, limits):
+                    self.park_waiting = True  # A few more windows can still answer it.
                     continue
                 return type(current)(*reached)
         except (sqlite3.Error, ValueError, TypeError, AttributeError) as exc:

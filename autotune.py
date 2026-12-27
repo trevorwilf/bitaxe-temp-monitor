@@ -8849,10 +8849,11 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             if (park_check and hypertune_mode == "active" and can_optimize_now and controller is optimizer
                     and optimizer.sustained_search and not optimizer.maintenance
                     and optimizer.role == TrialRole.CHAMPION):
-                park_check = False
-                left = None if optimizer.eased_from else history.parked_from(
-                    now, tuning_observation.point, _coerce_float(info.get("uptimeSeconds")))
-                if left:
+                left = history.parked_from(
+                    now, tuning_observation.point, _coerce_float(info.get("uptimeSeconds")), limits)
+                park_check = history.park_waiting  # An unanswered warm-room warning may hide a faster one.
+                if left and (not optimizer.eased_from
+                             or left.frequency_mhz > optimizer.eased_from.frequency_mhz):
                     optimizer.eased_from = left
                     log_callback(f"{bitaxe_ip} -> Update finished. Returning toward the tested "
                                  f"{left.frequency_mhz}MHz/{left.voltage_mv}mV in checked steps.", "info")

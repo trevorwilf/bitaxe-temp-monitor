@@ -10,6 +10,7 @@ from tests import test_safety_governor as governor
 
 NOW = 1784232000
 LEFT, PARKED = OperatingPoint(1100, 1325), OperatingPoint(1090, 1315)
+LIMITS = {"asic_c": 65.0, "vr_c": 89.0}
 
 
 class LookupTests(unittest.TestCase):
@@ -33,7 +34,12 @@ class LookupTests(unittest.TestCase):
             self.move(f, v)
 
     def look(self, current=PARKED, later=300, uptime=180000):
-        return self.log.parked_from(self.at + later, current, uptime)
+        return self.log.parked_from(self.at + later, current, uptime, LIMITS)
+
+    def windows(self, *offsets, point=PARKED, asic=52.0, vr=61.0):
+        for offset in offsets:
+            self.log.db.execute("INSERT INTO windows (at,context,freq,volt,asic,vr) VALUES (?,?,?,?,?,?)",
+                                (self.at + offset, self.log.context, point.frequency_mhz, point.voltage_mv, asic, vr))
 
     def test_an_update_and_a_trial_keep_the_setting(self):
         self.park()
@@ -50,13 +56,56 @@ class LookupTests(unittest.TestCase):
         self.assertEqual(self.look(), LEFT)
 
     def test_anything_protective_since_then_ends_it(self):
-        for kind in ("derate", "current_warning", "rollback_pending", "share_counter_reset", "cooling_warning",
+        for kind in ("derate", "current_warning", "rollback_pending", "share_counter_reset",
                      "unexpected_reboot", "limits_updated", "recovery"):
             with self.subTest(kind):
                 self.setUp()
                 self.park()
                 self.log.event(self.at + 60, kind)
+                self.windows(100, 200, 290)
                 self.assertIsNone(self.look())
+                self.assertFalse(self.log.park_waiting)
+
+    def test_a_warm_room_warning_only_waits_for_three_windows(self):
+        """December 27, 02:20: the warning came at the parked setting and hid 1105 MHz / 1325 mV."""
+        self.park()
+        self.log.event(self.at + 60, "cooling_warning", PARKED)
+        self.windows(100, 200)
+        self.assertIsNone(self.look())
+        self.assertTrue(self.log.park_waiting)
+        self.windows(290)
+        self.assertEqual(self.look(), LEFT)
+        self.assertFalse(self.log.park_waiting)
+
+    def test_a_warning_halfway_down_returns_the_proven_part_first(self):
+        self.move(1100, 1325, "champion")
+        self.move(1095, 1325)
+        self.log.event(self.at + 60, "cooling_warning", OperatingPoint(1095, 1325))
+        self.move(1090, 1325)
+        self.assertEqual(self.look(), OperatingPoint(1095, 1325))
+        self.assertTrue(self.log.park_waiting)
+        self.windows(100, 200, 290, point=OperatingPoint(1095, 1325))
+        self.assertEqual(self.look(), LEFT)
+        self.assertFalse(self.log.park_waiting)
+
+    def test_hot_or_lighter_windows_do_not_answer_the_warning(self):
+        for changed in ({"asic": LIMITS["asic_c"] - 6}, {"vr": LIMITS["vr_c"] - 10},
+                        {"point": OperatingPoint(1085, 1315)}, {"point": OperatingPoint(1090, 1310)}):
+            with self.subTest(changed):
+                self.setUp()
+                self.park()
+                self.log.event(self.at + 60, "cooling_warning", PARKED)
+                self.windows(100, 200, 290, **changed)
+                self.assertIsNone(self.look())
+                self.assertTrue(self.log.park_waiting)
+
+    def test_rapid_heating_still_ends_it(self):
+        self.park()
+        self.log.event(self.at + 60, "cooling_warning", PARKED)
+        self.log.event(self.at + 60, "derate", PARKED)
+        self.windows(100, 200, 290)
+        self.assertIsNone(self.look())
+        self.assertFalse(self.log.park_waiting)
 
     def test_reboot_age_and_missing_history_end_it(self):
         self.park()
