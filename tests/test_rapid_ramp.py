@@ -1,4 +1,5 @@
 """Offline ramp tests. Synthetic boards never reach the network."""
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 import unittest
@@ -386,9 +387,12 @@ class ProvenReturnTests(unittest.TestCase):
                     self.assertEqual(self.plan()[1][-1], (1000, 1175))
                 self.history.db.execute(f"UPDATE windows SET {column}=? WHERE freq=1010", (old,))
 
-    def room(self, air, watts=40, age=600, count=3, **changes):
-        """Full windows at another setting. They show how warm the room is now."""
-        self.windows(1000, 1185, count, age=age, asic=air + .87 * watts, watts=watts, **changes)
+    def room(self, air, watts=40, age=600, count=10, point="1000/1185", seconds=60, **changes):
+        """Recorded minutes at another setting. They show how warm the room is now."""
+        row = {"asic_c": (air + .87 * watts) * 60, "asic_c_seconds": 60, "watts": watts * 60, "watts_seconds": 60,
+               f"point_{point}": seconds, **changes}
+        for i in range(count):
+            self.history.db.execute("INSERT INTO minutes VALUES(?,?)", (self.now - age - 60 * i, json.dumps(row)))
 
     def test_old_loads_are_corrected_for_the_room(self):
         # Dec 26: an update parked at 1090/1315 in a warm afternoon, 27.81 A and 41.3 W.
@@ -408,19 +412,32 @@ class ProvenReturnTests(unittest.TestCase):
         self.room(16.5)
         self.assertEqual(self.plan()[1][-1], (1000, 1175))
 
-    def test_the_room_needs_three_recent_windows_in_the_tuning_range(self):
+    def test_the_room_needs_ten_recent_steady_minutes_in_the_tuning_range(self):
         self.windows(1010, 1180, 3, age=11000, watts=41.3, peak=27.81, asic=16.7 + .87 * 41.3)
         self.history.db.execute("DELETE FROM windows WHERE at>?", (self.now - 10900,))
         for f, v in ((950, 1170), (950, 1175), (975, 1175), (1000, 1175), (1000, 1180), (1005, 1175), (1005, 1180)):
             self.windows(f, v, age=12000)
-        for note, seen in (("two windows", dict(count=2)), ("old", dict(age=10801)), ("other setup", dict(context="x"))):
+        for note, seen in (("nine minutes", dict(count=9)), ("old", dict(age=10801)),
+                           ("still climbing", dict(point="975/1175")), ("changing", dict(seconds=40)),
+                           ("sensor gap", dict(watts_seconds=40)), ("no sensor", dict(asic_c_seconds=0, asic_c=0))):
             with self.subTest(note):
                 self.room(14, **seen)
                 self.assertEqual(self.plan()[1][-1], (1000, 1175))
-                self.history.db.execute("DELETE FROM windows WHERE volt=1185")
-        self.windows(975, 1175, 3, age=600, asic=30)
-        self.assertEqual(self.plan()[1][-1], (1000, 1175))
+                self.history.db.execute("DELETE FROM minutes")
         self.room(14)
+        self.assertEqual(self.plan()[1][-1], (1010, 1180))
+
+    def test_the_room_is_known_after_a_long_hold_near_the_current_warning(self):
+        # Dec 26: 1110/1325 held at 29.06 A from 19:13. Windows above 28.91 A are
+        # not saved, so nothing recent showed that the room had cooled.
+        self.windows(1010, 1180, 3, age=11000, watts=41.3, peak=27.81, asic=16.7 + .87 * 41.3)
+        self.history.db.execute("DELETE FROM windows WHERE at>?", (self.now - 10900,))
+        for f, v in ((950, 1170), (950, 1175), (975, 1175), (1000, 1175), (1000, 1180), (1005, 1175), (1005, 1180)):
+            self.windows(f, v, age=12000)
+        self.assertEqual(self.plan()[1][-1], (1000, 1175))
+        # The climb after the outage adds slower, cooler minutes. They don't count.
+        self.room(9, watts=20, age=60, count=4, point="525/1150")
+        self.room(14.7, watts=43.3, age=400, count=60, point="1110/1325")
         self.assertEqual(self.plan()[1][-1], (1010, 1180))
 
     def test_the_correction_is_bounded(self):
