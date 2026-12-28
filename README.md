@@ -1191,7 +1191,9 @@ rejected share or override an electrical limit.
   more than a quarter of their limit over three windows and every check for a voltage
   step passes, the baseline takes back 5 mV without waiting for the next test.
 - The efficiency stage tests 5 mV less only while the present setting would also
-  pass the check for upward writes, because that check decides the way back. If
+  pass the check for upward writes, because that check decides the way back. Recent
+  errors must also average at most an eighth of their limit, because 5 mV less at
+  least doubles them. If
   the load rises during the test and blocks the return, the tuner keeps the lower
   voltage when its errors are within half their limit. Otherwise it gives up
   5 MHz and returns to the tested setting once the load fits again.

@@ -1262,6 +1262,16 @@ class HypertuneController:
         return (peak_a is not None and self._projected_headroom(o, o.point.frequency_mhz, o.point.voltage_mv)
                 and peak_a + self.current_forecast.MIN_RESERVE_A + max(0, trend) < self.output_current_policy.warning_a)
 
+    def _undervolt_can_pass(self, o):
+        """Could 5 mV less stay below the error share at which the baseline takes voltage back?
+
+        It at least doubles the errors. On December 28 a test from 0.40% reached 1.006%. That
+        is past the full limit, so the timing guard stepped in and barred the good baseline too.
+        """
+        errors = [x.error_pct for x in self._profile(self.champion).observations[-SPARE_ERROR_WINDOWS:]]
+        errors.append(o.error_pct)
+        return None not in errors and statistics.fmean(errors) <= REGAIN_ERROR_SHARE / 2 * self.max_error_pct
+
     def _settle_below(self, o):
         """Settle when the load no longer allows the return from a lower voltage.
 
@@ -3976,7 +3986,8 @@ class HypertuneController:
                 self.champion.voltage_mv - self.policy.voltage_step_mv,
             )
             if (lower_voltage < self.champion.voltage_mv
-                    and (not self.sustained_search or self._return_fits(reference))):
+                    and (not self.sustained_search
+                         or self._return_fits(reference) and self._undervolt_can_pass(reference))):
                 point = OperatingPoint(self.champion.frequency_mhz, lower_voltage)
                 skipped = self._repeated_miss(reference, (point,))
                 if not skipped:

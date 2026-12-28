@@ -188,9 +188,21 @@ class BlockedReturnTests(unittest.TestCase):
                 c = settled(TunePhase.EFFICIENCY)
                 c.efficiency_voltage_exhausted = False
                 c.policy.voltage_probe_max_power_fraction = 1.0
-                d = tick(c, 1020, 1280, error_pct=0.2, **load)
+                d = tick(c, 1020, 1280, error_pct=0.1, **load)
                 self.assertEqual(d.point, UNDERVOLT if starts else None)
                 self.assertEqual(c.phase, TunePhase.EFFICIENCY if starts else TunePhase.EFFICIENCY_CONFIRM)
+                self.assertEqual(c.champion, TESTED)
+
+    def test_a_lower_voltage_test_that_errors_must_fail_is_not_started(self):
+        for errors, starts in (((0.1, 0.1, 0.1), True), ((0.12, 0.12, 0.12), True), ((0.4, 0.4, 0.1), False),
+                               ((0.13, 0.13, 0.13), False), ((0.1, 0.1, None), False)):
+            with self.subTest(errors=errors):
+                c = settled()
+                for error in errors[:2]:  # As on December 28, load leaves no room for more voltage.
+                    tick(c, 1020, 1280, error_pct=error, output_current_max_a=24.7)
+                c.phase, c.role, c.efficiency_voltage_exhausted = TunePhase.EFFICIENCY, TrialRole.CHAMPION, False
+                d = tick(c, 1020, 1280, error_pct=errors[2], output_current_max_a=24.7)
+                self.assertEqual(d.point, UNDERVOLT if starts else None)
                 self.assertEqual(c.champion, TESTED)
 
     def test_the_write_check_refuses_what_the_tuner_gives_up(self):
