@@ -1506,7 +1506,7 @@ class HypertuneController:
                     or self._sweep_span(after, distance, runtime_max, target) != distance
                     or (candidate.point != destination and not self._sweep_span(candidate, 5, runtime_max, target))):
                 return False
-            if self.sweep and self.sweep.promoting and candidate.point == destination:
+            if self.gamma602_search and self.sweep and self.sweep.promoting and candidate.point == destination:
                 if (candidate.median_hashrate_ghs < before.median_hashrate_ghs * 0.995
                         or candidate.p10_hashrate_ghs < before.p10_hashrate_ghs * 0.98):
                     return False
@@ -1876,7 +1876,11 @@ class HypertuneController:
                 f"at fixed {o.point.voltage_mv} mV",
             )
         if sweep.promoting:
-            if (o.median_hashrate_ghs < anchor.median_hashrate_ghs * 0.995
+            # The comparisons already decided. On the Gamma 601 one window differs from the
+            # next by 1% at an unchanged setting, so a 0.5% limit here discarded one real
+            # win in five. The step limits above still catch a true loss.
+            if self.gamma602_search and (
+                    o.median_hashrate_ghs < anchor.median_hashrate_ghs * 0.995
                     or o.p10_hashrate_ghs < anchor.p10_hashrate_ghs * 0.98):
                 return stop("final ascent did not sustain the baseline")
             self.sweep = None

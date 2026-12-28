@@ -203,14 +203,19 @@ class PooledEvidenceTests(unittest.TestCase):
         self.assertEqual((c.pending_wins, self.pool(c)), (0, 0))
 
     def test_one_clear_gain_goes_straight_to_the_final_ascent(self):
-        c = self.route()
-        clock_pair(c, 50)
-        self.assertTrue(c.sweep.promoting)
-        self.assertEqual(c.champion, OperatingPoint(1020, 1280))
-        # The ascent keeps its own checks. A weak endpoint is not adopted.
-        counted(c, 1025)
-        counted(c, 1030, median_hashrate_ghs=2060, mean_hashrate_ghs=2060)
-        self.assertEqual(c.champion, OperatingPoint(1020, 1280))
+        # One window scatters by 1% against the next. On December 27 a reading 1.6% down
+        # discarded a won step. More than 2% down is still a loss.
+        for down, adopted in ((0.01, True), (0.016, True), (0.025, False)):
+            with self.subTest(down=down):
+                c = self.route()
+                clock_pair(c, 50)
+                self.assertTrue(c.sweep.promoting)
+                self.assertEqual(c.champion, OperatingPoint(1020, 1280))
+                counted(c, 1025)
+                before = c.reference_before
+                counted(c, 1030, median_hashrate_ghs=before.median_hashrate_ghs * (1 - down),
+                        mean_hashrate_ghs=before.mean_hashrate_ghs * (1 - down))
+                self.assertEqual(c.champion.frequency_mhz, 1030 if adopted else 1020)
 
     def test_one_unlucky_comparison_no_longer_ends_a_paying_climb(self):
         for gains in ((-5, 44), (-10, 5, 40), (-5, 9, 15, 20, 20)):

@@ -1072,7 +1072,9 @@ rejected share or override an electrical limit.
   10th percentile may not fall by more than the measured noise. The history
   names what kept a comparison out of the set.
 - A settled set counts as two confirmations, and the final step-by-step ascent
-  must still pass. A gap, reset or reject in the share counters, an
+  must still pass. Each step may fall at most 2% below the baseline on average and
+  4% at the 10th percentile. On the Gamma 601 one window scatters by 1% against the
+  next, so a tighter limit would discard real gains. A gap, reset or reject in the share counters, an
   interruption or a change of target empties the set. Without continuous
   counters, under chip caution or with a comparison that is not fully healthy,
   individual comparisons and the configured number of wins still apply. The
