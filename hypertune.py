@@ -653,14 +653,13 @@ CLOCK_ACCEPT_SCORE = 0.85
 # baseline is still this far below the power budget and the current warning.
 EASE_POWER_W = 0.25
 EASE_CURRENT_A = 0.15
-# On a recorded Gamma 601, 5 mV less frees 0.54 W and 0.30 A but multiplies errors by
-# four. 5 MHz less frees 0.23 W and 0.18 A. When load is the limit, giving up voltage
-# therefore delivers more work until errors reach about this share of their limit.
-SPARE_ERROR_SHARE = 0.08
-# Spending the freed power on a faster clock multiplies errors by about ten. A clock
-# comparison may not see that loss, because the reported hashrate may still count errors.
-# From this share down the trade pays either way.
-TRADE_ERROR_SHARE = 0.03
+# On a recorded Gamma 601, 1% more errors cost 0.9% of the hashrate (1490 windows). 5 mV
+# less frees 0.4 to 0.5 W and 0.2 to 0.3 A. It multiplies errors by four when they are low
+# and by two from about 0.2%. 5 MHz less frees 0.23 W and 0.18 A and costs 0.45%. When load
+# is the limit, giving up voltage delivers more work up to about this share of the error limit.
+SPARE_ERROR_SHARE = 0.16
+# Spending the freed power on a faster clock raises errors twice, so it needs fewer to begin with.
+TRADE_ERROR_SHARE = 0.06
 SPARE_ERROR_WINDOWS = 3
 # A 5 MHz step about doubles the error rate, and a clock test allows half the limit.
 # Above a quarter of the limit, errors rather than load hold up the next clock.

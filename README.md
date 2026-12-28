@@ -1175,13 +1175,13 @@ rejected share or override an electrical limit.
 - In sustained search, a baseline within 0.25 W of the power budget or 0.15 A of
   the current warning takes one small step down early, for example when the room
   warms. Without this, the load guard would cut 25 MHz moments later. While
-  recent errors stay within 8% of their limit it gives up 5 mV, which frees more
+  recent errors stay within 16% of their limit it gives up 5 mV, which frees more
   than twice the power of 5 MHz. Otherwise it gives up 5 MHz, and returns to the
   tested setting, voltage first and one step at a time, after two clean windows
   in which it fits the usual headroom check. The load guard and all hard limits
   are unchanged.
 - The same trade applies when load alone has blocked the next clock for three
-  windows. The baseline gives up 5 mV if errors stay within 3% of their limit,
+  windows. The baseline gives up 5 mV if errors stay within 6% of their limit,
   and an ordinary comparison then decides whether the next clock pays.
   Configured and learned voltage floors still apply.
 - The reverse applies when the room cools. Load falls but errors rise, so a baseline

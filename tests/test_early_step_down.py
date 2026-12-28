@@ -96,7 +96,7 @@ class StepDownTests(unittest.TestCase):
     def test_one_clean_window_does_not_hide_earlier_errors(self):
         c = settled()
         for _ in range(2):
-            tick(c, 1020, 1280, error_pct=0.15)
+            tick(c, 1020, 1280, error_pct=1.6 * SPARE_ERROR_SHARE)
         self.assertEqual(tick(c, 1020, 1280, error_pct=0.01, **LOADED).point, LOWER)
 
     def test_never_below_the_configured_minimum(self):
@@ -165,7 +165,7 @@ class TradeTests(unittest.TestCase):
         self.hold(c)
         for _ in range(8):  # The new voltage has four times the errors and no room above it.
             c.phase, c.role, c.champion = TunePhase.HOLD, TrialRole.CHAMPION, UNDERVOLT
-            tick(c, 1020, 1275, **{**BLOCKED, "error_pct": 0.05})
+            tick(c, 1020, 1275, **{**BLOCKED, "error_pct": TRADE_ERROR_SHARE + 0.02})
         self.assertEqual(sum(a[0] == "voltage_traded" for a in c.audit), 1)
 
 
