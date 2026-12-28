@@ -664,6 +664,10 @@ SPARE_ERROR_WINDOWS = 3
 # A 5 MHz step about doubles the error rate, and a clock test allows half the limit.
 # Above a quarter of the limit, errors rather than load hold up the next clock.
 REGAIN_ERROR_SHARE = 0.25
+# 5 MHz more multiplied the errors by 1.7 to 2.1 in the recorded tests, and a clock test
+# allows half the limit. From this share up the next step can only fail. It may also pass
+# the full limit, and then the timing guard bars the good baseline for an hour.
+CLOCK_ERROR_SHARE = 0.35
 
 
 class ClockPair(NamedTuple):
@@ -1261,6 +1265,11 @@ class HypertuneController:
         peak_a, trend = o.output_current_max_a, o.output_current_slope_a_per_min or 0
         return (peak_a is not None and self._projected_headroom(o, o.point.frequency_mhz, o.point.voltage_mv)
                 and peak_a + self.current_forecast.MIN_RESERVE_A + max(0, trend) < self.output_current_policy.warning_a)
+
+    @property
+    def _clock_error_limit(self):
+        """Errors above this leave no chance for 5 MHz more at the same voltage."""
+        return self.max_error_pct * (CLOCK_ERROR_SHARE if self.sustained_search else 0.5)
 
     def _undervolt_can_pass(self, o):
         """Could 5 mV less stay below the error share at which the baseline takes voltage back?
@@ -1867,7 +1876,8 @@ class HypertuneController:
             return stop("delivered hashrate deteriorated")
         self._note_trial_result(anchor, o.point, missed=False)
         if o.point != sweep.target:
-            if not self._sweep_span(o, 5, runtime_max, target):
+            hopeless = not sweep.promoting and o.error_pct > self._clock_error_limit
+            if hopeless or not self._sweep_span(o, 5, runtime_max, target):
                 if self.gamma602_search or sweep.promoting or not self._load_can_stay(o):
                     return stop("insufficient headroom for the next step")
                 # This step ran cleanly and fits. Judge it instead of starting over.
@@ -1964,7 +1974,7 @@ class HypertuneController:
             self._reset_hold_wait()
             return self._hold("Holding the best profile until steady mining and headroom are verified")
         span = self._sweep_span(o, self._aligned_coarse_step(), runtime_max, target)
-        timing_warning = o.error_pct > self.max_error_pct * 0.5
+        timing_warning = o.error_pct > self._clock_error_limit
         if timing_warning and (o.point.voltage_mv >= self._voltage_climb_ceiling()
                                or not self._voltage_step_safe(o)[0]):
             self._reset_hold_wait()
@@ -3420,7 +3430,7 @@ class HypertuneController:
                         and self._voltage_step_safe(reference)[0]):
                     wider = plan
                     required_floor = plan.voltage_mv
-            if required_floor or reference.error_pct > self.max_error_pct * 0.5:
+            if required_floor or reference.error_pct > self._clock_error_limit:
                 if not required_floor and not self._sweep_span(reference, 5, runtime_max, target_hashrate_cap):
                     if self.gamma602_search:
                         return self._defer_602(reference, "No headroom for a clock increase")

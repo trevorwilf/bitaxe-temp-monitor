@@ -261,6 +261,29 @@ class SustainedSearchTests(unittest.TestCase):
         self.assertEqual(c.last_comparison["candidate_hashrate_ghs"], 2.04 * 1015)
         self.assertEqual(c.champion, OperatingPoint(1000, 1200))
 
+    def test_a_climb_judges_the_last_step_that_errors_allow(self):
+        """December 28, 03:22: 1115 MHz ran at 0.41%, 1120 failed at 0.86%, and 1115 was forgotten."""
+        for error, stops in ((0.34, False), (0.36, True), (0.49, True)):
+            with self.subTest(error):
+                c = tuner()
+                tick(c, 1000)
+                decision = tick(c, 1005, error_pct=error)
+                self.assertEqual(decision.point, OperatingPoint(1000 if stops else 1010, 1200))
+                if stops:
+                    self.assertEqual((c.role, c.challenger), (TrialRole.RETURN, OperatingPoint(1005, 1200)))
+                    self.assertEqual(c.audit[-1][0], "sweep_shortened")
+                    tick(c, 1000)
+                    self.assertEqual(c.last_comparison["candidate_hashrate_ghs"], 2.04 * 1005)
+
+    def test_a_baseline_with_such_errors_tries_voltage_instead_of_the_clock(self):
+        for error, point in ((0.34, OperatingPoint(1005, 1200)), (0.36, OperatingPoint(1000, 1205))):
+            with self.subTest(error):
+                self.assertEqual(tick(tuner(), 1000, error_pct=error).point, point)
+
+    def test_the_other_tuners_keep_half_the_limit(self):
+        self.assertEqual(tuner(sustained_search_enabled=False)._clock_error_limit, 0.5)
+        self.assertEqual(tuner()._clock_error_limit, 0.35)
+
     def test_a_step_that_could_not_keep_its_load_still_starts_over(self):
         for load in (dict(output_current_max_a=24.9), dict(peak_power_w=39.8), dict(power_slope_w_per_min=5)):
             with self.subTest(load):

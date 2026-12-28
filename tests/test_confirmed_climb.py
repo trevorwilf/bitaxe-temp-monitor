@@ -217,6 +217,14 @@ class PooledEvidenceTests(unittest.TestCase):
                         mean_hashrate_ghs=before.mean_hashrate_ghs * (1 - down))
                 self.assertEqual(c.champion.frequency_mhz, 1030 if adopted else 1020)
 
+    def test_a_won_climb_still_finishes_when_errors_near_their_limit(self):
+        # The rule for hopeless steps stops a comparison, not an ascent that already won.
+        c = self.route()
+        clock_pair(c, 50)
+        self.assertTrue(c.sweep.promoting)
+        self.assertEqual(counted(c, 1025, error_pct=0.45).point, OperatingPoint(1030, 1280))
+        self.assertTrue(counted(c, 1030, error_pct=0.45).details["promoted"])
+
     def test_one_unlucky_comparison_no_longer_ends_a_paying_climb(self):
         for gains in ((-5, 44), (-10, 5, 40), (-5, 9, 15, 20, 20)):
             with self.subTest(gains=gains):

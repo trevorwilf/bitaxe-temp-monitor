@@ -1122,14 +1122,16 @@ rejected share or override an electrical limit.
   hashrate, the worker returns to the baseline and compares that step next. If
   the next step no longer fits the power or current budget, the comparison ends
   at the step it has reached. That step must itself fit with its present trend,
-  0.25 W and 0.15 A below the limits. Neither case adopts a clock without the
-  usual comparison and final ascent.
+  0.25 W and 0.15 A below the limits. The same applies at a step whose errors
+  already exceed 35% of their limit. Another 5 MHz raises errors 1.7 to 2.1 times
+  and a test allows half the limit, so it could only fail. No case adopts a clock
+  without the usual comparison and final ascent.
 - If the miner refuses a return or loses the connection during an ascent,
   the worker discards the comparison. It checks the lower clock and measured
   voltage before another increase. A failed command cannot make the
   intermediate clock the new baseline.
 - A reachable learned voltage floor or a rise in errors above half the
-  configured maximum can trigger a separate voltage trial at the lower
+  configured maximum (35% on the 601) can trigger a separate voltage trial at the lower
   clock. Voltage gains remain provisional until a clock gain is confirmed.
   On the 601 one clean comparison is enough for this provisional step. It
   rolls back unless a faster clock then wins its own repeated comparisons.
