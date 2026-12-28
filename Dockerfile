@@ -28,4 +28,6 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 
 # A single worker is intentional: the process also owns one set of background
 # monitoring/tuning threads, while threads handle concurrent UI requests.
-CMD ["gunicorn", "--workers", "1", "--threads", "8", "--bind", "0.0.0.0:5050", "--timeout", "60", "--graceful-timeout", "30", "--access-logfile", "-", "--error-logfile", "-", "headless:create_app()"]
+# Its heartbeat file stays in memory. On disk, a stalled storage pool would freeze the
+# web API, and after --timeout seconds gunicorn would kill a healthy controller.
+CMD ["gunicorn", "--workers", "1", "--worker-tmp-dir", "/dev/shm", "--threads", "8", "--bind", "0.0.0.0:5050", "--timeout", "60", "--graceful-timeout", "30", "--access-logfile", "-", "--error-logfile", "-", "headless:create_app()"]

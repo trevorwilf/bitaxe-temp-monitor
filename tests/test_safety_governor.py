@@ -582,6 +582,49 @@ class WorkerTests(unittest.TestCase):
                 self.assertTrue(any("Polling gap during comparison" in m for m in self.messages))
                 self.assertEqual(sum("Controller paused" in m for m in self.messages), kept)
 
+    def _held_up(self, seconds, step=3, poll=10):
+        """Hold one step of the loop, as a busy disk pool does with every write."""
+        record, polls, held = autotune.OperatingHistory.record, Counter(), []
+
+        def slow(history, *args, **kwargs):
+            polls[len(self.writes)] += 1
+            if len(self.writes) == step and polls[step] == poll:
+                held.append(seconds)
+                self.now += seconds
+            return record(history, *args, **kwargs)
+
+        def run_on():  # The miner works through the pause.
+            self.info["uptimeSeconds"] += sum(held)
+
+        self.info["sharesRejectedReasons"] = []
+        with patch.object(autotune.OperatingHistory, "record", slow):
+            self._run_comparisons(330, on_poll=run_on)
+        self.assertEqual(len(held), 1)
+
+    def test_a_disk_pause_counts_toward_the_wait_for_the_next_reading(self):
+        # On December 28 every write to the storage pool stalled for 8 s. With the full
+        # 5 s wait on top the next reading came after 13 s, and 12 s is a polling gap.
+        self._held_up(8)
+        self.assertEqual(self.writes[:7], [(f, 1250) for f in (1050, 1055, 1060, 1065, 1070, 1075, 1050)])
+        self.assertFalse(any("paused" in m or "Polling gap" in m for m in self.messages))
+
+    def test_a_longer_pause_is_still_noticed(self):
+        self._held_up(14)
+        self.assertTrue(any("Controller paused for 14s" in m for m in self.messages))
+
+    def test_an_unreachable_miner_is_still_asked_at_the_usual_pace(self):
+        waits = []
+
+        def slow_failure():
+            if len(self.writes) == 3 and len(waits) < 5:
+                self.read = lambda: self.__setattr__("now", self.now + 4)
+                waits.append(self.now)
+            else:
+                self.read = lambda: self.info.copy()
+
+        self._run_comparisons(158, on_poll=slow_failure)
+        self.assertEqual({round(b - a, 1) for a, b in zip(waits, waits[1:])}, {9.0})
+
     def test_lost_acknowledgement_and_stuck_rollback_never_authorize_higher_clock(self):
         def write(f, v):
             if len(self.writes) <= 4:

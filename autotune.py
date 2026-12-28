@@ -5944,6 +5944,16 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             kind, point, data = optimizer.audit.popleft()
             history.note(when, kind, point, **data)
 
+    def _rest():
+        """Wait for the next reading. Time lost to a held-up step counts toward the wait.
+
+        A busy disk pool can hold every write for 8 to 15 seconds. The full wait on top of
+        that used to turn such a pause into a polling gap. The reading itself is not counted,
+        so an unreachable miner is still asked at the usual pace.
+        """
+        spent = time.monotonic() - rest_from
+        stop_event.wait(max(0.0, SAMPLE_INTERVAL - spent) if spent > 1 else SAMPLE_INTERVAL)
+
     last_monitor_poll = None
     previous_poll_end = None
     last_reading = None
@@ -5951,6 +5961,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     while not stop_event.is_set():
         try:
             now = time.time()
+            loop_started = rest_from = time.monotonic()
             stalled = None
             _record_search_events(now)
             optimizer.handoff.begin_poll()
@@ -6149,6 +6160,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             info = get_system_info(bitaxe_ip)
             previous_poll_end = time.monotonic()
             poll_seconds = previous_poll_end - poll_started
+            rest_from = loop_started + poll_seconds
             if poll_seconds >= SAMPLE_INTERVAL:
                 history.note(now, "slow_poll", seconds=round(poll_seconds, 3),
                              stage=controller.phase.value, samples=len(observation_samples))
@@ -6251,7 +6263,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         "error",
                         log_callback,
                     )
-                stop_event.wait(SAMPLE_INTERVAL)
+                _rest()
                 continue
 
             observed_mac = _normalize_mac(
@@ -6779,12 +6791,12 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                                       "attempt": emergency.attempts})
                     _publish_controller_state()
                     _reset_observation()
-                    stop_event.wait(SAMPLE_INTERVAL)
+                    _rest()
                     continue
                 if emergency.attempts or (recovery_tracker.hold_reason or "").startswith("Emergency mining pause"):
                     if info["miningPaused"]:
                         _reset_observation()
-                        stop_event.wait(SAMPLE_INTERVAL)
+                        _rest()
                         continue
                     if recovery_tracker.hold:
                         # Do not reboot or count repeated samples as new
@@ -6973,7 +6985,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         "warning",
                     )
                     last_share_stall_log_time = now
-                stop_event.wait(SAMPLE_INTERVAL)
+                _rest()
                 continue
 
             if unexpected_reboot and crash_signal is None and recovery_tracker.policy.enabled:
@@ -7000,7 +7012,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                             )
                             rollback_retry.scheduled(time.monotonic(), ack, setting_verify_timeout)
                             log_callback(detail, "warning" if ack else "error")
-                        stop_event.wait(SAMPLE_INTERVAL)
+                        _rest()
                         continue
                     # The same fault is still being reported at the safe
                     # profile.  That is one incident, not a new crash per poll,
@@ -7047,7 +7059,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                 "budget is exhausted; holding without rebooting.",
                                 "error",
                             )
-                    stop_event.wait(SAMPLE_INTERVAL)
+                    _rest()
                     continue
 
             if crash_signal is not None:
@@ -7070,7 +7082,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         last_pause_log_time = now
                     _reset_observation()
                     window_hashrate_history.clear()
-                    stop_event.wait(SAMPLE_INTERVAL)
+                    _rest()
                     continue
 
                 if unexpected_reboot:
@@ -7294,7 +7306,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 _publish_controller_state()
                 if recovered_info:
                     recovery_tracker.note_api_success(recovered_info)
-                stop_event.wait(SAMPLE_INTERVAL)
+                _rest()
                 continue
 
             # Instantaneous readings. A missing/unparseable ASIC temp is a sensor
@@ -7592,7 +7604,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 _publish_controller_state()
                 undervolt_mode = False
                 undervolt_target_hash = None
-                stop_event.wait(SAMPLE_INTERVAL)
+                _rest()
                 continue
 
             deadline_decision = timing_margin.poll_deadline(
@@ -7683,7 +7695,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                    f"{bitaxe_ip} rollback unverified, optimization paused.",
                                    "error", log_callback)
                 _publish_controller_state()
-                stop_event.wait(SAMPLE_INTERVAL)
+                _rest()
                 continue
 
             # Inconclusive liveness and recovery holds govern optimization only;
@@ -7696,7 +7708,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 )
                 _reset_observation()
                 window_hashrate_history.clear()
-                stop_event.wait(SAMPLE_INTERVAL)
+                _rest()
                 continue
 
             zero_hash_observed = bool(expected_hashrate > 0 and hash_rate_value <= 1.0)
@@ -7727,7 +7739,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     last_zero_hash_log_time = now
                 _reset_observation()
                 window_hashrate_history.clear()
-                stop_event.wait(SAMPLE_INTERVAL)
+                _rest()
                 continue
 
             if recovery_tracker.hold:
@@ -7740,7 +7752,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     )
                     last_hold_log_time = now
                 _reset_observation()
-                stop_event.wait(SAMPLE_INTERVAL)
+                _rest()
                 continue
 
             if current_assessment is not None and not current_assessment.valid:
@@ -7751,7 +7763,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 if now - last_hold_log_time >= 60:
                     log_callback(f"{bitaxe_ip} -> Holding: regulator output current is unavailable/invalid.", "warning")
                     last_hold_log_time = now
-                stop_event.wait(SAMPLE_INTERVAL)
+                _rest()
                 continue
 
             if pool_offline:
@@ -7760,13 +7772,13 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 if now - last_hold_log_time >= 60:
                     log_callback(f"{bitaxe_ip} -> Pool disconnected. Pausing tuning while monitoring safety.", "warning")
                     last_hold_log_time = now
-                stop_event.wait(SAMPLE_INTERVAL)
+                _rest()
                 continue
 
             # ---- Settling period after applying new settings ----
             if pending_setting_verification is not None:
                 _reset_observation()
-                stop_event.wait(SAMPLE_INTERVAL)
+                _rest()
                 continue
             if rapid.interrupted or rapid.failed_step is not None:
                 # A short sample can fail by chance. A failed step stays barred. Once the
@@ -7788,7 +7800,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     continue
             if now < settle_until:
                 # Don't collect samples during settle time; let the miner stabilize
-                stop_event.wait(SAMPLE_INTERVAL)
+                _rest()
                 continue
 
             # A proposal never owns a hardware write. All existing hard guards,
@@ -7834,7 +7846,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     _event("live_limits_updated", {"before": before, "after": values, "point": point.as_dict()})
                     changed = ", ".join(f"{k}={v}" for k, v in values.items() if v != before[k])
                     log_callback(f"{bitaxe_ip} -> {last_adjustment} {changed}", "info")
-                    stop_event.wait(SAMPLE_INTERVAL)
+                    _rest()
                     continue
 
             # Collect a sample for the observation window
@@ -7842,7 +7854,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             observation_samples.append(_window_sample())
 
             if len(observation_samples) < required_samples:
-                stop_event.wait(SAMPLE_INTERVAL)
+                _rest()
                 continue
 
             # Observation window complete -> compute window averages
@@ -8280,7 +8292,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     send_alert(config, "load_recovery_floor", reason, "error", log_callback)
                 _publish_controller_state()
                 _reset_observation()
-                stop_event.wait(SAMPLE_INTERVAL)
+                _rest()
                 continue
             if (hypertune_mode == "active" and startup_soak_complete
                     and active_commission_authorized and now >= recovery_tracker.cooldown_until
@@ -8294,13 +8306,13 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     f"{max(0, math.ceil(load_guard.hold_until - now))}s.", "warning",
                 )
                 _reset_observation()
-                stop_event.wait(SAMPLE_INTERVAL)
+                _rest()
                 continue
             # Timing diagnostics consume invalid windows before the optimizer
             # sees them. Never carry a prior win or pending retest across one.
             if not tuning_observation.valid and _interrupt_comparison("Incomplete trial telemetry"):
                 _reset_observation()
-                stop_event.wait(SAMPLE_INTERVAL)
+                _rest()
                 continue
             hardened_accreditation = (
                 hardened_current.get("accreditation") or {}
@@ -8441,7 +8453,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     )
                     _reset_observation()
                     window_hashrate_history.clear()
-                    stop_event.wait(SAMPLE_INTERVAL)
+                    _rest()
                     continue
                 hardened_registry.fail_restart_test(
                     OperatingPoint(
@@ -8547,7 +8559,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                     policy=recovery_policy,
                                     output_current_policy=current_policy,
                                     )
-                                stop_event.wait(SAMPLE_INTERVAL)
+                                _rest()
                                 continue
 
                             # Best-known profile (highest hashrate, then best efficiency)
@@ -8582,7 +8594,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                     policy=recovery_policy,
                                     output_current_policy=current_policy,
                                     )
-                                stop_event.wait(SAMPLE_INTERVAL)
+                                _rest()
                                 continue
 
                             base_freq = int(best["frequency_mhz"])
@@ -8597,7 +8609,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                 volt1,
                                 f"Flatline recovery attempt 1 (best {base_freq}MHz/{base_volt}mV -> {freq1}MHz/{volt1}mV)",
                             ):
-                                stop_event.wait(SAMPLE_INTERVAL)
+                                _rest()
                                 continue
 
                             if _wait_for_hashrate_recovery(
@@ -8611,7 +8623,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                 output_current_policy=current_policy,
                             )[0]:
                                 log_callback(f"{bitaxe_ip} -> Flatline recovery attempt 1 succeeded. Continuing autotuning.", "warning")
-                                stop_event.wait(SAMPLE_INTERVAL)
+                                _rest()
                                 continue
 
                             # Respect a stop request between reboot attempts
@@ -8626,7 +8638,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                 volt2,
                                 f"Flatline recovery attempt 2 ({freq2}MHz/{volt2}mV)",
                             ):
-                                stop_event.wait(SAMPLE_INTERVAL)
+                                _rest()
                                 continue
 
                             if _wait_for_hashrate_recovery(
@@ -8640,7 +8652,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                 output_current_policy=current_policy,
                             )[0]:
                                 log_callback(f"{bitaxe_ip} -> Flatline recovery attempt 2 succeeded. Continuing autotuning.", "warning")
-                                stop_event.wait(SAMPLE_INTERVAL)
+                                _rest()
                                 continue
 
                             # Respect a stop request between reboot attempts
@@ -8694,7 +8706,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                                     "error",
                                 )
 
-                            stop_event.wait(SAMPLE_INTERVAL)
+                            _rest()
                             continue
 
             # Domain-aware timing-margin diagnosis owns error/domain/yield
@@ -10602,7 +10614,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             _reset_observation()
 
             # Sleep until the next sample
-            stop_event.wait(SAMPLE_INTERVAL)
+            _rest()
 
         except Exception as e:
             log_callback(f"{bitaxe_ip} -> UNCAUGHT ERROR: {str(e)}", "error")
@@ -10615,7 +10627,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     "control_loop_exception",
                     {"exception_type": type(e).__name__, "message": str(e)},
                 )
-            stop_event.wait(SAMPLE_INTERVAL)
+            _rest()
 
     _record_search_events(time.time())
     rapid.stop("Worker stopped", failed=False)
