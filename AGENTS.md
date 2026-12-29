@@ -63,15 +63,15 @@ A newer instruction from the owner replaces any of these.
 - **Limits:** ask before raising any protection limit on the 601.
 - **Restarts:** the 601 may be restarted when it is worth the climb back.
   Do not start it straight at a high setting.
-- **Gamma 602s:** gone. The owner switched both off and boxed them for return
-  on December 26, 2026. Their entries stay disabled and their history stays on
-  the NAS. Do not contact, tune or report them.
-- **Autostart:** on since December 25 for the 601 only. Both 602 entries are
-  disabled so that a restart cannot start their tuners.
+- **Gamma 602s:** boxed for return on December 26, 2026. Keep them off the
+  dashboard and preserve their history on the NAS. Do not contact, tune or
+  report them.
+- **Autostart:** on since December 25 for the 601 only. The 601 is the only
+  miner that should be configured or started.
 - **Alerts:** report problems in the chat. Start every status update by
   saying whether the owner's help is needed.
 - **Network:** contact drops briefly once a day on a schedule. The private
   deployment notes give the details.
-- **Who works here:** only Claude Code edits and deploys at the moment.
-  Codex is still part of the project. Before it resumes, compare GitHub, the
-  working tree and the live image so work is not overwritten.
+- **Who works here:** Codex alone edits and deploys as of December 28, 2026.
+  Claude Code is paused. Compare GitHub, the working tree and the live image
+  before taking over or shipping changes.
