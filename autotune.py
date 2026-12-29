@@ -8046,10 +8046,23 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 ),
                 "weather_valid_ratio": tuning_observation.weather_valid_ratio,
             }
+            boundary_probe = bool(
+                stable and controller is optimizer and optimizer.sustained_search
+                and optimizer.sweep and optimizer.role == TrialRole.CHALLENGER
+                and current_frequency == recovery_tracker.runtime_max_frequency < max_freq
+                and not (cooling_monitor.warning or pending_setting_verification or tier_list
+                         or pool_disconnected(info))
+                and _setting_matches(info, current_frequency, current_voltage, measured=True)
+            )
+            recovery_eligible = bool(preflight.get("eligible") and not load_guard.reason)
+            if optimizer.sweep and optimizer.sweep.probation_remaining:
+                # Recovery consumes this window before observe() can reject it.
+                # The final extra window must pass the same checks as the first.
+                recovery_eligible = boundary_probe and optimizer.probation_window_ready(tuning_observation)
             recovery_tracker.note_qualified_window(
                 int(current_frequency),
                 int(current_voltage),
-                eligible=bool(preflight.get("eligible") and not load_guard.reason),
+                eligible=recovery_eligible,
                 environment=qualified_environment,
                 now=now,
             )
@@ -9469,11 +9482,17 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     # return directly to the known champion. Do that before the
                     # generic error ladder can walk through unqualified intermediate
                     # clocks and discard the trial's useful rejection evidence.
+                    probation_remaining = 0
+                    if boundary_probe and not (error_recovery_mode or pending_restart_verification):
+                        probation_remaining = recovery_tracker.probation_windows_remaining(
+                            int(current_frequency), int(current_voltage), now=now,
+                        )
                     optimizer_decision = optimizer.observe(
                         tuning_observation,
                         can_optimize=True,
                         runtime_max_frequency=effective_max_frequency,
                         target_hashrate_cap=user_target,
+                        probation_remaining=probation_remaining,
                     )
                     decision_note = (
                         f"{bitaxe_ip} -> Hypertune "

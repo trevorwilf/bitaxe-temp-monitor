@@ -625,6 +625,8 @@ class FrequencySweep:
     promoting: bool = False
     waited: bool = False
     last_clean: Optional[TuningObservation] = None
+    probation_remaining: int = 0
+    probation_counts: Optional[ShareCounters] = None
 
 
 class ClockEvidence(NamedTuple):
@@ -1010,6 +1012,7 @@ class HypertuneController:
         can_optimize: bool,
         runtime_max_frequency: Optional[int] = None,
         target_hashrate_cap: Optional[float] = None,
+        probation_remaining: int = 0,
     ) -> TuneDecision:
         blocked = not can_optimize or not self.policy.enabled or observation.window_kind != "qualification"
         if blocked and self.gamma602_search and (
@@ -1063,7 +1066,7 @@ class HypertuneController:
             self.configured_max_frequency,
             int(runtime_max_frequency or self.configured_max_frequency),
         )
-        if not blocked and self.sustained_search:
+        if not blocked and self.sustained_search and not (self.sweep and self.sweep.probation_remaining):
             retry = self._handle_stale_share(observation, runtime_max, target_hashrate_cap)
             if retry is not None:
                 return retry
@@ -1112,7 +1115,7 @@ class HypertuneController:
                     "observed settings did not match the scheduled challenger",
                 )
             if self.sweep:
-                step = self._advance_sweep(observation, runtime_max, target_hashrate_cap)
+                step = self._advance_sweep(observation, runtime_max, target_hashrate_cap, probation_remaining)
                 if step is not None:
                     return step
             blocked = self._settle_below(observation)
@@ -1822,7 +1825,23 @@ class HypertuneController:
             return self._hold(reason)
         return self._enter_max_confirmation(reason)
 
-    def _advance_sweep(self, o, runtime_max, target):
+    def probation_window_ready(self, o):
+        """Check a fixed-clock recovery sample before the tracker credits it."""
+        anchor = self.reference_before
+        return bool(
+            self.sweep and anchor and self.sustained_search
+            and o.point == self.challenger == self.sweep.target
+            and o.point.voltage_mv == self.champion.voltage_mv
+            and not (self.maintenance or self.chip_caution or o.stale_delta)
+            and o.continuous_shares(self.sweep.probation_counts or anchor.share_counts)
+            and self._sweep_ready(o) and self._load_can_stay(o)
+            and o.actual_frequency_mhz >= self.sweep.previous_clock + 0.5
+            and o.error_pct <= self._clock_error_limit
+            and o.mean_hashrate_ghs >= anchor.mean_hashrate_ghs * 0.98
+            and o.p10_hashrate_ghs >= anchor.p10_hashrate_ghs * 0.96
+        )
+
+    def _advance_sweep(self, o, runtime_max, target, probation_remaining=0):
         sweep = self.sweep
         anchor = self.reference_before
 
@@ -1859,7 +1878,7 @@ class HypertuneController:
                 return self._cancel_sweep(reason, timing_evidence=o)
             # A 1 C regulator tick can dominate one window. Permit settling at
             # this same clock once. Never use the failed window for an increase.
-            if not sweep.waited and self._minor_vr_tick(o):
+            if not sweep.probation_remaining and not sweep.waited and self._minor_vr_tick(o):
                 sweep.waited = True
                 return self._hold("Waiting one window for the regulator to settle at this clock")
             failed = self.preflight(o)["failed_gates"]
@@ -1906,6 +1925,30 @@ class HypertuneController:
             self.sweep = None
             return self._promote(o.point, self.challenger_kind, "win", self.active_trial_id,
                                  "Repeated comparison confirmed and final ascent verified", applied=True)
+        # Returning after just one clean window resets recovery's consecutive
+        # evidence. Stay only while the tracker reports real progress at the
+        # adjacent cap. No extra write, comparison win or cap change here.
+        if (probation_remaining > 0 and self.sustained_search and self.challenger_kind == "max_frequency"
+                and o.point.frequency_mhz == runtime_max < self.configured_max_frequency
+                and runtime_max == self.champion.frequency_mhz + self.policy.min_frequency_step_mhz
+                and (not sweep.probation_remaining or probation_remaining < sweep.probation_remaining)
+                and not (self.stale_retry_counts or self.shorter_target or self.pending_wins
+                         or self.clock_pairs or self.clock_evidence)
+                and not (target and target > 0 and o.expected_hashrate_ghs > target)
+                and self.probation_window_ready(o)):
+            sweep.probation_remaining = probation_remaining
+            sweep.probation_counts = o.share_counts
+            windows = "window" if probation_remaining == 1 else "windows"
+            return self._hold(f"Recovery probation at {runtime_max} MHz needs "
+                              f"{probation_remaining} more qualified {windows}")
+        if sweep.probation_remaining:
+            # An extended visit is no longer a drift-controlled comparison.
+            # Get a fresh reference at the tested baseline before searching.
+            self.sweep = self.challenger = self.challenger_kind = None
+            self.reference_before = self.challenger_observation = self.active_trial_id = None
+            self._clear_comparison_evidence()
+            self.role = TrialRole.CHAMPION
+            return self._change(self.champion, "Returning from recovery probation for a fresh baseline")
         self.sweep = None
         return None
 

@@ -1018,6 +1018,29 @@ class RecoveryTracker:
             self._save(now)
         return changed
 
+    def probation_windows_remaining(self, frequency_mhz: int, voltage_mv: int, *, now: float) -> int:
+        """Report unfinished evidence at this exact binding cap, without granting credit."""
+        if (self.policy.policy_mode != "adaptive" or not self.can_optimize(now)
+                or frequency_mhz != self.runtime_max_frequency
+                or frequency_mhz >= self.configured_max_frequency
+                or not self.authorize_candidate(frequency_mhz, voltage_mv, now=now).allowed):
+            return 0
+        remaining = []
+        for profile in self._active_profiles(now):
+            if self._adaptive_profile_cap(profile, now) != frequency_mhz:
+                continue
+            healthy = int(profile.get("healthy_windows") or 0)
+            required = int(profile.get("required_healthy_windows") or 0)
+            if (profile.get("legacy") or profile.get("stage") != "probation"
+                    or now < float(profile.get("containment_until") or 0)
+                    or not 0 < healthy < required
+                    or profile.get("last_qualified_point") != {
+                        "frequency_mhz": frequency_mhz, "voltage_mv": voltage_mv,
+                    }):
+                return 0
+            remaining.append(required - healthy)
+        return max(remaining, default=0)
+
     def status_snapshot(self, now: float | None = None) -> dict:
         now = time.time() if now is None else float(now)
         effective_safe_frequency, effective_safe_voltage = self.effective_safe_point(now)

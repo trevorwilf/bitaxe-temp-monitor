@@ -6,7 +6,8 @@ from dataclasses import replace
 import autotune
 import config
 from capabilities import OutputCurrentPolicy
-from hypertune import OperatingPoint, OptimizerPolicy, TrialRole, TunePhase
+from hypertune import OperatingPoint, OptimizerPolicy, ShareCounters, TrialRole, TunePhase
+from recovery import CrashSignal, RecoveryPolicy, RecoveryTracker
 from safety_governor import LoadGuard, PRESSURE_FRACTION, PROBE_FRACTION, power_fractions, projected_power_w
 from timing_margin import TimingMarginPolicy
 from tests.test_capabilities import gamma_info
@@ -46,6 +47,94 @@ def tuner(**policy):
 def tick(c, f, v=1200, *, cap=1100, target=None, **changes):
     return c.observe(sample(f, v, **changes), can_optimize=True,
                      runtime_max_frequency=cap, target_hashrate_cap=target)
+
+
+class RecoveryProbeTests(unittest.TestCase):
+    def test_adjacent_cap_gets_real_windows_then_a_fresh_comparison(self):
+        for temperature, required in ((25, 3), (10, 6)):
+            with self.subTest(required=required):
+                c = tuner()
+                baseline = c.champion
+                origin = OperatingPoint(1000, 1195)
+                c.voltage_bridge_origin = origin
+                c.frequency_gain_after_bridge = False
+                tracker = RecoveryTracker(
+                    RecoveryPolicy(policy_mode="adaptive", cooldown_seconds=60,
+                                   derate_step_mhz=50, probation_healthy_windows=3),
+                    1100, 525, 1150, now=0,
+                )
+                tracker.record_crash(CrashSignal("power_fault", "trip"), 1055, 1240, {},
+                                     environment={"temperature_c": 25}, now=0)
+                tracker.refresh(180)
+                self.assertEqual(tracker.runtime_max_frequency, 1005)
+                probe = tick(c, 1000, cap=1005, share_counts=ShareCounters(28, 0, 0), stale_delta=0).point
+                self.assertEqual(probe, OperatingPoint(1005, 1200))
+                for n in range(1, required + 1):
+                    now = 180 * (n + 1)
+                    o = sample(1005, share_counts=ShareCounters(28 * (n + 1), 0, 0), stale_delta=0)
+                    tracker.note_qualified_window(1005, 1200, eligible=c.preflight(o)["eligible"],
+                                                  environment={"temperature_c": temperature}, now=now)
+                    remaining = tracker.probation_windows_remaining(1005, 1200, now=now)
+                    self.assertEqual(remaining, required - n)
+                    result = c.observe(o, can_optimize=tracker.can_optimize(now),
+                                       runtime_max_frequency=tracker.runtime_max_frequency,
+                                       probation_remaining=remaining)
+                    self.assertEqual(c.champion, baseline)
+                    self.assertEqual(c.voltage_bridge_origin, origin)
+                    self.assertEqual(c.pending_wins, 0)
+                    self.assertIsNone(c.last_comparison)
+                    if n < required:
+                        self.assertIsNone(result.point)
+                        self.assertEqual(c.role, TrialRole.CHALLENGER)
+                        self.assertEqual(tracker.runtime_max_frequency, 1005)
+                        self.assertEqual(tracker.failed_profiles[0]["healthy_windows"], n)
+                self.assertEqual(tracker.runtime_max_frequency, 1010)
+                self.assertEqual(tracker.crash_count, 1)
+                self.assertEqual(result.point, baseline)
+                self.assertIsNone(c.sweep)
+                self.assertIsNone(c.reference_before)
+                self.assertIsNone(c.challenger_observation)
+                self.assertEqual(tick(c, 1000, cap=1010).point, probe)
+                self.assertEqual(tick(c, 1005, cap=1010).point, baseline)
+                self.assertEqual(c.role, TrialRole.RETURN)
+
+    def test_probation_stops_on_pressure_reject_missing_work_or_stalled_progress(self):
+        for remaining, changes in ((1, dict(peak_power_w=39.95)), (1, dict(error_pct=0.4)),
+                                   (1, dict(rejected_delta=1, stale_delta=1)), (1, dict(accepted_delta=0)),
+                                   (1, dict(output_current_max_a=None)), (1, dict(sample_count=10)),
+                                   (1, dict(share_counts=None)), (1, dict(share_counts=ShareCounters(28, 0, 0))),
+                                   (2, {}), (0, {})):
+            with self.subTest(remaining=remaining, changes=changes):
+                c = tuner()
+                tick(c, 1000, cap=1005, share_counts=ShareCounters(28, 0, 0), stale_delta=0)
+                first = sample(1005, share_counts=ShareCounters(56, 0, 0), stale_delta=0)
+                self.assertFalse(c.observe(first, can_optimize=True, runtime_max_frequency=1005,
+                                           probation_remaining=2).changed)
+                values = dict(share_counts=ShareCounters(84, 0, 0), stale_delta=0)
+                values.update(changes)
+                o = sample(1005, **values)
+                self.assertEqual(c.probation_window_ready(o), not changes)
+                d = c.observe(o, can_optimize=True, runtime_max_frequency=1005,
+                              probation_remaining=remaining)
+                self.assertEqual(d.point, OperatingPoint(1000, 1200))
+                self.assertIsNone(c.sweep)
+                self.assertEqual(c.pending_wins, 0)
+                self.assertIsNone(c.challenger_observation)
+
+    def test_no_extra_windows_for_ordinary_probes_or_other_constraints(self):
+        for cap, remaining, flag in ((1005, 0, None), (1010, 2, None), (1005, 2, "maintenance"),
+                                     (1005, 2, "chip_caution"), (1005, 2, "pending_wins")):
+            with self.subTest(cap=cap, remaining=remaining, flag=flag):
+                c = tuner()
+                tick(c, 1000, cap=1005, share_counts=ShareCounters(28, 0, 0), stale_delta=0)
+                if flag:
+                    setattr(c, flag, True)
+                probe = sample(1005, share_counts=ShareCounters(56, 0, 0), stale_delta=0)
+                d = c.observe(probe, can_optimize=True, runtime_max_frequency=cap,
+                              probation_remaining=remaining)
+                self.assertEqual(d.point, c.champion)
+                self.assertEqual(c.role, TrialRole.RETURN)
+                self.assertIsNotNone(c.challenger_observation)
 
 
 class SustainedSearchTests(unittest.TestCase):

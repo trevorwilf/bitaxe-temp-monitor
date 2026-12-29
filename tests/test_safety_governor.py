@@ -9,6 +9,7 @@ import autotune
 import config
 from capabilities import OutputCurrentPolicy
 from hypertune import OperatingPoint, TunePhase, TrialRole
+from recovery import CrashSignal, RecoveryTracker
 from safety_governor import LoadGuard, RollbackRetry, measured_step
 from tests.test_hypertune import controller, observation
 
@@ -396,6 +397,40 @@ class WorkerTests(unittest.TestCase):
                 on_poll()
 
         self.run_polls(count, write=write, on_poll=poll)
+
+    def test_worker_finishes_probation_only_after_three_clean_windows(self):
+        original = RecoveryTracker.note_qualified_window
+        for reject in (False, True):
+            with self.subTest(reject=reject):
+                if reject:
+                    self.setUp()
+                self.info["sharesRejectedReasons"] = []
+                windows = []
+
+                def observe(tracker, f, v, **kwargs):
+                    # Replay a previous trip after the fixture's normal startup.
+                    if not tracker.failed_profiles:
+                        tracker.record_crash(CrashSignal("power_fault", "trip"), 1105, 1300, {},
+                                             now=self.now - 7200)
+                        tracker.refresh(self.now)
+                    changed = original(tracker, f, v, **kwargs)
+                    if f == 1055:
+                        windows.append((tracker.failed_profiles[0]["healthy_windows"],
+                                        tracker.runtime_max_frequency))
+                    return changed
+
+                def poll():
+                    if reject and len(windows) == 2:
+                        # At the boundary the next window's own reject delta is
+                        # zero. Only the preceding window's totals expose it.
+                        self.info["sharesRejected"] = 1
+                        self.info["sharesRejectedReasons"] = [{"message": "Stale", "count": 1}]
+
+                with patch.object(RecoveryTracker, "note_qualified_window", observe):
+                    self._run_comparisons(200, on_poll=poll, reject_final=False)
+                self.assertEqual(windows[:3], [(1, 1055), (2, 1055), (0, 1055 if reject else 1060)])
+                self.assertEqual(self.writes[:3], [(1050, 1250), (1055, 1250), (1050, 1250)])
+                self.assertFalse(self.restarts or self.pauses)
 
     def test_worker_requalifies_last_clean_clock_after_failed_final_verification(self):
         self._run_comparisons(1510)

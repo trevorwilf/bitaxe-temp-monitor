@@ -944,6 +944,39 @@ class AdaptiveRecoveryPolicyTests(unittest.TestCase):
         self.assertEqual(tracker.failed_profiles[0]["stage"], "probation")
         self.assertEqual(tracker.failed_profiles[0]["healthy_windows"], 0)
 
+    def test_probation_hint_is_read_only_and_specific_to_the_active_boundary(self):
+        tracker = self.tracker()
+        tracker.record_crash(CrashSignal("power_fault", "trip"), 900, 1200, {}, now=self.now)
+        now = self.now + 61
+        tracker.refresh(now)
+        self.assertEqual(tracker.probation_windows_remaining(850, 1200, now=now), 0)
+        tracker.note_qualified_window(850, 1200, eligible=True, now=now)
+        profile = tracker.failed_profiles[0]
+        before = tracker.status_snapshot(now)
+        self.assertEqual(tracker.probation_windows_remaining(850, 1200, now=now), 2)
+        self.assertEqual(tracker.probation_windows_remaining(845, 1200, now=now), 0)
+        self.assertEqual(tracker.probation_windows_remaining(850, 1205, now=now), 0)
+        self.assertEqual(tracker.probation_windows_remaining(850, 1200, now=profile["expires_at"]), 0)
+        self.assertEqual(tracker.status_snapshot(now), before)
+        tracker.note_qualified_window(850, 1200, eligible=False, now=now + 1)
+        self.assertEqual(tracker.probation_windows_remaining(850, 1200, now=now + 1), 0)
+
+    def test_probation_hint_requires_adaptive_authority_and_no_other_block(self):
+        tracker = self.tracker()
+        tracker.record_crash(CrashSignal("power_fault", "trip"), 900, 1200, {}, now=self.now)
+        now = self.now + 61
+        tracker.refresh(now)
+        tracker.note_qualified_window(850, 1200, eligible=True, now=now)
+        for mode in ("legacy", "shadow"):
+            with self.subTest(mode=mode), mock.patch.object(tracker, "policy", RecoveryPolicy(policy_mode=mode)):
+                self.assertEqual(tracker.probation_windows_remaining(850, 1200, now=now), 0)
+        with mock.patch.object(tracker, "hold", True):
+            self.assertEqual(tracker.probation_windows_remaining(850, 1200, now=now), 0)
+        with mock.patch.object(tracker, "cooldown_until", now + 1):
+            self.assertEqual(tracker.probation_windows_remaining(850, 1200, now=now), 0)
+        tracker.failed_profiles.append(dict(tracker.failed_profiles[0], legacy=True))
+        self.assertEqual(tracker.probation_windows_remaining(850, 1200, now=now), 0)
+
     def test_regulator_constraint_quarantines_failed_voltage_pairing(self):
         tracker = self.tracker()
         tracker.record_crash(
