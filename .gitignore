@@ -11,6 +11,7 @@ env/
 .vscode/
 .idea/
 .claude/settings.local.json
+.claude/scheduled_tasks.lock
 
 # ephemeral files
 *.log
@@ -24,3 +25,7 @@ config.json
 
 .portainer-token
 data/
+
+# Workstation-specific deployment notes and private rollback records.
+/.codex/TRUENAS_DEPLOYMENT.md
+/.codex/deployment-history/
