@@ -580,7 +580,8 @@ class ReturnWorkerTests(unittest.TestCase):
     chain = [(800, 1175), (825, 1175), (850, 1175), (875, 1175), (900, 1175), (925, 1175), (950, 1175), (975, 1175),
              (1000, 1175), (1005, 1175), (1010, 1175)]
 
-    def run_worker(self, polls, on_poll=None, tier="bronze", seed=True, failed=None, live=None):
+    def run_worker(self, polls, on_poll=None, tier="bronze", seed=True, failed=None, live=None,
+                   recovery=(800, 1175), expected_restarts=0):
         from unittest.mock import patch
         import autotune
         from tests import test_safety_governor
@@ -589,7 +590,7 @@ class ReturnWorkerTests(unittest.TestCase):
         self.addCleanup(worker.doCleanups)
         worker.miner.update(min_freq=1000, max_freq=1200, start_freq=1010, min_volt=1175, max_volt=1300, start_volt=1175,
                             max_temp=68, max_watts=44, hard_max_watts=44.5, max_vr_temp=90, gamma601_live_budget_w=44,
-                            recovery_freq=800, recovery_volt=1175)
+                            recovery_freq=recovery[0], recovery_volt=recovery[1])
         worker.miner["policy_overrides"].update(hypertune_sustained_search_enabled=True, regulator_current_warning_a=29.5,
                                                regulator_current_hard_limit_a=29.8)
         worker.cfg.update(recovery_startup_soak_seconds=120, recovery_safe_start_enabled=True, autotune_settle_time=30,
@@ -636,8 +637,77 @@ class ReturnWorkerTests(unittest.TestCase):
         with (patch.object(autotune, "OperatingHistory", Seeded), patch.object(RapidRamp, "arm_proven", spy),
               patch.object(autotune.HardenedProfileRegistry, "status", tiers)):
             worker.run_polls(polls, on_poll=tick)
-        self.assertFalse(worker.restarts or worker.pauses, worker.messages[-6:])
+        self.assertEqual(len(worker.restarts), expected_restarts, worker.messages[-6:])
+        self.assertFalse(worker.pauses, worker.messages[-6:])
         return worker, ramps
+
+    def power_cycle(self, reason="Reset due to power-on event", polls=560, seed=True, expected_restarts=0,
+                    boot_changes=None):
+        import autotune
+        self.chain = ([(525, v) for v in range(1150, 1175, 5)]
+                      + [(f, 1175) for f in range(525, 800, 25)] + self.chain)
+        trace = {}
+
+        def cycle(w):
+            key, controller = next(iter(autotune._active_hypertune_controllers.items()))
+            if not trace:
+                if not autotune._active_device_metadata[key]["telemetry"].get("power_off_supported"):
+                    return
+                autotune.request_maintenance(key, True, prepare_power_off=True)
+                trace["requested"] = w.now
+            if "cut" not in trace:
+                trace["state"] = controller.power_off.status()
+                if trace["state"]["ready"]:
+                    self.assertEqual(w.writes, [(525, 1150)])
+                    trace["cut"] = w.now
+                    w.read = lambda: "offline"
+            elif w.now >= trace["cut"] + 60:
+                w.read = lambda: w.info.copy()
+                trace.setdefault("boot", w.now)
+                w.info.update(uptimeSeconds=w.now - trace["boot"] + 3, resetReason=reason)
+                if boot_changes:
+                    w.info.update(boot_changes)
+                if len(w.writes) > 1:
+                    trace.setdefault("rise", w.now)
+                if (1010, 1175) in w.writes:
+                    trace.setdefault("returned", w.now)
+
+        worker, ramps = self.run_worker(polls, on_poll=cycle, live=(1010, 1175), recovery=(525, 1150),
+                                        seed=seed, expected_restarts=expected_restarts)
+        self.assertIn("boot", trace, (trace, worker.messages[-5:]))
+        self.assertGreaterEqual(trace["cut"] - trace["requested"], 60)
+        return worker, ramps, trace
+
+    def test_planned_physical_boot_requalifies_before_using_proven_steps(self):
+        w, ramps, trace = self.power_cycle()
+        self.assertTrue(any("Planned power-on" in m for m in w.messages), w.messages[-5:])
+        self.assertGreaterEqual(trace["rise"] - trace["boot"], 120)
+        self.assertTrue(any(r.phase == "completed" for r in ramps), ([r.status for r in ramps], w.messages[-4:]))
+        self.assertEqual(w.writes[:len(self.chain)], self.chain)
+        self.assertLess(trace["returned"] - trace["boot"], 2400)
+
+    def test_planned_boot_without_route_uses_ordinary_climb(self):
+        w, ramps, trace = self.power_cycle(polls=320, seed=False)
+        self.assertGreaterEqual(trace["rise"] - trace["boot"], 120)
+        self.assertNotIn("returned", trace)
+        self.assertFalse(any(r.active or r.path for r in ramps))
+        self.assertEqual(w.writes, self.chain[:len(w.writes)])
+
+    def test_other_reset_during_planned_outage_still_triggers_recovery(self):
+        w, _, _ = self.power_cycle(reason="Software reset via esp_restart", polls=90, expected_restarts=1)
+        self.assertTrue(any("unexpected_reset" in m for m in w.messages))
+        self.assertFalse(any("Planned power-on" in m for m in w.messages))
+        self.assertEqual(set(w.writes), {(525, 1150)})
+
+    def test_power_boot_needs_new_accepted_work_before_first_rise(self):
+        w, _, trace = self.power_cycle(polls=120, boot_changes=dict(sharesAccepted=1))
+        self.assertNotIn("rise", trace)
+        self.assertEqual(w.writes, [(525, 1150)])
+
+    def test_high_readback_is_not_a_planned_low_boot(self):
+        w, _, _ = self.power_cycle(polls=70, expected_restarts=1, boot_changes=dict(actualFrequency=1000))
+        self.assertTrue(any("unexpected_reset" in m for m in w.messages))
+        self.assertFalse(any("Planned power-on" in m for m in w.messages))
 
     def test_controller_restart_returns_through_the_proven_chain_in_minutes(self):
         worker, ramps = self.run_worker(130)

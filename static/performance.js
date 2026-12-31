@@ -162,18 +162,21 @@
         if (state.mode === 'active' && typeof state.maintenance_requested === 'boolean') {
             const enabled = state.maintenance_requested, id = state.device_id;
             const h = state.handoff || {};
-            function maintenanceButton(label, prepare) {
+            const off = state.power_off;
+            function maintenanceButton(label, prepare, powerOff = false) {
                 const button = add(control, 'button', label);
                 button.type = 'button';
                 button.disabled = pending.has(id);
                 button.onclick = async () => {
                     if (pending.has(id) || selector.value !== id) return;
+                    if (powerOff && !window.confirm('Lower this miner to its recovery setting for physical maintenance? Wait for the ready message before disconnecting power.')) return;
                     pending.add(id);
                     button.disabled = true;
                     try {
                         const response = await fetch('/api/autotune/maintenance/' + encodeURIComponent(id), {
                             method: 'PATCH', headers: {'Content-Type': 'application/json'},
-                            body: JSON.stringify({enabled: prepare || !enabled, prepare_update: prepare}),
+                            body: JSON.stringify({enabled: prepare || powerOff || !enabled, prepare_update: prepare,
+                                prepare_power_off: powerOff}),
                             signal: AbortSignal.timeout(8000)
                         });
                         if (!response.ok) throw new Error();
@@ -183,11 +186,21 @@
                 };
             }
             maintenanceButton(enabled ? 'Resume comparisons' : 'Hold for maintenance', false);
-            if (m.checkpoint_supported && h.worker && !h.requested) {
+            if (m.power_off_supported && !h.requested && !off) {
+                maintenanceButton('Prepare for power-off', false, true);
+            }
+            if (!off && m.checkpoint_supported && h.worker && !h.requested) {
                 maintenanceButton('Prepare for update', true);
                 add(control, 'p', 'Preparation may lower the clock or voltage in small steps to reach a proven setting. A hold alone stays at the baseline.');
             }
-            if (h.requested) {
+            if (off) {
+                const left = off.valid_until * 1000 - Date.now();
+                const ready = off.ready && left > 0;
+                const label = add(control, 'p', ready ? 'Ready to disconnect power now. Reconnect within 30 minutes.' :
+                    off.ready ? 'Waiting for fresh readings' : off.reason);
+                if (ready) setTimeout(() => { label.textContent = 'Waiting for fresh readings'; }, left);
+                if (off.point) row(control, 'Recovery setting', point(off.point));
+            } else if (h.requested) {
                 const left = h.valid_until * 1000 - Date.now();
                 const ready = h.ready && left > 0 && p.checkpoint_ready;
                 const label = add(control, 'p', ready ? 'Ready for a controller update. Recheck immediately before deployment.' :
@@ -454,6 +467,13 @@
         curve.replaceChildren();
         if (p.verified_best) add(bands, 'strong', rate(p.verified_best.ghs) + ' at ' + point(p.verified_best));
         for (const a of p.temperature_bands || []) row(bands, a.band_c + '–' + (a.band_c+5) + '°C', point(a) + ' · ' + rate(a.ghs));
+        if (search?.enabled && p.intake_matches?.length) {
+            add(bands, 'strong', 'Similar estimated intake · past 7 days');
+            for (const a of p.intake_matches.slice(0, 5)) {
+                row(bands, point(a), rate(a.ghs) + ' · ' + a.windows + ' windows');
+            }
+            add(bands, 'p', 'Ranked by typical and lower-end hashrate. Only confirmed settings within current limits can guide a trial.');
+        }
         for (const a of p.curve || []) row(curve, point(a), number(a.peak_a, 2, ' A peak') + ' · ' + rate(a.ghs));
         for (const box of [bands, curve]) {
             if (!box.childNodes.length) add(box, 'p', 'No qualifying history in this context.');

@@ -38,7 +38,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Dict, Iterable, List, NamedTuple, Optional, Tuple
 
-from capabilities import OutputCurrentPolicy, clock_matches
+from capabilities import CHIP_C_PER_W, OutputCurrentPolicy, clock_matches
 from handoff import UpdateHandoff
 from safety_governor import (
     PRESSURE_FRACTION, PROBE_FRACTION, high_fan_duty, power_fractions, verified_manual_full_fan,
@@ -634,6 +634,8 @@ class ClockEvidence(NamedTuple):
     point: OperatingPoint
     gain: float
     tail: float
+    reference_air_c: float
+    mean_gain: float
 
 
 # A 5 MHz Gamma gain is about 10 GH/s. Five adjacent comparisons
@@ -729,6 +731,7 @@ class HypertuneController:
         self.learned_voltage_floors = ()
         self.verified_voltage_floors = ()
         self.confirmed_points = ()
+        self.intake_points = ()
         self.min_frequency = int(min_frequency)
         self.configured_max_frequency = int(max_frequency)
         self.min_voltage = int(min_voltage)
@@ -780,6 +783,7 @@ class HypertuneController:
         self.audit = deque(maxlen=64)
         self.maintenance = False
         self.handoff = UpdateHandoff()
+        self.power_off = None
         self._reset_hold_wait()
         self.recheck_misses = 0
         self.shorter_target = None
@@ -953,6 +957,7 @@ class HypertuneController:
         self.shorter_target = None
         self.performance_retry = None
         self.confirmed_points = ()
+        self.intake_points = ()
         self.search_step_mhz = self._aligned_coarse_step()
         self.search_direction = 1
         self.up_exhausted = False
@@ -1627,11 +1632,20 @@ class HypertuneController:
 
     def _preferred_span(self, point, span):
         """Prefer a recently confirmed endpoint inside the independently allowed span."""
-        if not self.sustained_search or self.chip_caution or span < 15:
+        if not self.sustained_search or self.chip_caution or span < 10:
             return span
-        return max((f - point.frequency_mhz for f, v in self.confirmed_points
-                    if v == point.voltage_mv and 15 <= f - point.frequency_mhz <= span
-                    and (f - point.frequency_mhz) % 5 == 0), default=span)
+        # Preserve a wide comparison when available. On a narrow route,
+        # change the destination only if both alternatives have evidence.
+        minimum = 15 if span >= 15 else 5
+        allowed = {(f, v) for f, v in self.confirmed_points
+                   if v == point.voltage_mv and minimum <= f - point.frequency_mhz <= span
+                   and (f - point.frequency_mhz) % 5 == 0}
+        ranked = [pair for pair in self.intake_points if pair in allowed]
+        if span < 15 and len(ranked) < 2:
+            return span
+        if ranked:
+            return ranked[0][0] - point.frequency_mhz
+        return max((f - point.frequency_mhz for f, _ in allowed), default=span)
 
     def _wider_comparison(self, o, runtime_max, target):
         """Can one proven voltage step open a more informative clock comparison?"""
@@ -1655,7 +1669,15 @@ class HypertuneController:
                 if not f + 15 <= self.voltage_target_mhz <= f + wider:
                     return None
                 return OperatingPoint(self.voltage_target_mhz, floor)
-            return OperatingPoint(f + self._preferred_span(OperatingPoint(f, floor), wider), floor)
+            destination = (f + self._preferred_span(OperatingPoint(f, floor), wider), floor)
+            # Skip an optional voltage experiment when a verified clock at
+            # the current voltage already did better under similar cooling.
+            direct = (f + self._preferred_span(o.point, span), v)
+            if (direct in self.confirmed_points and destination in self.confirmed_points
+                    and direct in self.intake_points and destination in self.intake_points
+                    and self.intake_points.index(direct) < self.intake_points.index(destination)):
+                return None
+            return OperatingPoint(*destination)
         return None
 
     def _cancel_sweep(self, reason, *, timing_evidence=None, retest=None):
@@ -2152,6 +2174,7 @@ class HypertuneController:
             "pending_wins": self.pending_wins,
             "maintenance_requested": self.maintenance,
             "handoff": self.handoff.status(),
+            "power_off": plan.status() if (plan := self.power_off) else None,
             "waiting_for_fresh_reference": self._waiting_reference,
             "paired_deltas_ghs": list(self.paired_deltas),
             "headroom_probe_pending": self.headroom_probe_pending,
@@ -2571,11 +2594,24 @@ class HypertuneController:
             if self.sustained_search and self._staged_trial(kind, candidate.point):
                 c["pool_skipped"] = self._pool_blockers(before, candidate, after)
             return None
+        # A draft can look like an entire 5 MHz gain. Compare against
+        # interpolated intake, so a slow linear change cancels out. Never
+        # award work by applying an assumed GH/s per degree correction.
+        start, trial, end = (o.asic_temp_c - CHIP_C_PER_W * o.power_w
+                             for o in (before, candidate, after))
+        reference = (start + end) / 2
+        c["intake_offset_c"] = round(trial - reference, 2)
+        if (abs(trial - reference) > 1 or abs(end - start) > 2
+                or any(abs(e.reference_air_c - reference) > 1 for e in self.clock_evidence)):
+            self.clock_evidence.clear()
+            self.pending_wins = self.consistent_gains = 0
+            c.update(failed_metric="intake_drift", inconclusive=True)
+            return "reject", "Cooling changed too much to compare these clock readings"
         promised = before.expected_hashrate_ghs * step / before.point.frequency_mhz
         work = candidate.mean_hashrate_ghs - (before.mean_hashrate_ghs + after.mean_hashrate_ghs) / 2
         # Mean work carries more weight than the median of the same window.
         self.clock_evidence.append(ClockEvidence(candidate.point, (c["delta_ghs"] + 2 * work) / 3,
-                                                 c["p10_delta_ghs"]))
+                                                 c["p10_delta_ghs"], reference, work))
         n = len(self.clock_evidence)
         scatter = CLOCK_SCATTER * c["reference_hashrate_ghs"]
         score = CLOCK_PRIOR_SCORE + promised / scatter ** 2 * sum(
@@ -2585,8 +2621,16 @@ class HypertuneController:
         c.update(clock_comparisons=n, clock_score=round(score, 2), pooled_gain_ghs=gain, inconclusive=False)
         self.consistent_gains = 0
         summary = f"{n} pooled clock comparison{'s' * (n > 1)} averaged {gain:+.1f} of {promised:.1f} GH/s"
+        # For a single 5 MHz step the gain is smaller than the scatter.
+        # After three comparable trials, avoid another round trip when
+        # both typical and accumulated work agree on a positive gain.
+        repeated = (step == 5 and n >= 3 and gain >= promised / 4
+                    and statistics.median(e.gain for e in self.clock_evidence) > 0
+                    and sum(e.mean_gain for e in self.clock_evidence) > 0)
         last = n >= CLOCK_EVIDENCE_LIMIT
-        if tail_ok and (score >= CLOCK_ACCEPT_SCORE or last and score > 0):
+        # For small steps the prior alone can still outweigh five flat
+        # observations. Require positive measured work even at the cutoff.
+        if tail_ok and gain > 0 and (score >= CLOCK_ACCEPT_SCORE or (repeated or last) and score > 0):
             self.clock_evidence.clear()
             c.pop("failed_metric", None)
             return "win", summary
@@ -2878,6 +2922,13 @@ class HypertuneController:
                           "Requiring a fresh comparison above the noise threshold")
             decision = self._start_trial(point, kind, after,
                                          f"{detail}. Collecting another complete comparison")
+            decision.details.update(completed_trial_id=completed_trial_id, comparison=self.last_comparison)
+            return decision
+        if outcome == "reject" and self.last_comparison.get("failed_metric") == "intake_drift":
+            # A second draft is no evidence of a timing problem. Do not
+            # spend another comparison or try more voltage on that basis.
+            self._cancel_sweep(detail)
+            decision = self._hold(detail)
             decision.details.update(completed_trial_id=completed_trial_id, comparison=self.last_comparison)
             return decision
         # One independent low-anchor comparison before a long soak. A weak

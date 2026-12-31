@@ -14,7 +14,7 @@ from pathlib import Path
 import sqlite3
 import statistics
 
-from capabilities import clock_matches, verified_mining_pause
+from capabilities import CHIP_C_PER_W, clock_matches, verified_mining_pause
 from silicon import SiliconProfile, silicon_report
 from tuning_report import matched_hours, read_notes, summarize
 
@@ -23,7 +23,6 @@ PERIODS = {"1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800}
 RETENTION = PERIODS["7d"]
 HOUR = PERIODS["1h"]
 MAX_POLL_GAP = 12
-CHIP_C_PER_W = 0.87  # Measured on the recorded Gamma 601. Good for differences, not for absolute air.
 HOUR_FIELDS = ("observed", "counter_seconds", "accepted", "rejected", "gh", "pool_gh",
                "tracked", "generation_seconds", "changing", "hashing", "recovering", "offline", "pool_down",
                "asic_c", "asic_c_seconds", "vr_c", "vr_c_seconds")
@@ -411,6 +410,7 @@ class OperatingHistory:
         self.points = []
         self.best = None
         self.bands = []
+        self.intake_matches = []
         self._saved = False
         self._live_proof = None
         self._boundaries = []
@@ -454,6 +454,7 @@ class OperatingHistory:
         self.error = f"History unavailable ({type(exc).__name__})"
         self.checkpoint = None
         self.points = []
+        self.intake_matches = []
         if self.db:
             self.db.close()
             self.db = None
@@ -662,6 +663,7 @@ class OperatingHistory:
         self.context = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
         self.last_qualified = False
         self.points, self.bands, self.best = [], [], None
+        self.intake_matches = []
 
     def invalidate(self):
         if self.silicon:
@@ -749,6 +751,7 @@ class OperatingHistory:
         # winter optimum to warmer board conditions or authorize a direct jump.
         self.points = []
         self.bands = []
+        self.intake_matches = []
         self.best = None
         if number(o.asic_temp_c) is None or number(o.vr_temp_c) is None:
             return
@@ -760,6 +763,26 @@ class OperatingHistory:
         """, (self.context, now - 86400, now, o.asic_temp_c, o.vr_temp_c, weather, weather))
         self.points = [dict(frequency_mhz=f, voltage_mv=v, peak_a=round(a, 3), ghs=round(h, 1),
                             watts=round(p, 2), windows=n, last_at=t) for f, v, a, h, p, n, t in rows]
+        # Compare like cooling conditions across loads. These rankings never
+        # supply a voltage floor, power forecast or restart proof.
+        if number(o.power_w) and o.power_w > 0 and o.asic_temp_c > 0 and o.vr_temp_c > 0:
+            matched = defaultdict(list)
+            air = o.asic_temp_c - CHIP_C_PER_W * o.power_w
+            for f, v, h, tail, watts in self.db.execute("""
+                SELECT freq, volt, ghs, tail, watts FROM windows
+                WHERE context=? AND at BETWEEN ? AND ? AND ABS(vr-?) <= 7
+                AND ABS(asic - watts * ? - ?) <= 1 AND asic>0 AND vr>0
+            """, (self.context, now - RETENTION, now, o.vr_temp_c, CHIP_C_PER_W, air)):
+                if all(number(x) is not None and x > 0 for x in (f, v, h, tail, watts)):
+                    matched[f, v].append((h, tail, watts))
+            for (f, v), samples in matched.items():
+                if len(samples) >= 3:
+                    h, tail, watts = map(statistics.median, zip(*samples))
+                    self.intake_matches.append(dict(frequency_mhz=f, voltage_mv=v, windows=len(samples),
+                                                    ghs=h, p10_ghs=tail, watts=watts))
+            self.intake_matches.sort(key=lambda p: (-(2 * p["ghs"] + p["p10_ghs"]), p["watts"],
+                                                    p["voltage_mv"], p["frequency_mhz"]))
+            self.intake_matches = self.intake_matches[:64]
         # A record needs three consecutive qualified windows, including the
         # preceding two windows of that run. A lucky single window never wins.
         groups = defaultdict(list)
@@ -793,7 +816,7 @@ class OperatingHistory:
 
     def status(self):
         return dict(warning=self.error or (self.silicon and self.silicon.warning),
-                    verified_best=self.best, temperature_bands=self.bands,
+                    verified_best=self.best, temperature_bands=self.bands, intake_matches=self.intake_matches,
                     curve=sorted(self.points, key=lambda p: (p["frequency_mhz"], p["voltage_mv"])),
                     checkpoint_ready=self._saved, consecutive_windows=self.streak)
 

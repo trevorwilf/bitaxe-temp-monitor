@@ -43,6 +43,24 @@ class HistoryTests(unittest.TestCase):
     def report(self, seconds, period="1h"):
         return history_report(self.path, NOW + seconds, period, self.log.live)
 
+    def test_intake_map_matches_load_adjusted_temperature_and_robust_work(self):
+        for i, (f, v, ghs, watts, offset) in enumerate([
+                (1020, 1200, 2090, 32, 0), (1025, 1205, 2080, 34, .7),
+                (1030, 1210, 2100, 33, 2), (1040, 1215, 2130, 33, 0),
+                (1050, 1220, 2150, 33, 0), (1060, 1225, 2170, 33, 0)]):
+            for n in range(2 if f == 1040 else 3):
+                at = NOW - i * 600 - n * 180 - (604801 if f == 1050 else 0)
+                context = "other" if f == 1060 else self.log.context
+                self.log.db.execute("INSERT INTO windows VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                    (at, context, f, v, 15 + watts * .87 + offset, 60, watts,
+                                     22, 23, 2400 if n == 0 and f == 1025 else ghs, ghs-10, None, 0))
+        self.log._refresh_curve(NOW, healthy(asic_temp_c=49.8, power_w=40, vr_temp_c=60), None)
+        self.assertEqual([(p["frequency_mhz"], p["voltage_mv"]) for p in
+                          self.log.status()["intake_matches"]], [(1020, 1200), (1025, 1205)])
+        self.assertFalse(self.log.best)
+        self.log._refresh_curve(NOW, healthy(power_w=None), None)
+        self.assertFalse(self.log.intake_matches)
+
     def test_wall_average_includes_offline_and_known_zero_but_flags_coverage(self):
         self.poll(0)
         self.poll(5, 1)

@@ -1,12 +1,14 @@
 """No network, rollout commands or device I/O are used in these tests."""
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import autotune
-from handoff import UpdateHandoff, validator_id
+from handoff import PowerOffPlan, UpdateHandoff, validator_id
 from hypertune import OperatingPoint
+from tests.test_rapid_ramp import reading
 import prepare_update as gate
 
 
@@ -41,6 +43,54 @@ class CheckpointPowerTests(unittest.TestCase):
         self.assertAlmostEqual(self.ceiling(), 41.8)
         self.policy.cooling_pressure_max_power_fraction = .85
         self.assertAlmostEqual(self.ceiling(), 37.4)
+
+
+class PowerOffTests(unittest.TestCase):
+    def prepare(self, count=7):
+        plan = PowerOffPlan(100)
+        plan.parked = OperatingPoint(525, 1150)
+        for i in range(count):
+            plan.begin_poll(100 + 5*i)
+            plan.verify(replace(reading(100 + 5*i, point=plan.parked), uptime=500 + 5*i, accepted=10+i))
+        return plan
+
+    def test_only_fresh_intent_and_a_brief_new_boot_qualify(self):
+        plan = self.prepare()
+        with patch("handoff.time.time", return_value=131):
+            self.assertTrue(plan.status()["ready"])
+        plan.lost_contact(135)
+        plan.lost_contact(1500)
+        for now, uptime, reason, expected in [
+                (200, 3, "Reset due to power-on event", True),
+                (200, 3, "Brownout", False), (200, 3, None, False),
+                (200, 85, "Reset due to power-on event", False),
+                (1936, 3, "Reset due to power-on event", False)]:
+            self.assertEqual(plan.matches_boot(now, uptime, reason), expected)
+
+    def test_no_intent_from_early_or_expired_or_incomplete_checks(self):
+        for count, now in [(6, 130), (7, 145), (181, 1001)]:
+            plan = self.prepare(count)
+            plan.lost_contact(now)
+            self.assertFalse(plan.matches_boot(now+10, 1, "Reset due to power-on event"))
+        for uptime, accepted, rejected in [(535, 17, 1), (535, 0, 0), (300, 17, 0), (535, None, 0)]:
+            plan = self.prepare()
+            plan.begin_poll(135)
+            plan.verify(replace(reading(135, point=plan.parked), uptime=uptime, accepted=accepted,
+                                rejected=rejected) if accepted is not None else None)
+            plan.lost_contact(140)
+            self.assertIsNone(plan.offline)
+
+    def test_dropped_poll_or_flat_counters_cannot_prepare(self):
+        for skipped in (True, False):
+            plan = self.prepare(1)
+            for i in range(1, 8):
+                now = 100 + i * 5
+                plan.begin_poll(now)
+                if not skipped or i != 4:
+                    plan.verify(replace(reading(now, point=plan.parked), uptime=500 + 5*i,
+                                        accepted=10 + i if skipped else 10))
+            plan.lost_contact(140)
+            self.assertIsNone(plan.offline)
 
 
 class HandoffTests(unittest.TestCase):

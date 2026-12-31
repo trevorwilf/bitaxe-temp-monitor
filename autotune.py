@@ -56,6 +56,7 @@ from recovery import (
     recovery_paths,
     safe_telemetry_snapshot,
 )
+from handoff import PowerOffPlan
 from hypertune import (
     MEASUREMENT_CRITERIA_VERSION, OPTIMIZER_CRITERIA_VERSION,
     CommissioningController,
@@ -164,17 +165,21 @@ def submit_live_limits(device_id, payload):
     """Only the worker that verified this exact MAC may accept a proposal."""
     with _active_hypertune_lock:
         session = _active_limit_sessions.get(device_id)
+        if getattr(_active_hypertune_controllers.get(device_id), "power_off", None):
+            raise LimitConflict("Cancel power-off preparation before changing limits.")
     if session is None:
         raise LimitConflict("No active tuner for this device supports live limits.")
     return session.submit(payload)
 
 
-def request_maintenance(device_id, enabled, *, prepare_update=False):
+def request_maintenance(device_id, enabled, *, prepare_update=False, prepare_power_off=False):
     """Stop opening new comparisons on one active worker. Never restart it."""
     if type(enabled) is not bool:
         raise ValueError("Choose whether to hold for maintenance.")
     if type(prepare_update) is not bool or (prepare_update and not enabled):
         raise ValueError("Choose a maintenance hold before preparing an update.")
+    if type(prepare_power_off) is not bool or (prepare_power_off and (not enabled or prepare_update)):
+        raise ValueError("Choose a separate maintenance hold for power-off.")
     with _active_hypertune_lock:
         controller = _active_hypertune_controllers.get(device_id)
         metadata = _active_device_metadata.get(device_id, {})
@@ -182,6 +187,18 @@ def request_maintenance(device_id, enabled, *, prepare_update=False):
             raise ValueError("Maintenance requires an active optimizer for this device.")
         if prepare_update and not (metadata.get("telemetry") or {}).get("checkpoint_supported"):
             raise ValueError("This worker does not support same-boot handoff.")
+        if prepare_power_off:
+            telemetry = metadata.get("telemetry") or {}
+            session = _active_limit_sessions.get(device_id)
+            if (not telemetry.get("power_off_supported") or not 0 <= time.time() - telemetry["at"] <= MAX_POLL_GAP
+                    or controller.handoff.requested or session and session.status()["pending"]):
+                raise ValueError("Wait for a healthy active worker with no pending update or limits.")
+            if controller.power_off is None:
+                controller.power_off = PowerOffPlan(time.time())
+        elif enabled and controller.power_off:
+            raise ValueError("Cancel power-off preparation before another maintenance request.")
+        elif not enabled:
+            controller.power_off = None
         if controller.handoff.requested != prepare_update:
             controller.handoff.request(prepare_update)
         controller.maintenance = enabled
@@ -5040,6 +5057,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         optimizer.handoff.block("Settings change awaiting readback")
         if source == "maintenance_park" and not (optimizer.maintenance and optimizer.handoff.requested):
             return False, "Update preparation cancelled"
+        if source == "power_off" and not (optimizer.maintenance and optimizer.power_off):
+            return False, "Power-off preparation cancelled"
+        if source != "power_off" and (plan := optimizer.power_off):
+            plan.invalidate("Another setting change cancelled power-off readiness")
         if stop_event.is_set():
             return False, f"{bitaxe_ip} -> Tuner stopping. Settings request cancelled."
         if ((frequency > max_freq and frequency > current_frequency)
@@ -5144,10 +5165,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             expected_context_fingerprint=capability_assessment.context.get("fingerprint"),
             expected_before=(OperatingPoint(int(current_frequency), int(current_voltage))
                              if trial_602 or source in {"hardened_recovery_restore", "maintenance_park",
-                                                       "rapid_ramp", "commissioned_floor"} else None),
+                                                       "rapid_ramp", "commissioned_floor", "power_off"} else None),
             reduction_only=(
                 source in {"timing_episode_deadline", "instantaneous_safety", "crash_recovery",
-                           "maintenance_park", "commissioned_floor"}
+                           "maintenance_park", "commissioned_floor", "power_off"}
                 or (source == "timing_margin" and frequency < current_frequency and core_voltage <= current_voltage)
             ),
             safety_limits={"max_temp": max_temp - asic_reserve,
@@ -5269,6 +5290,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             pending_setting_verification = None
 
         elif elapsed >= setting_verify_timeout:
+            if pending["source"] == "power_off" and (plan := optimizer.power_off):
+                plan.invalidate("Recovery setting readback failed")
             rapid.stop("Readback timeout")
             routes.finish(now, False, "readback timeout")
             clean_climb.cancel("Readback timeout")
@@ -5629,12 +5652,22 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
     return_quiet = 0.0   # Wait for steady contact, so a burst of gaps costs one retry.
     settled_check = 0.0  # When a settled search may next look for a better proven setting.
     park_check = initial_write_source == "verified_checkpoint"  # An update may have left a faster setting.
+    power_boot = False
 
     def _ramp_supported():
         return bool(hypertune_mode == "active" and current_policy and optimizer.sustained_search
                     and active_commission_authorized and capability_control_authorized and not enforce_tiers
                     and supports_extended_limits(startup_system_info) and not optimizer.gamma602_search
                     and config.get("hypertune_recovery_resume_tuning", True))
+
+    def _power_off_supported():
+        f, v = recovery_tracker.effective_safe_point()
+        return bool(_ramp_supported() and recovery_policy.enabled and normalized_mac
+                    and 0 < f <= 525 and 0 < v <= 1150 and not tier_list
+                    and recovery_tracker.runtime_max_frequency >= max_freq and not recovering
+                    and not timing_margin.pending_rollback and not emergency.attempts
+                    and not auto_recommission_pending and not load_guard.strikes
+                    and startup_soak_complete and restart_started_at is None)
 
     def _ramp_bounds():
         safe_f, safe_v = recovery_tracker.effective_safe_point()
@@ -5871,6 +5904,57 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
         _publish_controller_state()
         return True
 
+    def _prepare_power_off(plan):
+        """Return True while parked. Ordinary comparisons must first return to baseline."""
+        nonlocal current_frequency, current_voltage, last_setting_change_time, return_until
+        point = OperatingPoint(int(current_frequency), int(current_voltage))
+        target = OperatingPoint(*recovery_tracker.effective_safe_point())
+        if plan.blocked:
+            return plan.parked == point
+        if (not _power_off_supported() or not optimizer.maintenance or cooling_monitor.warning
+                or clean_climb.test_id or hardened_registry.last_error or not can_optimize_now
+                or live_limits and live_limits.status()["pending"]):
+            plan.invalidate("Worker conditions changed. Resume comparisons and check recovery.")
+            return False
+        if plan.parked is None:
+            denied = _limit_edit_denial(point)
+            if denied or point != optimizer.champion or now < settle_until:
+                plan.clear(denied or "Waiting for a settled baseline")
+                return False
+            if target.frequency_mhz > point.frequency_mhz or target.voltage_mv > point.voltage_mv:
+                plan.invalidate("The recovery setting would raise the clock or voltage")
+                return False
+            rapid.stop("Power-off preparation", failed=False)
+            return_until = 0
+            if point != target:
+                reason = "Reducing to the recovery setting for physical maintenance"
+                ok, detail = _apply_settings_logged(target.voltage_mv, target.frequency_mhz, "power_off", reason)
+                if not ok:
+                    plan.invalidate("Unable to confirm a reduction to the recovery setting")
+                    log_callback(detail, "warning")
+                    return False
+                last_setting_change_time = time.time()
+                current_frequency, current_voltage = target.frequency_mhz, target.voltage_mv
+                optimizer.reset(target, reason)
+                timing_margin.note_external_action(target, reason)
+                hardened_registry.note_interruption(point, reason, fail_pending_tests=True, now=now)
+                history.invalidate()
+                _publish_controller_state()
+            plan.parked = target
+            plan.clear("Waiting for measured recovery settings to settle")
+            return True
+        if point != target or point != plan.parked:
+            plan.invalidate("The recovery setting changed")
+            return False
+        healthy, _ = evaluate_recovery_health(info, current_frequency * expected_ghs_per_mhz,
+                                              current_frequency, current_voltage, recovery_policy, current_policy)
+        if (not healthy or now < settle_until or poll_seconds >= SAMPLE_INTERVAL
+                or _limit_edit_denial(point) or not 0 < power_consumption < max_watts):
+            plan.clear("Waiting for verified healthy mining at the recovery setting")
+            return True
+        plan.verify(Reading.capture(now, info, point))
+        return True
+
     def _check_update_handoff():
         handoff = optimizer.handoff
         if not handoff.requested:
@@ -5965,6 +6049,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             stalled = None
             _record_search_events(now)
             optimizer.handoff.begin_poll()
+            power_plan = optimizer.power_off
+            if power_plan:
+                power_plan.begin_poll(now)
             if last_monitor_poll is not None and not 0 < now - last_monitor_poll <= MAX_POLL_GAP:
                 rapid.stop("Polling gap")
                 clean_climb.cancel("Polling gap")
@@ -6171,6 +6258,8 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                               or now < recovery_tracker.cooldown_until or auto_recommission_pending
                               or error_recovery_mode)
             if not isinstance(info, dict):
+                if power_plan:
+                    power_plan.lost_contact(now)
                 boot_rollback.reset()
                 history.record(now, None, None, recovery=recovering, restarting=restart_started_at is not None)
                 routes.poll(now, None)
@@ -6347,6 +6436,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         "pool_disconnected": pool_disconnected(info), "recovery": recovering,
                         "startup_soak": not startup_soak_complete,
                         "checkpoint_supported": bool(current_policy),
+                        "power_off_supported": _power_off_supported(),
                         "checkpoint_power_limit_w": (
                             _checkpoint_power_limit_w(info, limits, timing_margin.policy)
                             if current_policy else None),
@@ -6437,9 +6527,38 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 )
             reconnect_status = recovery_tracker.note_api_success(info, now)
             intent = _take_planned_restart(bitaxe_ip) if reconnect_status.rebooted else None
+            if power_plan and (reconnect_status.had_outage or reconnect_status.rebooted):
+                # Consume the intent even on a network-only gap. Identity and
+                # firmware were checked above. A crash signal still takes
+                # precedence below, including on a genuine power-on reset.
+                safe = OperatingPoint(*recovery_tracker.effective_safe_point())
+                boot_clock = _coerce_float(info.get("actualFrequency"))
+                boot_core = _coerce_float(info.get("coreVoltageActual"))
+                matches = (intent is None and reconnect_status.had_outage and reconnect_status.rebooted
+                           and power_plan.matches_boot(now, _coerce_float(info.get("uptimeSeconds")),
+                                                        info.get("resetReason"))
+                           and power_plan.parked == safe == OperatingPoint(current_frequency, current_voltage)
+                           and _setting_matches(info, safe.frequency_mhz, safe.voltage_mv)
+                           and boot_clock is not None and 0 <= boot_clock <= safe.frequency_mhz + 5
+                           and boot_core is not None and 0 <= boot_core <= safe.voltage_mv + 30
+                           and _power_off_supported() and not pending_setting_verification
+                           and not _hard_load_reason(info, current_policy, limits)
+                           and not any(_active_telemetry_flag(info.get(k)) for k in (
+                               "power_fault", "powerFault", "hardware_fault", "hardwareFault", "asicFault",
+                               "overheat_mode", "miningPaused")))
+                with _active_hypertune_lock:
+                    if optimizer.power_off is power_plan:
+                        if reconnect_status.rebooted:
+                            optimizer.power_off = None
+                            optimizer.maintenance = False
+                            if matches:
+                                intent = "power_off"
+                        else:
+                            power_plan.invalidate("Contact returned without a reboot. Resume before preparing again.")
             planned_reboot = intent is not None
             unexpected_reboot = reconnect_status.rebooted and not planned_reboot
             if reconnect_status.rebooted:
+                power_boot = False
                 boot_rollback.reset()
                 clean_climb.cancel("A new miner boot replaced the previous recovery")
                 rapid.stop("Miner rebooted")
@@ -6502,7 +6621,22 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     "starting a fresh settle/observation period.",
                     "warning",
                 )
-                if planned_reboot:
+                if intent == "power_off":
+                    # This is not a qualification restart. Require the safe
+                    # boot soak and leave every prior constraint intact.
+                    power_boot = True
+                    boot_sample = None
+                    startup_hold_frequency, startup_hold_voltage = current_frequency, current_voltage
+                    startup_soak_complete = can_optimize_now = False
+                    startup_healthy_since = None
+                    startup_soak_seconds = max(120, startup_soak_seconds, recovery_policy.verify_seconds)
+                    return_until, return_quiet = now + 7200, now + 600
+                    return_after, return_retries = None, 0
+                    history.event(now, "planned_restart", safe)
+                    _event("planned_power_on", {"point": safe.as_dict()})
+                    log_callback(f"{bitaxe_ip} -> Planned power-on at recovery settings. "
+                                 "Checking healthy mining before the guarded climb.", "info")
+                elif planned_reboot:
                     hardened_restart = hardened_registry.note_planned_reconnect(
                         OperatingPoint(
                             int(pre_reconnect_frequency),
@@ -6707,12 +6841,31 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                     policy=recovery_tracker.policy,
                     output_current_policy=current_policy,
                 )
+                if power_boot:
+                    boot_point = OperatingPoint(startup_hold_frequency, startup_hold_voltage)
+                    sample = Reading.capture(now, info, boot_point)
+                    if (not startup_healthy or not sample or not sample.accepted
+                            or sample.error > configured_max_error_pct or sample.watts >= max_watts
+                            or not _setting_matches(info, startup_hold_frequency, startup_hold_voltage, measured=True)
+                            or poll_seconds >= SAMPLE_INTERVAL or pending_setting_verification
+                            or boot_sample and not sample.follows(boot_sample)):
+                        startup_healthy = False
+                        startup_reasons.append("awaiting measured low settings and continuous accepted work")
+                    if startup_healthy:
+                        if startup_healthy_since is None:
+                            boot_accepted = sample.accepted
+                        elif (now - startup_healthy_since >= startup_soak_seconds
+                              and sample.accepted <= boot_accepted):
+                            startup_healthy = False
+                            startup_reasons.append("no new accepted shares during startup")
+                    boot_sample = sample if startup_healthy else None
                 if startup_healthy:
                     if startup_healthy_since is None:
                         startup_healthy_since = now
                     healthy_elapsed = now - startup_healthy_since
                     if healthy_elapsed >= startup_soak_seconds:
                         startup_soak_complete = True
+                        power_boot = False
                         log_callback(
                             f"{bitaxe_ip} -> Safe startup health soak verified; "
                             "guarded ramp-up is now allowed.",
@@ -7780,6 +7933,10 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 _reset_observation()
                 _rest()
                 continue
+            if power_plan and optimizer.power_off is power_plan and _prepare_power_off(power_plan):
+                _reset_observation()
+                _rest()
+                continue
             if rapid.interrupted or rapid.failed_step is not None:
                 # A short sample can fail by chance. A failed step stays barred. Once the
                 # ordinary climb has measured its way past it, plan the rest again.
@@ -8077,6 +8234,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                 and active_commission_authorized
             )
             optimizer.confirmed_points = ()
+            optimizer.intake_points = ()
             if history.silicon:
                 optimizer.chip_caution = history.silicon.observe(
                     history.db, history.context, now, tuning_observation,
@@ -8103,6 +8261,9 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         history.db, now, tuning_observation, max_mhz=effective_max_frequency,
                         max_mv=max_volt, max_watts=window_status["trial_power_limit_w"],
                         warning_a=current_policy.warning_a,
+                    )
+                    optimizer.intake_points = tuple(
+                        (p["frequency_mhz"], p["voltage_mv"]) for p in history.intake_matches
                     )
             _event(
                 "preflight_completed",

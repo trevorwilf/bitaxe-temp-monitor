@@ -216,7 +216,8 @@ def change_maintenance(device_id):
     try:
         data = _json_object()
         return jsonify(request_maintenance(device_id, data.get("enabled"),
-                                           prepare_update=data.get("prepare_update", False))), 202
+                                           prepare_update=data.get("prepare_update", False),
+                                           prepare_power_off=data.get("prepare_power_off", False))), 202
     except ValueError as exc:
         return jsonify({"message": str(exc)}), 400
 

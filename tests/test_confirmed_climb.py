@@ -7,6 +7,33 @@ from tests.test_sustained_search import sample, tick, tuner
 
 
 class ConfirmedRouteTests(unittest.TestCase):
+    def test_narrow_selection_needs_two_confirmed_matches(self):
+        for hints, expected in [(((1025, 1280),), 1030), (((1025, 1280), (1030, 1280)), 1025)]:
+            c = narrow_route()
+            c.confirmed_points = ((1025, 1280), (1030, 1280))
+            c.intake_points = hints
+            self.assertEqual(baseline(c).point, OperatingPoint(1025, 1280))
+            self.assertEqual(c.sweep.target.frequency_mhz, expected)
+
+    def test_only_a_better_confirmed_direct_route_avoids_optional_voltage(self):
+        for better in (True, False):
+            c = narrow_route()
+            c.confirmed_points = ((1030, 1280), (1040, 1285))
+            c.intake_points = c.confirmed_points if better else c.confirmed_points[::-1]
+            d = baseline(c)
+            self.assertEqual(d.point, OperatingPoint(1025, 1280) if better else OperatingPoint(1020, 1285))
+            self.assertFalse(c.pending_wins)
+
+    def test_matched_air_ranks_only_confirmed_reachable_settings(self):
+        c = tuner()
+        c.confirmed_points = ((1025, 1200), (1020, 1200))
+        c.intake_points = ((1015, 1200), (1025, 1205), (1020, 1200))
+        self.assertEqual(tick(c, 1000).point, OperatingPoint(1005, 1200))
+        self.assertEqual(c.sweep.target, OperatingPoint(1020, 1200))
+        self.assertFalse(c.pending_wins)
+        c.reset(c.champion, "new context")
+        self.assertFalse(c.intake_points)
+
     def test_known_destination_shortens_only_an_eligible_span(self):
         for changes, expected in (({}, 1020), ({"cap": 1010}, 1010), ({"target": 2061}, 1010)):
             with self.subTest(**changes):
@@ -176,6 +203,56 @@ class PooledEvidenceTests(unittest.TestCase):
 
     def pool(self, c):
         return c.status()["sustained_search"]["clock_evidence"]
+
+    def test_draft_discards_previous_pool_and_retries_only_once(self):
+        c = self.route()
+        clock_pair(c, 4)
+        for _ in range(2):
+            clock_pair(c, 50, asic_temp_c=42)
+            self.assertEqual(c.last_comparison["failed_metric"], "intake_drift")
+            self.assertEqual(self.pool(c), 0)
+            self.assertEqual(c.champion, OperatingPoint(1020, 1280))
+        self.assertIsNone(c.sweep)
+
+    def test_extra_chip_heat_at_the_same_intake_is_comparable(self):
+        c = self.route()
+        clock_pair(c, 35, asic_temp_c=46.74, power_w=37, peak_power_w=37.3)
+        self.assertAlmostEqual(c.last_comparison["intake_offset_c"], 0)
+        self.assertTrue(c.sweep.promoting)
+
+    def small_step(self):
+        c = narrow_route()
+        c.learned_voltage_floors = ((1025, 1280), (1030, 1285))
+        c.verified_voltage_floors = ()
+        counted(c, 1020)
+        return c
+
+    def test_repeated_small_gains_save_two_trials_but_still_require_the_ascent(self):
+        c = self.small_step()
+        for n in range(3):
+            d = clock_pair(c, 4, step=5)
+            self.assertEqual(c.last_comparison["clock_comparisons"], n + 1)
+            self.assertEqual(c.sweep.promoting, n == 2)
+        self.assertEqual(c.champion, OperatingPoint(1020, 1280))
+        self.assertEqual(d.point, OperatingPoint(1025, 1280))
+        self.assertTrue(counted(c, 1025).details["promoted"])
+
+    def test_outlier_or_missing_mean_work_cannot_shortcut_a_small_step(self):
+        for gains, changes in [((-1, -1, 13), {}), ((11, 11, 11), dict(mean=-1)),
+                               ((4, 4, 4), dict(tail=-45))]:
+            c = self.small_step()
+            for gain in gains:
+                clock_pair(c, gain, step=5, **changes)
+            self.assertEqual(c.last_comparison["outcome"], "remeasure")
+            self.assertFalse(c.sweep.promoting)
+
+    def test_five_flat_small_steps_cannot_win_on_prior_alone(self):
+        c = self.small_step()
+        for _ in range(5):
+            clock_pair(c, 0, step=5)
+        self.assertGreater(c.last_comparison["clock_score"], 0)
+        self.assertEqual(c.last_comparison["outcome"], "reject")
+        self.assertEqual(c.champion.frequency_mhz, 1020)
 
     def test_half_the_promise_is_enough_at_once_but_less_is_repeated(self):
         for gain, outcome in ((11, "win"), (9, "remeasure"), (-30, "remeasure")):

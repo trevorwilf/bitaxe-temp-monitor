@@ -17,6 +17,31 @@ from tuning_report import matched_hours, summarize
 
 
 class NextRoundTests(unittest.TestCase):
+    def test_power_off_is_scoped_explicit_exclusive_and_cancellable(self):
+        c = controller()
+        data = dict(at=BASE_TIME, power_off_supported=True, checkpoint_supported=True)
+        path = "/api/autotune/maintenance/test"
+        request = dict(enabled=True, prepare_power_off=True)
+        with (patch.dict(autotune._active_hypertune_controllers, {"test": c}),
+              patch.dict(autotune._active_device_metadata, {"test": dict(mode="active", telemetry=data)}),
+              patch("autotune.time.time", return_value=BASE_TIME)):
+            client = headless.app.test_client()
+            for change in (dict(prepare_update=True), dict(enabled=False), dict(prepare_power_off=1)):
+                self.assertEqual(client.patch(path, json={**request, **change}).status_code, 400)
+            data["at"] -= 20
+            self.assertEqual(client.patch(path, json=request).status_code, 400)
+            data.update(at=BASE_TIME, power_off_supported=False)
+            self.assertEqual(client.patch(path, json=request).status_code, 400)
+            self.assertIsNone(c.power_off)
+            data["power_off_supported"] = True
+            self.assertEqual(client.patch(path, json=request).status_code, 202)
+            self.assertFalse(c.status()["power_off"]["ready"])
+            self.assertTrue(c.maintenance)
+            self.assertEqual(client.patch(path, json=dict(enabled=True, prepare_update=True)).status_code, 400)
+            self.assertEqual(client.patch(path, json=dict(enabled=False)).status_code, 202)
+            self.assertIsNone(c.power_off)
+            self.assertFalse(c.maintenance)
+
     def test_recovery_settings_are_independent_and_validated(self):
         choices = {"hypertune_recovery_resume_tuning": False, "hypertune_supply_revision": 2}
         defaults = config.get_default_config()
