@@ -8143,6 +8143,15 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             stable = steady and window_peak_a < current_policy.warning_a * 0.98
             baseline = history.qualify(
                 now, tuning_observation, eligible=stable, uptime=info.get("uptimeSeconds"),
+                high_load=bool(
+                    steady and not stable and window_peak_a < current_policy.warning_a
+                    and window_peak_w and window_peak_w < max_watts
+                    and controller is optimizer and optimizer.sustained_search
+                    and hypertune_mode == "active" and active_commission_authorized
+                    and recovery_tracker.can_optimize(now) and not recovery_tracker.hold
+                    and not recovering and not cooling_monitor.warning
+                    and not pending_setting_verification and not pool_disconnected(info)
+                ),
                 allow_checkpoint=bool(
                     hypertune_mode == "active" and active_commission_authorized
                     and recovery_tracker.can_optimize(now) and not recovery_tracker.hold
@@ -8235,6 +8244,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
             )
             optimizer.confirmed_points = ()
             optimizer.intake_points = ()
+            optimizer.retreat_points = set()
             if history.silicon:
                 optimizer.chip_caution = history.silicon.observe(
                     history.db, history.context, now, tuning_observation,
@@ -8262,9 +8272,7 @@ def monitor_and_adjust(bitaxe_ip, bitaxe_type, interval, log_callback,
                         max_mv=max_volt, max_watts=window_status["trial_power_limit_w"],
                         warning_a=current_policy.warning_a,
                     )
-                    optimizer.intake_points = tuple(
-                        (p["frequency_mhz"], p["voltage_mv"]) for p in history.intake_matches
-                    )
+                    optimizer.rank_intake(history.intake_matches, history.load_matches)
             _event(
                 "preflight_completed",
                 {

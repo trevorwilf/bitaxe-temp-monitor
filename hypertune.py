@@ -732,6 +732,7 @@ class HypertuneController:
         self.verified_voltage_floors = ()
         self.confirmed_points = ()
         self.intake_points = ()
+        self.retreat_points = set()
         self.min_frequency = int(min_frequency)
         self.configured_max_frequency = int(max_frequency)
         self.min_voltage = int(min_voltage)
@@ -775,6 +776,7 @@ class HypertuneController:
         self.stale_retry_point: Optional[OperatingPoint] = None
         self.settling_point = None
         self._trial_misses = deque(maxlen=32)
+        self._undervolt_miss = None
         self._retest_counts = None
         self._waiting_reference = False
         self.interrupted_target = None
@@ -864,6 +866,7 @@ class HypertuneController:
         self.policy = policy
         if previous != policy:
             self._trial_misses.clear()
+            self._undervolt_miss = None
         if (previous.voltage_probe_max_power_fraction != policy.voltage_probe_max_power_fraction
                 or previous.cooling_pressure_max_power_fraction != policy.cooling_pressure_max_power_fraction):
             self.interrupt_search("Trial power limits changed. Rechecking the last tested point.")
@@ -952,12 +955,14 @@ class HypertuneController:
         self.pending_retest = None
         self.settling_point = None
         self._trial_misses.clear()
+        self._undervolt_miss = None
         self._reset_hold_wait()
         self.recheck_misses = 0
         self.shorter_target = None
         self.performance_retry = None
         self.confirmed_points = ()
         self.intake_points = ()
+        self.retreat_points.clear()
         self.search_step_mhz = self._aligned_coarse_step()
         self.search_direction = 1
         self.up_exhausted = False
@@ -1630,6 +1635,29 @@ class HypertuneController:
                 return step
         return 0
 
+    def rank_intake(self, qualified, loaded):
+        """Discount a qualified destination if matching heavy runs did worse.
+
+        A good heavy result cannot add a point or increase its score.
+        The normal span, confirmation and write checks still apply.
+        """
+        self.retreat_points = {
+            pair for pair, (amps, watts, _, _) in loaded.items()
+            if amps >= self.output_current_policy.warning_a - EASE_CURRENT_A
+            or watts >= self.max_power - EASE_POWER_W
+        }
+
+        def score(p):
+            pair = p["frequency_mhz"], p["voltage_mv"]
+            work = (2 * p["ghs"] + p["p10_ghs"]) / 3
+            if pair in loaded:
+                _, _, typical, tail = loaded[pair]
+                work = min(work, (2 * typical + tail) / 3)
+            return pair not in self.retreat_points, work
+
+        self.intake_points = tuple((p["frequency_mhz"], p["voltage_mv"])
+                                   for p in sorted(qualified, key=score, reverse=True))
+
     def _preferred_span(self, point, span):
         """Prefer a recently confirmed endpoint inside the independently allowed span."""
         if not self.sustained_search or self.chip_caution or span < 10:
@@ -1642,10 +1670,17 @@ class HypertuneController:
                    and (f - point.frequency_mhz) % 5 == 0}
         ranked = [pair for pair in self.intake_points if pair in allowed]
         if span < 15 and len(ranked) < 2:
+            # A hot endpoint can lack qualified windows at this intake.
+            # Only shorten to a separately confirmed, matched alternative.
+            top = point.frequency_mhz + span, point.voltage_mv
+            if (top in allowed and top in self.retreat_points and ranked
+                    and ranked[0] not in self.retreat_points):
+                return ranked[0][0] - point.frequency_mhz
             return span
         if ranked:
             return ranked[0][0] - point.frequency_mhz
-        return max((f - point.frequency_mhz for f, _ in allowed), default=span)
+        candidates = (allowed - self.retreat_points) or allowed
+        return max((f - point.frequency_mhz for f, _ in candidates), default=span)
 
     def _wider_comparison(self, o, runtime_max, target):
         """Can one proven voltage step open a more informative clock comparison?"""
@@ -1816,6 +1851,51 @@ class HypertuneController:
                     "return_mhz": reference.point.frequency_mhz, "return_mv": reference.point.voltage_mv}))
                 return point
         return None
+
+    def _defer_undervolt(self, reference, lower):
+        """Skip one optional repeat if the measured lower voltage cannot open a clock step.
+
+        Use the same pair, similar intake and regulator temperature, and the
+        load change actually measured between the two surrounding baselines.
+        This estimate cannot start a trial or authorize a write.
+        """
+        if not self._undervolt_miss or self.chip_caution or not self._sweep_ready(reference):
+            return False
+        expires, before, trial, after = self._undervolt_miss
+        if time.monotonic() >= expires:
+            self._undervolt_miss = None
+            return False
+        if before.point != reference.point or trial.point != lower:
+            return False
+        samples = (before, trial, after, reference)
+        air = [o.asic_temp_c - CHIP_C_PER_W * o.power_w for o in samples]
+        vr = [o.vr_temp_c for o in samples]
+        if max(air) - min(air) > 1 or max(vr) - min(vr) > 3:
+            return False
+        clock = lower.frequency_mhz + self.policy.min_frequency_step_mhz
+
+        def estimate(key):
+            base = (getattr(before, key) + getattr(after, key)) / 2
+            return getattr(reference, key) + getattr(trial, key) - base
+
+        amps = self.current_forecast.predict(
+            estimate("output_current_max_a"), lower.frequency_mhz, lower.voltage_mv,
+            clock, lower.voltage_mv, reference.output_current_slope_a_per_min)
+        watts = projected_power_w(estimate("peak_power_w"), lower.frequency_mhz,
+                                  lower.voltage_mv, clock, lower.voltage_mv,
+                                  reference.power_slope_w_per_min)
+        if amps is None or watts is None:
+            return False
+        if (lower.voltage_mv >= self._efficiency_floor(clock)
+                and estimate("error_pct") <= self._clock_error_limit
+                and amps < self.output_current_policy.warning_a and watts < self.max_power):
+            return False
+        self._undervolt_miss = None
+        self._note_trial_result(reference, lower, missed=False)
+        self.audit.append(("deferred", lower, {"reason": "no clock headroom after undervolt",
+                                                "return_mhz": reference.point.frequency_mhz,
+                                                "return_mv": reference.point.voltage_mv}))
+        return True
 
     def _alternative_clock_trial(self, reference, span, runtime_max, target, kind):
         if self.shorter_target or self.pending_candidate or self.pending_retest:
@@ -2852,10 +2932,17 @@ class HypertuneController:
             decision = self._hold("Comparison returned to baseline. No new trial during maintenance.")
             decision.details.update(completed_trial_id=completed_trial_id, comparison=self.last_comparison)
             return decision
+        if kind == "eff_voltage":
+            self._undervolt_miss = None
         if (kind == "eff_voltage" and self.sustained_search
                 and before.point == after.point == self.champion and candidate.point == point
                 and self._sweep_ready(before) and self._sweep_ready(after)
                 and self._sweep_ready(candidate, timing=True)):
+            if (outcome == "reject" and not self.chip_caution
+                    and candidate.continuous_shares(before.share_counts)
+                    and after.continuous_shares(candidate.share_counts)
+                    and any(self.last_comparison.get(k) is False for k in ("error_ok", "hash_ok", "tail_ok"))):
+                self._undervolt_miss = (time.monotonic() + 6 * 3600, before, candidate, after)
             if outcome == "reject" and self.last_comparison.get("error_ok") is False:
                 self._note_trial_result(before, point, missed=True)
             elif outcome == "win" or self.last_comparison.get("error_ok") is True:
@@ -4083,6 +4170,7 @@ class HypertuneController:
         if not eligible:
             return self._hold(f"efficiency search paused: {reason}")
         skipped = None
+        no_headroom = False
         if not self.efficiency_voltage_exhausted:
             lower_voltage = max(
                 self.min_voltage,
@@ -4094,7 +4182,11 @@ class HypertuneController:
                          or self._return_fits(reference) and self._undervolt_can_pass(reference))):
                 point = OperatingPoint(self.champion.frequency_mhz, lower_voltage)
                 skipped = self._repeated_miss(reference, (point,))
-                if not skipped:
+                if skipped:
+                    self._undervolt_miss = None
+                elif self.sustained_search and self._defer_undervolt(reference, point):
+                    no_headroom = True
+                else:
                     return self._start_trial(
                         point, "eff_voltage", reference,
                         "testing lower voltage under the qualified hashrate floor",
@@ -4117,6 +4209,9 @@ class HypertuneController:
         self.phase = TunePhase.EFFICIENCY_CONFIRM
         self.confirm_windows = 0
         self.confirmation_required_windows = self.policy.qualification_windows
+        if no_headroom:
+            return self._hold("Previous undervolt lost work or raised errors without room for a higher "
+                              "clock. Skipping one repeat and confirming the unchanged profile")
         if skipped:
             return self._hold(f"Skipping one {skipped.voltage_mv} mV test after two error regressions. "
                               "Confirming the unchanged profile")

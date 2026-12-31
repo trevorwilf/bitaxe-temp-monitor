@@ -25,6 +25,7 @@ from typing import Iterable, Optional, Tuple
 CONTROL_MODES = frozenset({"commission", "active"})
 # Gamma 601 sensor response. Use differences only, never as a thermal limit.
 CHIP_C_PER_W = 0.87
+ROOM_W_PER_C, ROOM_A_PER_C = 0.5, 0.38
 KNOWN_MODES = frozenset({"observe", "commission", "active"})
 
 # Gamma 601 TPS546 defaults in ESP-Miner main/power/TPS546.c. AxeOS can

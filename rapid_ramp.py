@@ -3,7 +3,6 @@
 A short interval can authorize a guarded step along a previously measured
 path. It can never qualify a profile, a restart, or a live checkpoint.
 """
-import heapq
 import json
 import sqlite3
 import time
@@ -12,7 +11,7 @@ from dataclasses import dataclass
 from math import isfinite
 from statistics import mean, median
 
-from capabilities import clock_matches
+from capabilities import ROOM_A_PER_C, ROOM_W_PER_C, clock_matches
 from hypertune import OperatingPoint
 from performance import CHIP_C_PER_W, MAX_POLL_GAP, pool_disconnected
 from recovery_routes import restore_step_allowed
@@ -22,6 +21,7 @@ PREPARATION_GRACE_SECONDS = 30
 ROUTE_DAYS = 14
 TARGET_DAYS = 7
 ROUTE_DWELL_SECONDS = 15
+ROUTE_HORIZON_SECONDS = 3600  # Same horizon as the measured return watchdog.
 FAILED_STEP_SECONDS = 86400
 QUALIFIED_TARGET_WINDOWS = 12
 LATEST_LOAD_WINDOWS = 3
@@ -29,7 +29,6 @@ LATEST_LOAD_WINDOWS = 3
 # 1000 MHz and above: the chip runs 0.87 C per watt above its intake air, and air
 # one degree warmer adds about 0.5 W and 0.38 A. Over 1,184 later windows and room
 # changes up to 7 C this cut the typical error from 1.03 W to 0.41 W.
-ROOM_W_PER_C, ROOM_A_PER_C = 0.5, 0.38
 ROOM_AGE_SECONDS, ROOM_CHANGE_C = 3 * 3600, 7
 ROOM_MINUTES = 10
 NO_ROUTE = "no reachable proven baseline"
@@ -433,17 +432,22 @@ def _route_load(point, found, barred, bounds):
 
 
 def proven_route(start, found, targets, errors, *, bounds, error_limit, allowed, barred=frozenset()):
-    """Cheapest one-axis route through qualified settings to the best target it can reach.
+    """Rank proven routes by work during the climb and the rest of the first hour.
 
-    Prefer settings with low measured errors, because a ramp step must stay
-    below half the error limit. Voltage can always be raised first if that
-    higher setting is also proven at the same clock.
+    Price a risky transition as extra dwells at the slower of the two
+    rates. Mining continues while the clock is held. A covered point can
+    borrow load evidence but never gets credit for a higher clock's work.
     """
-    def cost(point):
+    def rate(point):
+        load = _route_load(point, found, barred, bounds)
+        nominal = point.frequency_mhz * 2.04
+        return min(nominal, load["ghs"]) if load else .95 * nominal
+
+    def penalty(point):
         error = errors.get(point)
         if error is None or error <= .25 * error_limit:
-            return 1
-        return 3 if error <= .4 * error_limit else 10
+            return 0
+        return 2 if error <= .4 * error_limit else 9
 
     def moves(point):
         f, v = point.frequency_mhz, point.voltage_mv
@@ -454,29 +458,50 @@ def proven_route(start, found, targets, errors, *, bounds, error_limit, allowed,
             for df in range(min(bounds["coarse"], 25) if low else min(bounds["fine"], 5), 0, -bounds["fine"]):
                 yield OperatingPoint(f + df, v)
 
-    best, seen, queue = {start: (0, None)}, set(), [(0, start.frequency_mhz, start.voltage_mv)]
+    # Price a step against the best reachable work rate, not an unreachable
+    # profile. Enumerate the guarded graph once before scoring paths.
+    parents = {start: []}
+    queue = [start]
     while queue:
-        spent, f, v = heapq.heappop(queue)
-        point = OperatingPoint(f, v)
-        if point in seen:
-            continue
-        seen.add(point)
+        point = queue.pop()
         for target in moves(point):
-            if (target in seen or _route_load(target, found, barred, bounds) is None
+            if (_route_load(target, found, barred, bounds) is None
                     or not _step_ok(point, target, bounds["boundary"], bounds["coarse"], bounds["fine"], bounds["mv"])
                     or not allowed(point, target)):
                 continue
-            total = spent + cost(target)
-            if target not in best or total < best[target][0]:
-                best[target] = (total, point)
-                heapq.heappush(queue, (total, target.frequency_mhz, target.voltage_mv))
-    reached = [p for p in targets if p in best and p != start and p.frequency_mhz > start.frequency_mhz]
+            if target not in parents:
+                parents[target] = []
+                queue.append(target)
+            parents[target].append(point)
+    reached = [p for p in targets if p in parents and p.frequency_mhz > start.frequency_mhz]
     _require(reached, NO_ROUTE)
-    point = max(reached, key=lambda p: found[p]["ghs"])
+    rates = {p: rate(p) for p in parents}
+    ceiling = max(rates[p] for p in reached)
+    def transition(q, p):
+        shortfall = max(0, ceiling - rates[q])
+        exposed = max(shortfall, ceiling - rates[p])
+        return shortfall + penalty(p) * exposed
+
+    # Both axes only increase. A topological pass avoids extrapolating work
+    # from a fast endpoint back across the time spent at slower settings.
+    best = {start: (0.0, 0, None)}
+    for p in sorted(parents, key=lambda x: (x.frequency_mhz, x.voltage_mv)):
+        if p == start:
+            continue
+        best[p] = min(
+            ((best[q][0] + transition(q, p), best[q][1] + 1, q)
+             for q in parents[p]), key=lambda item: item[:2])
+
+    def lost_work(p):
+        loss, steps, _ = best[p]
+        remaining = max(0, ROUTE_HORIZON_SECONDS - steps * ROUTE_DWELL_SECONDS)
+        return (loss * ROUTE_DWELL_SECONDS + (ceiling - rates[p]) * remaining, steps)
+
+    point = min(reached, key=lost_work)
     route = []
     while point is not None:
         route.append(point)
-        point = best[point][1]
+        point = best[point][2]
     return route[::-1]
 
 
@@ -691,7 +716,7 @@ class RapidRamp:
             return self.stop("Sample gap, setting change, reboot or share error")
         if not self.history.db or self.history.error:
             return self.stop("History unavailable")
-        if (sample.at - self.started > 3600 or sample.at < self.started
+        if (sample.at - self.started > ROUTE_HORIZON_SECONDS or sample.at < self.started
                 or not below_return_stops(sample.amps, sample.watts, limits)
                 or sample.amps >= step.peak_a + 1.5 or sample.watts >= step.peak_w + 3
                 or sample.vin < limits["input_mv"] + 50

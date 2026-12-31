@@ -14,7 +14,7 @@ from pathlib import Path
 import sqlite3
 import statistics
 
-from capabilities import CHIP_C_PER_W, clock_matches, verified_mining_pause
+from capabilities import CHIP_C_PER_W, ROOM_A_PER_C, ROOM_W_PER_C, clock_matches, verified_mining_pause
 from silicon import SiliconProfile, silicon_report
 from tuning_report import matched_hours, read_notes, summarize
 
@@ -411,6 +411,7 @@ class OperatingHistory:
         self.best = None
         self.bands = []
         self.intake_matches = []
+        self.load_matches = {}
         self._saved = False
         self._live_proof = None
         self._boundaries = []
@@ -436,6 +437,10 @@ class OperatingHistory:
                     asic REAL, vr REAL, watts REAL, amps REAL, peak REAL,
                     ghs REAL, tail REAL, outdoor REAL, streak INTEGER);
                 CREATE INDEX IF NOT EXISTS window_context ON windows(context, at);
+                CREATE TABLE IF NOT EXISTS load_observations (
+                    at REAL PRIMARY KEY, context TEXT, freq INTEGER, volt INTEGER,
+                    intake REAL, vr REAL, peak_a REAL, peak_w REAL, ghs REAL, tail REAL);
+                CREATE INDEX IF NOT EXISTS load_context ON load_observations(context, at);
             """)
             self._prune(now)
             self._interrupt_decisions()
@@ -455,13 +460,14 @@ class OperatingHistory:
         self.checkpoint = None
         self.points = []
         self.intake_matches = []
+        self.load_matches = {}
         if self.db:
             self.db.close()
             self.db = None
 
     def _prune(self, now):
         for table, key in (("minutes", "minute"), ("events", "at"), ("windows", "at"),
-                           ("decision_hours", "at"), ("tuning_notes", "at")):
+                           ("decision_hours", "at"), ("tuning_notes", "at"), ("load_observations", "at")):
             self.db.execute(f"DELETE FROM {table} WHERE {key} < ?", (now - RETENTION - 60,))
         self.last_prune = now
 
@@ -664,6 +670,7 @@ class OperatingHistory:
         self.last_qualified = False
         self.points, self.bands, self.best = [], [], None
         self.intake_matches = []
+        self.load_matches = {}
 
     def invalidate(self):
         if self.silicon:
@@ -687,7 +694,7 @@ class OperatingHistory:
         if self.db is not None and self._saved and self._live_proof and not self.error:
             return self._live_proof.copy()
 
-    def qualify(self, now, o, *, eligible, uptime=None, allow_checkpoint=False):
+    def qualify(self, now, o, *, eligible, uptime=None, allow_checkpoint=False, high_load=False):
         """Learn only full, stable, balanced windows. Return a matched thermal baseline."""
         self.last_qualified = False
         if self.db is None:
@@ -697,8 +704,8 @@ class OperatingHistory:
         weather = number(o.outdoor_temperature_c) if (o.weather_valid_ratio or 0) >= 0.5 else None
         observed = (o.asic_temp_c, o.vr_temp_c, o.power_w, o.output_current_a,
                     o.output_current_max_a, o.median_hashrate_ghs, o.p10_hashrate_ghs)
-        qualified = (
-            eligible and o.valid and o.window_kind == "qualification"
+        complete = (
+            (eligible or high_load) and o.valid and o.window_kind == "qualification"
             and (o.window_duration_seconds or 0) >= 175 and (o.sample_count or 0) >= 35
             and all(number(x) is not None and x > 0 for x in observed)
             and not (o.mining_paused or o.fault_active or o.collapsed_domain_indexes)
@@ -707,9 +714,20 @@ class OperatingHistory:
             and o.error_pct is not None and o.error_pct >= 0
             and clock_matches(f, o.actual_frequency_mhz, gamma601=True) and abs(o.actual_voltage_mv - v) <= 30
         )
+        qualified = eligible and not high_load and complete
         try:
             if not qualified:
                 self.invalidate()
+                # Full observations outside the learning reserve may only
+                # discount trial rankings. Never put them in windows, even
+                # with a zero streak: ramps and safety checks read that table.
+                if (high_load and complete and (o.accepted_delta or 0) > 0
+                        and (number(o.peak_power_w) or 0) >= o.power_w
+                        and o.output_current_max_a >= o.output_current_a):
+                    self.db.execute("INSERT OR REPLACE INTO load_observations VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                    (now, self.context, f, v, o.asic_temp_c - CHIP_C_PER_W * o.power_w,
+                                     o.vr_temp_c, o.output_current_max_a, o.peak_power_w,
+                                     o.median_hashrate_ghs, o.p10_hashrate_ghs))
             elif not allow_checkpoint:
                 # Good Observe and below-floor windows can describe this ASIC.
                 # They must never produce a restart or live-reattachment proof.
@@ -752,6 +770,7 @@ class OperatingHistory:
         self.points = []
         self.bands = []
         self.intake_matches = []
+        self.load_matches = {}
         self.best = None
         if number(o.asic_temp_c) is None or number(o.vr_temp_c) is None:
             return
@@ -783,6 +802,21 @@ class OperatingHistory:
             self.intake_matches.sort(key=lambda p: (-(2 * p["ghs"] + p["p10_ghs"]), p["watts"],
                                                     p["voltage_mv"], p["frequency_mhz"]))
             self.intake_matches = self.intake_matches[:64]
+            loaded = defaultdict(list)
+            for f, v, intake, amps, watts, h, tail in self.db.execute("""
+                SELECT freq, volt, intake, peak_a, peak_w, ghs, tail FROM load_observations
+                WHERE context=? AND at BETWEEN ? AND ? AND ABS(vr-?) <= 7
+                AND ABS(intake-?) <= 1
+            """, (self.context, now - RETENTION, now, o.vr_temp_c, air)):
+                if number(intake) is not None and all((number(x) or 0) > 0 for x in (f, v, amps, watts, h, tail)):
+                    # Project only the load to today's intake, never the work.
+                    change = air - intake
+                    loaded[f, v].append((amps + ROOM_A_PER_C * change,
+                                         watts + ROOM_W_PER_C * change, h, tail))
+            self.load_matches = {
+                pair: tuple(map(statistics.median, zip(*samples)))
+                for pair, samples in loaded.items() if len(samples) >= 3
+            }
         # A record needs three consecutive qualified windows, including the
         # preceding two windows of that run. A lucky single window never wins.
         groups = defaultdict(list)
