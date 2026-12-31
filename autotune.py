@@ -1304,9 +1304,9 @@ def _bridge_cap_hold_note(
 ) -> str:
     return (
         f"{bitaxe_ip} -> Safe-start bridge is holding at the recovery runtime "
-        f"cap ({int(runtime_max_frequency)}MHz). Progress toward the "
-        f"{int(minimum_frequency)}MHz optimization floor resumes when "
-        "failed-profile quarantine expires."
+        f"cap ({int(runtime_max_frequency)}MHz). The climb toward the "
+        f"{int(minimum_frequency)}MHz optimization floor can resume when "
+        "the cap rises or expires."
     )
 
 

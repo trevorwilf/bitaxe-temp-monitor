@@ -324,6 +324,7 @@ class SafeStartBridgeTests(unittest.TestCase):
         self.assertEqual(candidate, 575)
         self.assertIn("holding at the recovery runtime cap (575MHz)", note)
         self.assertIn("1000MHz optimization floor", note)
+        self.assertIn("cap rises or expires", note)
         self.assertNotIn("increasing", note.lower())
 
     def test_bridge_advances_only_by_the_configured_bounded_step(self):
