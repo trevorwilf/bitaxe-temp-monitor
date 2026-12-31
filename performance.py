@@ -89,8 +89,12 @@ def _reading(now, info, amps, recovery, restarting):
         "fallback": info.get("isUsingFallbackStratum", info.get("useFallbackStratum")),
         "asic_c": number(info.get("temp")), "vr_c": number(info.get("vrTemp")),
         "amps": number(amps), "watts": number(info.get("power")),
-        "error": number(info.get("errorPercentage")), "os_hour": number(info.get("hashRate_1h")),
-        "frequency": number(info.get("actualFrequency")), "voltage": number(info.get("coreVoltage")),
+        # A paused miner can repeat old averages and report an idle clock.
+        # Keep elapsed time, share counters and board power in the record.
+        "error": None if paused else number(info.get("errorPercentage")),
+        "os_hour": None if paused else number(info.get("hashRate_1h")),
+        "frequency": None if paused else number(info.get("actualFrequency")),
+        "voltage": number(info.get("coreVoltage")),
     }
 
 

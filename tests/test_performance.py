@@ -64,6 +64,32 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(h["events"], {"outage": 1, "reconnected": 1})
         self.assertEqual(data["series"][0]["max_amps"], 22)
 
+    def test_paused_time_counts_as_downtime_without_stale_mining_metrics(self):
+        for t in range(0, 3601, 10):
+            paused = t >= 1800
+            self.poll(t, min(t, 1800) // 10, miningPaused=paused,
+                      actualFrequency=50 if paused else 1000, coreVoltage=1200,
+                      errorPercentage=135.7 if paused else 0.2, hashRate_1h=2300,
+                      power=5 if paused else 35)
+        report = self.report(3600)
+        summary = report["summaries"]["1h"]
+        self.assertEqual(summary["paused_seconds"], 1800)
+        self.assertEqual(summary["wall_ghs"], 1000)
+        self.assertEqual(summary["accepted"], 180)
+        self.assertEqual(summary["watts"], 20)
+        hour = report["hours"]["latest"]
+        self.assertEqual(hour["phases"]["settled"]["error_pct"], 0.2)
+        self.assertEqual(hour["point_seconds"], {"1000/1200": 1800})
+        self.assertNotIn("axeos_ghs", hour)
+        self.assertNotIn("first_display_227", report["hours"])
+
+    def test_fully_paused_hour_has_no_error_rate_even_with_plausible_display(self):
+        for t in range(0, 3601, 10):
+            self.poll(t, miningPaused="true", errorPercentage=0.3)
+        hour = self.report(3600)["hours"]["latest"]
+        self.assertEqual(hour["wall_ghs"], 0)
+        self.assertIsNone(hour["phases"]["settled"]["error_pct"])
+
     def test_stratum_rejection_difficulty_switch_and_counter_reset(self):
         self.poll(0, 51)
         self.poll(5, 52, sharesRejected=1)
