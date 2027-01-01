@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -223,6 +224,60 @@ class HardenedProfileRegistryTests(unittest.TestCase):
             release.set()
             _FileWriter.for_path(self.path).flush()
         self.assertEqual(self.on_disk(), 1120.0)
+
+    def test_refreshing_both_qualifications_does_not_wait_for_the_window_write(self):
+        for kind in ("maximum", "efficient"):
+            self.registry.mark_optimizer_qualified(self.point, kind, now=1000.0)
+        disk, busy, release = self.stalled_disk()
+        with disk, ThreadPoolExecutor(1) as executor:
+            try:
+                self.record(now=1060.0)
+                self.assertTrue(busy.wait(5))
+                for kind in ("maximum", "efficient"):
+                    refresh = executor.submit(
+                        self.registry.mark_optimizer_qualified, self.point, kind,
+                        summary={"robust_hashrate_ghs": 2120.0}, now=1060.0,
+                    )
+                    refresh.result(timeout=2)
+                self.assertEqual(self.on_disk(), 1000.0)
+            finally:
+                release.set()
+        reloaded = self.make_registry()._profile(self.point, create=False)
+        self.assertEqual(reloaded["evidence"]["eligible_windows"], 1)
+        for kind in ("maximum", "efficient"):
+            saved = reloaded["optimizer_qualifications"][kind]
+            self.assertEqual(saved["qualified_at_epoch"], 1060.0)
+            self.assertEqual(saved["summary"]["robust_hashrate_ghs"], 2120.0)
+
+    def test_new_and_critical_qualifications_still_wait_for_disk(self):
+        def check(now, expected, **metadata):
+            with patch.object(_FileWriter, "write", return_value=None) as write:
+                self.registry.mark_optimizer_qualified(self.point, "maximum", now=now, **metadata)
+                self.assertIs(write.call_args.kwargs["wait"], expected)
+
+        check(1000, True)
+        check(1060, False)
+        check(1120, True, session_id="next")
+        check(1180, True, session_id="next", criteria_version="new")
+        self.registry.record_failure(self.point, "regulator_off", now=1200)
+        check(1240, True, session_id="next", criteria_version="new")
+        self.registry.last_error = "disk full"
+        check(1300, True, session_id="next", criteria_version="new")
+        context = dict(session_id="next", criteria_version="new", environment_bucket="warmer")
+        check(1360, True, **context)
+        check(1420, False, **context)
+        self.registry._context()["restore_request"] = {"status": "pending"}
+        check(1480, True, **context)
+
+    def test_pending_test_keeps_repeated_qualification_synchronous(self):
+        self.soak_qualify()
+        self.registry.begin_restart_test(self.point, source="test", now=1070.0)
+        with patch.object(_FileWriter, "write", return_value=None) as write:
+            self.registry.mark_optimizer_qualified(
+                self.point, "maximum", environment_bucket="outdoor-+30C",
+                session_id="session-a", criteria_version="criteria-test", now=1080.0,
+            )
+        self.assertTrue(write.call_args.kwargs["wait"])
 
     def test_a_write_that_must_finish_waits_and_is_never_replaced_by_an_older_one(self):
         disk, busy, release = self.stalled_disk()

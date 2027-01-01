@@ -530,6 +530,16 @@ class HardenedProfileRegistry:
             profiles[key] = profile
         return profile
 
+    def _must_wait_for_save(self, profile: dict) -> bool:
+        """Tests, restores and retries must be on disk before the worker goes on."""
+        request = (self._context().get("restore_request") or {}).get("status")
+        return bool(
+            profile["restart_tests"].get("pending")
+            or profile["recovery_tests"].get("pending")
+            or request not in (None, "completed", "cancelled")
+            or self.last_error
+        )
+
     def _save(self, now: Optional[float] = None, *, wait: bool = True) -> bool:
         """Persist everything. Without wait, a routine update is written behind the poll loop."""
         if not self.path:
@@ -825,10 +835,7 @@ class HardenedProfileRegistry:
 
         with self._lock:
             profile = self._profile(normalized, now=now)
-            # A test or restore in progress must be on disk before the worker acts on it.
-            request = (self._context().get("restore_request") or {}).get("status")
-            critical = bool(profile["restart_tests"].get("pending") or profile["recovery_tests"].get("pending")
-                            or request not in (None, "completed", "cancelled") or self.last_error)
+            critical = self._must_wait_for_save(profile)
             evidence = profile["evidence"]
             if window_id and evidence.get("last_window_id") == window_id:
                 return {
@@ -1053,23 +1060,33 @@ class HardenedProfileRegistry:
         now = time.time() if now is None else float(now)
         with self._lock:
             profile = self._profile(point, now=now)
-            previous = profile["optimizer_qualifications"].get(kind)
-            if (
-                previous is None
-                or _number(previous.get("qualified_at_epoch")) is None
-                or now >= float(previous["qualified_at_epoch"])
-            ):
+            previous = profile["optimizer_qualifications"].get(kind) or {}
+            qualified_at = _number(previous.get("qualified_at_epoch"))
+            previous_level = profile.get("level")
+            context = {
+                "environment_bucket": str(environment_bucket or ""),
+                "session_id": str(session_id or ""),
+                "criteria_version": str(criteria_version or ""),
+            }
+            # The controller repeats both qualifications after each window. A routine
+            # refresh must not wait behind that window's background evidence write.
+            refresh = (
+                qualified_at is not None
+                and 0 < qualified_at <= now
+                and qualified_at > (_number(profile.get("failures", {}).get("last_at_epoch")) or 0)
+                and all(previous.get(key) == value for key, value in context.items())
+            )
+            if qualified_at is None or now >= qualified_at:
                 profile["optimizer_qualifications"][kind] = {
                     "qualified_at_epoch": now,
                     "qualified_at_utc": _utc_iso(now),
-                    "environment_bucket": str(environment_bucket or ""),
-                    "session_id": str(session_id or ""),
-                    "criteria_version": str(criteria_version or ""),
+                    **context,
                     "summary": _json_safe(summary or {}),
                 }
             profile["updated_at_epoch"] = now
             self._refresh_level(profile, now)
-            self._save(now)
+            critical = not refresh or profile["level"] != previous_level or self._must_wait_for_save(profile)
+            self._save(now, wait=critical)
             return self._profile_summary(profile, now)
 
     def note_interruption(
