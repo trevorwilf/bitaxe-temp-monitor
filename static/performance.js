@@ -644,7 +644,7 @@
                     (counts.replacement_failed || 0) + ' reset · ' + (scope === 'hold'
                         ? (counts.windows_preserved || 0) + ' windows retained'
                         : (counts.wins_preserved || 0) + ' wins retained'));
-                const reasons = ['repeated_reject', 'counter_gap', 'health_or_limits', 'interruption']
+                const reasons = ['single_reject', 'repeated_reject', 'counter_gap', 'health_or_limits', 'interruption']
                     .filter(k => counts[k]).map(k => clean(k) + ' ' + counts[k]);
                 if (reasons.length) row(box, 'Reset reasons', reasons.join(' · '));
             }

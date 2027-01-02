@@ -107,6 +107,20 @@ class HoldReplacementTests(unittest.TestCase):
         self.assertEqual(c.recheck_windows, windows)
         return c
 
+    def test_hold_audit_distinguishes_one_reject_from_a_repeat(self):
+        for windows, prior_stale, rejects, expected in (
+                (0, False, 1, "single_reject"),
+                (0, False, 2, "repeated_reject"),
+                (3, True, 1, "repeated_reject")):
+            with self.subTest(windows=windows, prior_stale=prior_stale, rejects=rejects):
+                c = self.holding(windows)
+                if prior_stale:
+                    fresh(c, 1000, stale=True)
+                self.assertFalse(fresh(c, 1000, stale=rejects).changed)
+                self.assertEqual(c.recheck_windows, 0)
+                self.assertEqual(c.audit[-1], ("replacement_failed", c.champion,
+                                               dict(scope="hold", rejects=rejects, cause=expected)))
+
     def test_discard_one_stale_then_require_the_missing_clean_window(self):
         c = self.holding(5)
         visits = c._profile(c.champion).visits

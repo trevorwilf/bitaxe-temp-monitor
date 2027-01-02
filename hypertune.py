@@ -1464,8 +1464,12 @@ class HypertuneController:
         return self._next_maximum_trial(o, runtime_max, target)
 
     def _failed_replacement(self, scope, point, o, continuous):
-        cause = ("repeated_reject" if o.rejected_delta else
-                 "counter_gap" if not continuous or o.stale_delta is None else "health_or_limits")
+        # A hold can reset on its first reject, before any retry was granted.
+        if o.rejected_delta:
+            first = scope == "hold" and not self._hold_stale_used and o.rejected_delta == 1
+            cause = "single_reject" if first else "repeated_reject"
+        else:
+            cause = "counter_gap" if not continuous or o.stale_delta is None else "health_or_limits"
         self.audit.append(("replacement_failed", point, {"scope": scope, "rejects": o.rejected_delta,
                                                          "cause": cause}))
 
